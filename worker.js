@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.7. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.8. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   chunkMin: 512 * 1024,
@@ -931,7 +931,8 @@ var SubscriptionSchema = object({
   text: optional(boolean()),
   sort: optional(object({ prop: pipe(string(), maxLength(200)), desc: optional(boolean()) })),
   limit: optional(pipe(number(), integer(), minValue(1), maxValue(500))),
-  zoneOffset: optional(pipe(number(), integer(), minValue(-840), maxValue(840)))
+  zoneOffset: optional(pipe(number(), integer(), minValue(-840), maxValue(840))),
+  zone: optional(pipe(string(), maxLength(64), regex(/^[A-Za-z0-9_+\-/]+$/)))
 });
 var SubscribeRequest = object({ sub: SubscriptionSchema });
 var PushTokenRequest = object({ token: nullable(pipe(string(), minLength(1), maxLength(4096))) });
@@ -985,12 +986,19 @@ async function verifyEd25519(publicKeyB64, message, signatureB64) {
     return false;
   }
 }
+// ../packages/protocol/src/relay.ts
+var RELAY_WINDOW_MS = 5 * 60000;
+async function hmac(key, message) {
+  const k = await crypto.subtle.importKey("raw", utf8.encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return toBase64Url(new Uint8Array(await crypto.subtle.sign("HMAC", k, utf8.encode(message))));
+}
+var relaySignature = (key, body) => hmac(key, body);
 
 // ../packages/protocol/src/index.ts
 var PROTOCOL_VERSION = 1;
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.7";
+var SERVER_VERSION = "0.1.8";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 
@@ -2782,7 +2790,7 @@ function platform(env) {
     }
   };
 }
-async function fetch(event) {
+async function fetch2(event) {
   return handle(event.request, platform(event.env));
 }
 
@@ -2831,6 +2839,52 @@ function callCore(core, method, args) {
       return { ok: false, code: e.message };
     console.error("vault call failed", method, e);
     return { ok: false, code: "bad-request" };
+  }
+}
+
+// src/core/push.ts
+class RelayClient {
+  sql;
+  relayUrl;
+  fetcher;
+  now;
+  constructor(sql, relayUrl, fetcher = (i, init) => fetch(i, init), now = Date.now) {
+    this.sql = sql;
+    this.relayUrl = relayUrl;
+    this.fetcher = fetcher;
+    this.now = now;
+  }
+  async wake(device, token) {
+    try {
+      const reg = await this.registration();
+      const wake = { serverId: reg.serverId, device, token, at: this.now() };
+      const body = JSON.stringify(wake);
+      const res = await this.fetcher(`${this.relayUrl}/wake`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-oxidian-signature": await relaySignature(reg.key, body) },
+        body
+      });
+      if (res.status === 410) {
+        this.sql.run("UPDATE devices SET push_token = NULL WHERE device_id = ? AND push_token = ?", device, token);
+        return "gone";
+      }
+      if (res.status === 401)
+        this.sql.run("DELETE FROM meta WHERE key = 'relay'");
+      return res.ok ? "sent" : "failed";
+    } catch {
+      return "failed";
+    }
+  }
+  async registration() {
+    const stored = this.sql.all("SELECT value FROM meta WHERE key = 'relay'")[0];
+    if (stored)
+      return JSON.parse(stored.value);
+    const res = await this.fetcher(`${this.relayUrl}/register`, { method: "POST" });
+    if (!res.ok)
+      throw new Error(`relay registration failed (${res.status})`);
+    const reg = await res.json();
+    this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('relay', ?)", JSON.stringify(reg));
+    return reg;
   }
 }
 
@@ -3413,7 +3467,9 @@ class Subscriptions {
     const existing = this.sql.all("SELECT COUNT(*) AS n FROM subscriptions WHERE device_id = ? AND sub_id != ?", device, spec.id)[0].n;
     if (existing >= SUBS_PER_DEVICE)
       throw new SyncError("too-large");
-    const recheck = dependsOnTime(parsed.value) ? nextMidnight(this.ports.now(), spec.zoneOffset ?? 0) : null;
+    if (spec.zone && zoneOffsetAt(spec.zone, 0) === null)
+      throw new SyncError("bad-request", undefined, { error: `unknown time zone ${spec.zone}` });
+    const recheck = dependsOnTime(parsed.value) ? midnightAfter(this.ports.now(), spec) : null;
     this.sql.tx(() => {
       const old = this.sql.all("SELECT version FROM subscriptions WHERE device_id = ? AND sub_id = ?", device, spec.id)[0];
       this.sql.run("DELETE FROM sub_items WHERE device_id = ? AND sub_id = ?", device, spec.id);
@@ -3457,8 +3513,9 @@ class Subscriptions {
       const sub = this.load(r.device_id, r.sub_id);
       if (!sub)
         continue;
-      this.sql.run("UPDATE subscriptions SET recheck_at = ? WHERE device_id = ? AND sub_id = ?", nextMidnight(now, sub.spec.zoneOffset ?? 0), r.device_id, r.sub_id);
-      sub.row.recheck_at = nextMidnight(now, sub.spec.zoneOffset ?? 0);
+      const next = midnightAfter(now, sub.spec);
+      this.sql.run("UPDATE subscriptions SET recheck_at = ? WHERE device_id = ? AND sub_id = ?", next, r.device_id, r.sub_id);
+      sub.row.recheck_at = next;
       const ids = new Set([
         ...this.sql.all("SELECT file_id FROM sub_items WHERE device_id = ? AND sub_id = ?", r.device_id, r.sub_id).map((x) => x.file_id),
         ...this.sql.all("SELECT file_id FROM files WHERE deleted = 0").map((x) => x.file_id)
@@ -3471,8 +3528,22 @@ class Subscriptions {
     return this.sql.all("SELECT MIN(recheck_at) AS t FROM subscriptions")[0]?.t ?? null;
   }
   drain() {
-    const out = [...this.pending.entries()].map(([k, change]) => ({ device: k.slice(0, k.indexOf("\x00")), change }));
+    const out = [];
+    let stale = false;
+    for (const [k, change] of this.pending) {
+      const device = k.slice(0, k.indexOf("\x00"));
+      const stored = this.sql.all("SELECT version FROM subscriptions WHERE device_id = ? AND sub_id = ?", device, change.id)[0];
+      if (!stored || stored.version !== change.version) {
+        stale = true;
+        continue;
+      }
+      out.push({ device, change });
+    }
     this.pending.clear();
+    if (stale) {
+      this.compiled.clear();
+      this.loaded = false;
+    }
     return out;
   }
   check(sub, fileId, row) {
@@ -3541,7 +3612,8 @@ class Subscriptions {
     const facts = factsOf(row);
     if (!facts)
       return null;
-    const m = matchesOrError(sub.ast, { path: row.path, facts, size: row.size, mtime: row.mtime }, { now: this.ports.now(), zoneOffset: sub.spec.zoneOffset ?? 0 });
+    const now = this.ports.now();
+    const m = matchesOrError(sub.ast, { path: row.path, facts, size: row.size, mtime: row.mtime }, { now, zoneOffset: offsetOf(sub.spec, now) });
     if (!m.ok || !m.value)
       return null;
     const props = {};
@@ -3625,6 +3697,34 @@ function compareValues(a, b) {
   if (typeof a === "number" && typeof b === "number")
     return a - b;
   return String(a).localeCompare(String(b));
+}
+function zoneOffsetAt(zone, at) {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: zone,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "numeric",
+      day: "numeric",
+      hour: "numeric",
+      minute: "numeric",
+      second: "numeric"
+    }).formatToParts(at);
+    const n = (type) => Number(parts.find((p) => p.type === type)?.value);
+    const local = Date.UTC(n("year"), n("month") - 1, n("day"), n("hour"), n("minute"), n("second"));
+    return Math.round((local - Math.floor(at / 1000) * 1000) / 60000);
+  } catch {
+    return null;
+  }
+}
+var offsetOf = (spec, at) => spec.zone ? zoneOffsetAt(spec.zone, at) ?? 0 : spec.zoneOffset ?? 0;
+function midnightAfter(now, spec) {
+  let t = nextMidnight(now, offsetOf(spec, now));
+  if (spec.zone) {
+    for (let i = 0;i < 2; i++)
+      t = nextMidnight(now, offsetOf(spec, t));
+  }
+  return t;
 }
 function nextMidnight(now, zoneOffset) {
   const day = 86400000;
@@ -10371,7 +10471,11 @@ var MIGRATIONS = [
 	);
 	CREATE INDEX IF NOT EXISTS sub_items_file ON sub_items (file_id)
 	`,
-  (sql) => addColumn(sql, "devices", "push_token", "TEXT")
+  (sql) => addColumn(sql, "devices", "push_token", "TEXT"),
+  (sql) => {
+    addColumn(sql, "devices", "last_wake", "INTEGER");
+    addColumn(sql, "devices", "wake_due", "INTEGER");
+  }
 ];
 function addColumn(sql, table, column, type) {
   const has = sql.all(`PRAGMA table_info(${table})`).some((c) => c.name === column);
@@ -10396,6 +10500,8 @@ function migrate(sql) {
 }
 
 // src/core/vault.ts
+var WAKE_GAP_MS = 15000;
+
 class VaultCore {
   sql;
   options;
@@ -10405,11 +10511,13 @@ class VaultCore {
   sharing;
   subs;
   configDir;
+  now;
   constructor(sql, options) {
     this.sql = sql;
     this.options = options;
     migrate(sql);
     const now = options.now ?? Date.now;
+    this.now = now;
     this.configDir = options.configDir ?? ".obsidian";
     this.people = new People(sql, now);
     this.files = new Files(sql, this.configDir, now);
@@ -10433,9 +10541,11 @@ class VaultCore {
     }
     this.subs.tick();
     this.deliverSubs();
+    this.sendDueWakes();
   }
   nextDue() {
-    const due = [this.sharing.nextDue(), this.subs.nextDue()].filter((t) => t !== null);
+    const wake = this.sql.all("SELECT MIN(wake_due) AS t FROM devices WHERE wake_due IS NOT NULL")[0]?.t ?? null;
+    const due = [this.sharing.nextDue(), this.subs.nextDue(), wake].filter((t) => t !== null);
     return due.length ? Math.min(...due) : null;
   }
   subscribe(p, spec) {
@@ -10465,11 +10575,27 @@ class VaultCore {
       }
       if (sent || woken.has(device) || !this.options.push)
         continue;
-      const token = this.sql.all("SELECT push_token AS t FROM devices WHERE device_id = ? AND revoked = 0", device)[0]?.t;
-      if (token) {
-        woken.add(device);
-        this.options.push(device, token);
-      }
+      woken.add(device);
+      this.wake(device);
+    }
+  }
+  wake(device) {
+    const d = this.sql.all("SELECT push_token AS t, last_wake AS last, wake_due AS due FROM devices WHERE device_id = ? AND revoked = 0", device)[0];
+    if (!d?.t || !this.options.push)
+      return;
+    const now = this.now();
+    if (d.last === null || now - d.last >= WAKE_GAP_MS) {
+      this.sql.run("UPDATE devices SET last_wake = ?, wake_due = NULL WHERE device_id = ?", now, device);
+      this.options.push(device, d.t);
+    } else if (d.due === null) {
+      this.sql.run("UPDATE devices SET wake_due = ? WHERE device_id = ?", d.last + WAKE_GAP_MS, device);
+    }
+  }
+  sendDueWakes() {
+    const now = this.now();
+    for (const { device_id } of this.sql.all("SELECT device_id FROM devices WHERE wake_due IS NOT NULL AND wake_due <= ?", now)) {
+      this.sql.run("UPDATE devices SET wake_due = NULL WHERE device_id = ?", device_id);
+      this.wake(device_id);
     }
   }
   setup(personName, deviceName, publicKey) {
@@ -10811,7 +10937,11 @@ class VaultRoom extends DurableObject {
         }
       }
     };
-    this.core = new VaultCore(sql, { conns: () => ctx.getWebSockets().map((ws) => this.wrap(ws)) });
+    const relay = env.PUSH_RELAY ? new RelayClient(sql, env.PUSH_RELAY.replace(/\/$/, "")) : null;
+    this.core = new VaultCore(sql, {
+      conns: () => ctx.getWebSockets().map((ws) => this.wrap(ws)),
+      push: relay ? (device, token) => ctx.waitUntil(relay.wake(device, token)) : undefined
+    });
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(PING, PONG));
   }
   async call(method, args) {
@@ -10877,7 +11007,7 @@ class VaultRoom extends DurableObject {
 // src/worker/entry.ts
 var entry_default = {
   fetch(request, env) {
-    return fetch({ request, env });
+    return fetch2({ request, env });
   }
 };
 export {
