@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.2. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.3. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   chunkMin: 512 * 1024,
@@ -949,7 +949,7 @@ async function verifyEd25519(publicKeyB64, message, signatureB64) {
 var PROTOCOL_VERSION = 1;
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.2";
+var SERVER_VERSION = "0.1.3";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 
@@ -2780,6 +2780,7 @@ function mayWritePath(reader, path, configDir) {
 }
 
 // src/core/rows.ts
+var handedFrom = (row) => row.handed_from ? JSON.parse(row.handed_from) : [];
 var pathKey = (path, scope, owner) => (scope === "person" ? `${owner}\x00${path}` : `\x00${path}`).toLowerCase();
 function getFile(sql, fileId) {
   return sql.all("SELECT * FROM files WHERE file_id = ?", fileId)[0] ?? null;
@@ -9865,7 +9866,8 @@ class Sharing {
   }
   target(person, row, previous) {
     const file = { path: row.path, owner: row.owner, scope: row.scope, facts: factsOf2(row) };
-    const rules = this.rules(row.owner).filter((r) => !r.from || r.from === row.handed_from);
+    const from = handedFrom(row);
+    const rules = this.rules(row.owner).filter((r) => !r.from || from.includes(r.from));
     if (row.kind === "note" || classifyPath(row.path, { configDir: this.configDir }) === "note")
       return accessFor(person, file, rules, previous);
     const embedders = this.embedders(row);
@@ -10058,7 +10060,8 @@ class VaultCore {
           this.sql.run("UPDATE files SET deleted = 1, version = version + 1 WHERE file_id = ?", row.file_id);
           this.files.log(row.file_id, "delete", row.path, null, personId);
         } else {
-          this.sql.run("UPDATE files SET owner = ?, handed_from = ?, version = version + 1 WHERE file_id = ?", reader.person, personId, row.file_id);
+          const chain = JSON.stringify([...handedFrom(row), personId]);
+          this.sql.run("UPDATE files SET owner = ?, handed_from = ?, version = version + 1 WHERE file_id = ?", reader.person, chain, row.file_id);
           this.sql.run("DELETE FROM access WHERE file_id = ? AND person_id = ?", row.file_id, reader.person);
           this.files.log(row.file_id, row.kind === "note" ? "note" : "put", row.path, null, reader.person);
         }
