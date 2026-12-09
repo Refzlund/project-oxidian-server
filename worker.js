@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.10. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.11. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   chunkMin: 512 * 1024,
@@ -1011,7 +1011,7 @@ var relaySignature = (key, body) => hmac(key, body);
 var PROTOCOL_VERSION = 1;
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.10";
+var SERVER_VERSION = "0.1.11";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 
@@ -3478,7 +3478,9 @@ function getFile(sql, fileId) {
   return sql.all("SELECT * FROM files WHERE file_id = ?", fileId)[0] ?? null;
 }
 function chunksOf(sql, fileId, version) {
-  return sql.all("SELECT hash, size FROM file_chunks WHERE file_id = ? AND version = ? ORDER BY ord", fileId, version);
+  return sql.all(`SELECT hash, size FROM file_chunks WHERE file_id = ? AND version = (
+			SELECT MAX(version) FROM file_chunks WHERE file_id = ? AND version <= ?
+		) ORDER BY ord`, fileId, fileId, version);
 }
 function toMeta(sql, row, level) {
   const meta = {
@@ -9782,7 +9784,8 @@ class Files {
     this.sql.run("INSERT OR IGNORE INTO chunks (hash, size, created) VALUES (?, ?, ?)", hash, size, this.now());
   }
   canReadChunk(reader, hash) {
-    const rows = this.sql.all(`SELECT f.* FROM file_chunks fc JOIN files f ON f.file_id = fc.file_id AND f.version = fc.version
+    const rows = this.sql.all(`SELECT f.* FROM file_chunks fc JOIN files f ON f.file_id = fc.file_id
+			 AND fc.version = (SELECT MAX(version) FROM file_chunks WHERE file_id = f.file_id AND version <= f.version)
 			 WHERE fc.hash = ? AND f.deleted = 0 LIMIT 50`, hash);
     return rows.some((row) => this.sharing.level(reader, row) !== "hidden");
   }
