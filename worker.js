@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.16. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.17. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   chunkMin: 512 * 1024,
@@ -970,7 +970,7 @@ function parse(schema, value) {
   return result.success ? result.output : null;
 }
 // ../packages/protocol/src/frames.ts
-var FRAME = { update: 1, awareness: 2 };
+var FRAME = { update: 1, awareness: 2, updates: 3 };
 function encodeFrame(frame) {
   const id = new TextEncoder().encode(frame.file);
   if (id.length > 255)
@@ -987,13 +987,33 @@ function decodeFrame(data) {
   if (bytes.length < 2)
     return null;
   const type = bytes[0];
-  if (type !== FRAME.update && type !== FRAME.awareness)
+  if (type !== FRAME.update && type !== FRAME.awareness && type !== FRAME.updates)
     return null;
   const len = bytes[1];
   if (bytes.length < 2 + len)
     return null;
   const file = new TextDecoder().decode(bytes.subarray(2, 2 + len));
   return { type, file, payload: bytes.slice(2 + len) };
+}
+function decodeUpdates(payload) {
+  const dec = new TextDecoder;
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const parts = [];
+  let at = 0;
+  while (at < payload.length) {
+    const len = payload[at++];
+    if (at + len + 4 > payload.length)
+      return null;
+    const key = dec.decode(payload.subarray(at, at + len));
+    at += len;
+    const size = view.getUint32(at);
+    at += 4;
+    if (at + size > payload.length)
+      return null;
+    parts.push([key, payload.slice(at, at + size)]);
+    at += size;
+  }
+  return parts.length ? parts : null;
 }
 // ../packages/protocol/src/auth.ts
 function sessionChallenge(vault, device, at) {
@@ -1019,7 +1039,7 @@ var relaySignature = (key, body) => hmac(key, body);
 var PROTOCOL_VERSION = 1;
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.16";
+var SERVER_VERSION = "0.1.17";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 
@@ -11469,7 +11489,9 @@ class VaultCore {
         this.frame(conn, reader, data);
     } catch (e) {
       const code = e instanceof SyncError ? e.code : "bad-request";
-      conn.send(JSON.stringify({ t: "error", code }));
+      const frame = typeof data === "string" ? null : decodeFrame(data);
+      const file = frame && frame.type !== FRAME.awareness ? fileOfKey(frame.file) : undefined;
+      conn.send(JSON.stringify({ t: "error", code, ...file ? { file } : {} }));
     }
   }
   control(conn, reader, text) {
@@ -11486,7 +11508,8 @@ class VaultCore {
         person: conn.principal.person,
         device: conn.principal.device,
         head: this.files.head(),
-        mark: this.appliedMark(conn.principal.device)
+        mark: this.appliedMark(conn.principal.device),
+        version: SERVER_VERSION
       };
       conn.send(JSON.stringify(welcome));
       return;
@@ -11537,9 +11560,15 @@ class VaultCore {
     const fileId = frame ? fileOfKey(frame.file) : "";
     if (!frame || !conn.open.has(fileId))
       throw new SyncError("bad-request");
-    if (frame.type === FRAME.update) {
+    if (frame.type === FRAME.update || frame.type === FRAME.updates) {
+      let parts = [[frame.file, frame.payload]];
+      if (frame.type === FRAME.updates) {
+        parts = decodeUpdates(frame.payload);
+        if (!parts || frame.file !== fileId || parts.some(([k]) => fileOfKey(k) !== fileId))
+          throw new SyncError("bad-request");
+      }
       try {
-        this.applyNoteUpdate(reader, frame.file, frame.payload, conn);
+        this.applyNoteUpdates(reader, fileId, parts, conn);
       } catch (e) {
         if (e instanceof SyncError && e.code === "old-epoch") {
           const layout = this.segments.layout(fileId);
@@ -11561,7 +11590,9 @@ class VaultCore {
     }
   }
   applyNoteUpdate(reader, key, update, from) {
-    const fileId = fileOfKey(key);
+    this.applyNoteUpdates(reader, fileOfKey(key), [[key, update]], from);
+  }
+  applyNoteUpdates(reader, fileId, parts, from) {
     const row = getFile(this.sql, fileId);
     if (!row || row.kind !== "note" || row.deleted)
       throw new SyncError("not-found");
@@ -11571,24 +11602,43 @@ class VaultCore {
     if (level !== "edit")
       throw new SyncError("forbidden");
     let split = null;
-    const result = this.sql.tx(() => {
-      const applied = this.segments.apply(key, update, row.path, false);
-      if (!applied)
-        return null;
-      if (applied.facts)
-        this.noteFactsChanged(reader, row, applied.facts);
-      const near = this.segments.splitIfNear(key, row.path, false);
-      if (near) {
-        this.noteFactsChanged(reader, getFile(this.sql, fileId), near.facts);
-        split = near.layout;
-      }
-      this.files.log(fileId, "note", row.path);
-      return true;
-    });
+    const changed = [];
+    let result;
+    try {
+      result = this.sql.tx(() => {
+        let facts = null;
+        for (const [key, update] of parts) {
+          const applied = this.segments.apply(key, update, row.path, false);
+          if (!applied)
+            continue;
+          changed.push([key, update]);
+          if (applied.facts)
+            facts = applied.facts;
+        }
+        if (!changed.length)
+          return null;
+        if (facts)
+          this.noteFactsChanged(reader, row, facts);
+        for (const [key] of changed) {
+          const near = this.segments.splitIfNear(key, row.path, false);
+          if (near) {
+            this.noteFactsChanged(reader, getFile(this.sql, fileId), near.facts);
+            split = near.layout;
+            break;
+          }
+        }
+        this.files.log(fileId, "note", row.path);
+        return true;
+      });
+    } catch (e) {
+      if (parts.length > 1)
+        this.segments.forget(fileId);
+      throw e;
+    }
     if (!result)
       return;
     const updated = getFile(this.sql, fileId);
-    const out = encodeFrame({ type: FRAME.update, file: key, payload: update });
+    const outs = changed.map(([key, update]) => encodeFrame({ type: FRAME.update, file: key, payload: update }));
     for (const other of this.options.conns()) {
       if (!other.open.has(fileId) || other === from)
         continue;
@@ -11597,7 +11647,8 @@ class VaultCore {
         other.save();
         other.send(JSON.stringify({ t: "closed", file: fileId, reason: "hidden" }));
       } else
-        other.send(out);
+        for (const out of outs)
+          other.send(out);
     }
     if (split)
       this.announceLayout(fileId, split);
