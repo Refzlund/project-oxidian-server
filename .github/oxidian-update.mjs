@@ -43,5 +43,7 @@ merged.r2_buckets = (upstream.r2_buckets ?? []).map((b) => {
 	const own = (mine.r2_buckets ?? []).find((x) => x.binding === b.binding);
 	return own ? { ...b, bucket_name: own.bucket_name } : b;
 });
+// Tells the server which repository it deploys from, so Oxidian's "Check for updates" can run this workflow.
+if (/^[\w.-]+\/[\w.-]+$/.test(process.env.GITHUB_REPOSITORY ?? '')) merged.vars = { ...(merged.vars ?? {}), OXIDIAN_REPO: process.env.GITHUB_REPOSITORY };
 writeFileSync('wrangler.jsonc', JSON.stringify(merged, null, '\t') + '\n');
 console.log('Updated to Oxidian server', JSON.parse(readFileSync('package.json', 'utf8')).version);

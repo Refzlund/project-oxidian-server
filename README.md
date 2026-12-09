@@ -18,9 +18,15 @@ bucket names, and pushes; Cloudflare then redeploys by itself. To update straigh
 server → Run workflow**. If GitHub asks, enable Actions for the repository first. (GitHub pauses scheduled workflows
 in repositories with no activity for 60 days; running it once by hand starts it again.)
 
+**Updating from Obsidian:** **Settings → Oxidian → Updates → Check for server updates** runs that workflow for you
+when a newer server is out, then waits until your server reports the new version. It needs a fine-grained GitHub
+token (GitHub → Settings → Developer settings → Fine-grained tokens) with access to only this repository and the
+permission **Actions: Read and write**, kept in Obsidian's keychain under **GitHub token**. Without a token the
+button opens this workflow's page.
+
 **Turning automatic updates off:** switch off "Update the server automatically" in Oxidian's settings, and add a
 repository variable `OXIDIAN_SERVER_URL` with your server's address (Settings → Secrets and variables → Actions →
 Variables), so the scheduled run can read that setting. Without the variable, scheduled runs always update.
 
 This repository is generated from the Project Oxidian sources; changes here are overwritten by the next release.
-Server 0.1.15.
+Server 0.1.16.

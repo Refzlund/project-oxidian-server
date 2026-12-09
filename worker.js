@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.15. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.16. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   chunkMin: 512 * 1024,
@@ -19,7 +19,7 @@ var LIMITS = {
   segmentTarget: 256 * 1024,
   segmentSplitAt: 512 * 1024,
   segmentHardCap: 1024 * 1024,
-  noteLiveMax: 4 * 1024 * 1024,
+  noteLiveMax: 16 * 1024 * 1024,
   noteMemoryBudget: 32 * 1024 * 1024,
   compactEvery: 200,
   inviteMs: 24 * 3600000,
@@ -865,6 +865,7 @@ function safeParse(schema, input, config$1) {
 var id = pipe(string(), regex(/^[A-Za-z0-9_-]{1,64}$/));
 var hash = pipe(string(), regex(/^[0-9a-f]{64}$/));
 var b64 = pipe(string(), regex(/^[A-Za-z0-9+/=]*$/));
+var segKey = pipe(string(), regex(/^[A-Za-z0-9_-]{1,64}(~\d{1,9})?$/));
 var path = pipe(string(), minLength(1), maxLength(1024), check((p) => !p.startsWith("/") && !p.split("/").some((s) => s === "" || s === "." || s === ".."), "bad path"));
 var name = pipe(string(), trim(), minLength(1), maxLength(80));
 var count = pipe(number(), integer(), minValue(0));
@@ -906,7 +907,7 @@ var CommitOpSchema = variant("op", [
     mtime: count,
     chunks: array(ChunkRefSchema)
   }),
-  object({ op: literal("note"), path, update: b64, mtime: count }),
+  object({ op: literal("note"), path, update: b64, mtime: count, segments: optional(pipe(array(b64), minLength(2), maxLength(200))) }),
   object({ op: literal("delete"), fileId: id, base: count }),
   object({ op: literal("rename"), fileId: id, to: path, base: count })
 ]);
@@ -915,6 +916,12 @@ var CommitRequest = object({
   marker: optional(count)
 });
 var NoteUpdateRequest = object({ update: b64 });
+var LayoutRequest = object({
+  base: count,
+  replace: pipe(array(segKey), minLength(1), maxLength(20)),
+  svs: pipe(array(b64), minLength(1), maxLength(20)),
+  segments: pipe(array(b64), minLength(1), maxLength(40))
+});
 var MarkRequest = object({ n: count });
 var AutoUpdateRequest = object({ on: boolean() });
 var RemovePersonRequest = object({ personId: id });
@@ -952,7 +959,7 @@ var WidgetCommandSchema = variant("t", [
 var WidgetRequest = object({ cmd: WidgetCommandSchema });
 var ClientMessage = variant("t", [
   object({ t: literal("hello"), v: number() }),
-  object({ t: literal("open"), file: id, sv: b64 }),
+  object({ t: literal("open"), file: id, sv: b64, svs: optional(record(segKey, b64)) }),
   object({ t: literal("close"), file: id }),
   object({ t: literal("mark"), n: count }),
   object({ t: literal("subscribe"), sub: SubscriptionSchema }),
@@ -1012,7 +1019,7 @@ var relaySignature = (key, body) => hmac(key, body);
 var PROTOCOL_VERSION = 1;
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.15";
+var SERVER_VERSION = "0.1.16";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 
@@ -2559,7 +2566,8 @@ var CORS = {
 async function route(request, platform) {
   const url = new URL(request.url);
   if (url.pathname === "/api/health") {
-    return json({ ok: true, protocol: PROTOCOL_VERSION, version: SERVER_VERSION, autoUpdate: await platform.setup.autoUpdate() });
+    const repo = platform.repo && /^[\w.-]+\/[\w.-]+$/.test(platform.repo) ? platform.repo : undefined;
+    return json({ ok: true, protocol: PROTOCOL_VERSION, version: SERVER_VERSION, autoUpdate: await platform.setup.autoUpdate(), ...repo ? { repo } : {} });
   }
   if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/setup")) {
     const state = await platform.setup.pageOpened();
@@ -2612,7 +2620,8 @@ async function route(request, platform) {
     return fail("not-found");
   if (method === "POST" && rest === "claim") {
     const req = await body(ClaimRequest);
-    return json(await call("claim", req.code, req.personName, req.deviceName, req.publicKey, vaultId));
+    const recoveryHash = await sha256(utf8.encode(req.code));
+    return json(await call("claim", req.code, req.personName, req.deviceName, req.publicKey, vaultId, recoveryHash));
   }
   if (method === "POST" && rest === "session") {
     const req = await body(SessionRequest);
@@ -2646,6 +2655,17 @@ async function route(request, platform) {
   if (method === "POST" && rest === "invites") {
     const req = await body(InviteRequest);
     return json({ code: await call("invite", p, req.kind, req.admin, req.folders) });
+  }
+  if (method === "POST" && rest === "recovery") {
+    const code = randomId(24);
+    const made = await call("setRecovery", p, await sha256(utf8.encode(code)));
+    return json({ code, ...made });
+  }
+  if (method === "GET" && rest === "recovery")
+    return json(await call("recovery", p));
+  if (method === "POST" && rest === "recovery/cancel") {
+    await call("cancelRecovery", p);
+    return json({ ok: true });
   }
   if (method === "GET" && rest === "people")
     return json(await call("listPeople", p));
@@ -2745,7 +2765,14 @@ async function route(request, platform) {
   const file = /^files\/([A-Za-z0-9_-]+)$/.exec(rest);
   if (file && method === "GET")
     return json(await call("file", p, file[1]));
-  const note = /^notes\/([A-Za-z0-9_-]+)$/.exec(rest);
+  const layout = /^notes\/([A-Za-z0-9_-]+)\/layout$/.exec(rest);
+  if (layout && method === "GET")
+    return json(await call("noteLayout", p, layout[1]));
+  if (layout && method === "POST") {
+    const req = await body(LayoutRequest);
+    return json(await call("proposeLayout", p, layout[1], req.base, req.replace, req.svs, req.segments));
+  }
+  const note = /^notes\/([A-Za-z0-9_-]+(?:~\d{1,9})?)$/.exec(rest);
   if (note && method === "GET")
     return json(await call("noteState", p, note[1], url.searchParams.get("sv") ?? ""));
   if (note && method === "POST") {
@@ -2835,6 +2862,7 @@ function platform(env) {
     setup: serverSetup(env),
     secret: env.SESSION_SECRET || undefined,
     setupKey: env.SETUP_KEY,
+    repo: env.OXIDIAN_REPO || undefined,
     upgrade(request, vaultId, principal) {
       const url = new URL("https://vault.internal/socket");
       url.searchParams.set("principal", JSON.stringify(principal));
@@ -2856,6 +2884,9 @@ var RPC_METHODS = [
   "deviceKey",
   "invite",
   "invitePreview",
+  "setRecovery",
+  "recovery",
+  "cancelRecovery",
   "requireAdmin",
   "listPeople",
   "revokeDevice",
@@ -2870,6 +2901,8 @@ var RPC_METHODS = [
   "file",
   "noteState",
   "noteUpdate",
+  "noteLayout",
+  "proposeLayout",
   "rules",
   "setRules",
   "release",
@@ -9727,6 +9760,38 @@ if (glo[importIdentifier] === true) {
 }
 glo[importIdentifier] = true;
 
+// ../packages/notes/src/segments.ts
+var segmentKey = (fileId, n) => `${fileId}~${n}`;
+var fileOfKey = (key) => key.split("~")[0];
+var singleLayout = (fileId) => ({ layout: 0, keys: [fileId] });
+var joinTexts = (texts) => texts.map((t) => t.toString()).join("");
+function applyChange(texts, from, to, insert, origin) {
+  let offset = 0;
+  let inserted = !insert;
+  for (let i = 0;i < texts.length; i++) {
+    const t = texts[i];
+    const len = t.length;
+    const segStart = offset;
+    const segEnd = offset + len;
+    offset = segEnd;
+    const delFrom = Math.max(from, segStart);
+    const delTo = Math.min(to, segEnd);
+    const insertHere = !inserted && from >= segStart && from <= segEnd;
+    if (delTo <= delFrom && !insertHere)
+      continue;
+    t.doc.transact(() => {
+      if (delTo > delFrom)
+        t.delete(delFrom - segStart, delTo - delFrom);
+      if (insertHere) {
+        t.insert(from - segStart, insert);
+        inserted = true;
+      }
+    }, origin);
+  }
+  if (!inserted && texts.length)
+    texts[texts.length - 1].doc.transact(() => texts[texts.length - 1].insert(texts[texts.length - 1].length, insert), origin);
+}
+
 // ../packages/notes/src/index.ts
 var TEXT_KEY = "content";
 var textOf = (doc) => doc.getText(TEXT_KEY);
@@ -10008,7 +10073,7 @@ class Files {
     this.taken(reader, key);
     const fileId = randomId(12);
     this.sql.run("INSERT INTO files (file_id, path, scope, owner, kind, version, mtime, path_key) VALUES (?, ?, ?, ?, ?, 1, ?, ?)", fileId, op.path, scope, reader.person, "note", op.mtime, key);
-    const facts = notes.create(fileId, fromBase64(op.update), op.path);
+    const facts = notes.create(fileId, op.segments?.length ? op.segments.map(fromBase64) : [fromBase64(op.update)], op.path);
     this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", facts.facts, fileId);
     this.log(fileId, "note", op.path);
     this.holdNew(fileId, scope);
@@ -10093,7 +10158,7 @@ class NoteHost {
     }
     return { update: missing, sv: encodeStateVector(doc) };
   }
-  apply(fileId, update, path, wasPrivate) {
+  apply(fileId, update, path, wasPrivate, options = {}) {
     const entry = this.load(fileId);
     const textBefore = textOf(entry.doc).toString();
     let changed = false;
@@ -10110,6 +10175,7 @@ class NoteHost {
     if (!changed)
       return null;
     try {
+      options.check?.(textOf(entry.doc).toString());
       this.store(fileId, update);
       entry.stored++;
       if (entry.stored >= LIMITS.compactEvery)
@@ -10121,11 +10187,30 @@ class NoteHost {
     const text = textOf(entry.doc).toString();
     entry.cost = text.length * 2;
     this.evict();
-    return { facts: text === textBefore ? null : factsOf2(path, text, wasPrivate) };
+    const textChanged = text !== textBefore;
+    return { facts: textChanged && options.facts !== false ? factsOf2(path, text, wasPrivate) : null, textChanged };
   }
   forget(fileId) {
     this.loaded.get(fileId)?.doc.destroy();
     this.loaded.delete(fileId);
+  }
+  createSegment(key, update) {
+    let doc;
+    try {
+      doc = docFrom(update);
+    } catch {
+      throw new SyncError("bad-request");
+    }
+    this.store(key, update);
+    this.remember(key, { doc, stored: 1, used: 0, cost: 0 });
+    return textOf(doc).toString();
+  }
+  stateVector(key) {
+    return encodeStateVector(this.load(key).doc);
+  }
+  remove(key) {
+    this.forget(key);
+    this.sql.run("DELETE FROM note_parts WHERE file_id = ?", key);
   }
   store(fileId, update) {
     const next = (this.sql.all("SELECT MAX(upd) AS n FROM note_parts WHERE file_id = ?", fileId)[0]?.n ?? 0) + 1;
@@ -10198,7 +10283,197 @@ function factsOf2(path, text, fallback) {
   return { private: isPrivate(result.value.properties), facts: JSON.stringify(result.value) };
 }
 
+// src/core/segments.ts
+class NoteSegments {
+  sql;
+  notes;
+  constructor(sql, notes) {
+    this.sql = sql;
+    this.notes = notes;
+  }
+  layout(fileId) {
+    const row = this.sql.all("SELECT layout, keys FROM note_layouts WHERE file_id = ?", fileId)[0];
+    return row ? { layout: row.layout, keys: JSON.parse(row.keys) } : singleLayout(fileId);
+  }
+  segmented(fileId) {
+    return this.layout(fileId).keys[0] !== fileId;
+  }
+  create(fileId, updates, path) {
+    if (updates.length === 1)
+      return this.notes.create(fileId, updates[0], path);
+    const keys = updates.map((_, i) => segmentKey(fileId, i + 1));
+    updates.forEach((u, i) => {
+      const text = this.notes.createSegment(keys[i], u);
+      if (text.length > LIMITS.segmentHardCap)
+        throw new SyncError("too-large");
+    });
+    this.sql.run("INSERT INTO note_layouts (file_id, layout, keys, next) VALUES (?, 1, ?, ?)", fileId, JSON.stringify(keys), keys.length + 1);
+    return this.readFrom(fileId, path, 0, true);
+  }
+  text(fileId) {
+    return this.layout(fileId).keys.map((k) => this.notes.text(k)).join("");
+  }
+  apply(key, update, path, wasPrivate) {
+    const fileId = fileOfKey(key);
+    const layout = this.layout(fileId);
+    const at = layout.keys.indexOf(key);
+    if (at < 0)
+      throw new SyncError("old-epoch");
+    if (layout.keys.length === 1 && key === fileId) {
+      const r = this.notes.apply(key, update, path, wasPrivate, { check: (t) => this.cap(t) });
+      return r && { facts: r.facts };
+    }
+    const r = this.notes.apply(key, update, path, wasPrivate, { facts: false, check: (t) => this.cap(t) });
+    if (!r)
+      return null;
+    return { facts: r.textChanged ? this.readFrom(fileId, path, at, wasPrivate) : null };
+  }
+  cap(text) {
+    if (text.length > LIMITS.segmentHardCap)
+      throw new SyncError("too-large");
+  }
+  propose(fileId, base, replace, svs, updates, path, wasPrivate) {
+    const current = this.layout(fileId);
+    if (current.layout !== base)
+      throw new SyncError("conflict");
+    const at = current.keys.indexOf(replace[0]);
+    if (at < 0 || replace.length !== svs.length || replace.some((k, i) => current.keys[at + i] !== k) || !updates.length)
+      throw new SyncError("bad-request");
+    let oldText = "";
+    replace.forEach((k, i) => {
+      if (!sameVector(this.notes.stateVector(k), svs[i]))
+        throw new SyncError("conflict");
+      oldText += this.notes.text(k);
+    });
+    const docs = updates.map((u) => {
+      try {
+        return docFrom(u);
+      } catch {
+        throw new SyncError("bad-request");
+      }
+    });
+    const newText = docs.map((d) => textOf(d).toString()).join("");
+    docs.forEach((d) => d.destroy());
+    if (newText !== oldText)
+      throw new SyncError("bad-request");
+    return this.replaceSegments(fileId, current, at, replace.length, updates, path, wasPrivate);
+  }
+  splitIfNear(key, path, wasPrivate) {
+    const text = this.notes.text(key);
+    if (text.length <= LIMITS.segmentHardCap * 3 / 4)
+      return null;
+    const fileId = fileOfKey(key);
+    const current = this.layout(fileId);
+    const at = current.keys.indexOf(key);
+    const cut = splitPoint(text, at === 0);
+    if (cut <= 0 || cut >= text.length)
+      return null;
+    return this.replaceSegments(fileId, current, at, 1, [freshUpdate(text.slice(0, cut)), freshUpdate(text.slice(cut))], path, wasPrivate);
+  }
+  replaceSegments(fileId, current, at, count, updates, path, wasPrivate) {
+    const row = this.sql.all("SELECT next FROM note_layouts WHERE file_id = ?", fileId)[0];
+    let next = row?.next ?? 1;
+    const fresh = updates.map(() => segmentKey(fileId, next++));
+    updates.forEach((u, i) => {
+      if (this.notes.createSegment(fresh[i], u).length > LIMITS.segmentHardCap)
+        throw new SyncError("too-large");
+    });
+    const keys = [...current.keys.slice(0, at), ...fresh, ...current.keys.slice(at + count)];
+    const layout = { layout: current.layout + 1, keys };
+    this.sql.run(`INSERT INTO note_layouts (file_id, layout, keys, next) VALUES (?, ?, ?, ?)
+			 ON CONFLICT (file_id) DO UPDATE SET layout = excluded.layout, keys = excluded.keys, next = excluded.next`, fileId, layout.layout, JSON.stringify(keys), next);
+    for (const k of current.keys.slice(at, at + count)) {
+      this.notes.remove(k);
+      this.sql.run("DELETE FROM seg_facts WHERE seg_key = ?", k);
+    }
+    return { layout, facts: keys.length === 1 && keys[0] === fileId ? factsOf2(path, this.notes.text(fileId), wasPrivate) : this.readFrom(fileId, path, at, wasPrivate) };
+  }
+  forget(fileId) {
+    for (const k of this.layout(fileId).keys)
+      this.notes.forget(k);
+  }
+  readFrom(fileId, path, from, wasPrivate) {
+    const keys = this.layout(fileId).keys;
+    const stored = new Map(this.sql.all("SELECT * FROM seg_facts WHERE file_id = ?", fileId).map((r) => [r.seg_key, { key: r.seg_key, start: JSON.parse(r.start_state), end: JSON.parse(r.end_state), facts: JSON.parse(r.facts) }]));
+    let start = from === 0 ? START : stored.get(keys[from - 1])?.end ?? START;
+    for (let i = from;i < keys.length; i++) {
+      const before = stored.get(keys[i]);
+      if (i > from && before && JSON.stringify(before.start) === JSON.stringify(start))
+        break;
+      const reader = createFactsReader(path, start);
+      reader.push(this.notes.text(keys[i]));
+      const { facts, endState } = reader.end(i === keys.length - 1);
+      const seg = { key: keys[i], start, end: endState, facts: facts.ok ? facts.value : { error: facts.error.error } };
+      stored.set(keys[i], seg);
+      this.sql.run(`INSERT INTO seg_facts (seg_key, file_id, start_state, end_state, facts) VALUES (?, ?, ?, ?, ?)
+				 ON CONFLICT (seg_key) DO UPDATE SET start_state = excluded.start_state, end_state = excluded.end_state, facts = excluded.facts`, keys[i], fileId, JSON.stringify(start), JSON.stringify(endState), JSON.stringify(seg.facts));
+      start = endState;
+    }
+    return combine(keys.map((k) => stored.get(k)), wasPrivate);
+  }
+}
+function combine(segs, wasPrivate) {
+  const all = segs.map((s) => s?.facts ?? { error: "unread" });
+  const bad = all.find((f) => ("error" in f));
+  if (bad)
+    return { private: wasPrivate, facts: JSON.stringify({ error: bad.error }) };
+  const ok = all;
+  const uniq = (xs) => [...new Set(xs)];
+  const facts = {
+    properties: ok[0].properties,
+    tags: uniq(ok.flatMap((f) => f.tags)),
+    links: uniq(ok.flatMap((f) => f.links)),
+    embeds: uniq(ok.flatMap((f) => f.embeds)),
+    hasCode: ok.some((f) => f.hasCode)
+  };
+  return { private: isPrivate(facts.properties), facts: JSON.stringify(facts) };
+}
+function sameVector(a, b) {
+  const da = decodeStateVector(a);
+  const db = decodeStateVector(b);
+  if (da.size !== db.size)
+    return false;
+  for (const [k, v] of da)
+    if (db.get(k) !== v)
+      return false;
+  return true;
+}
+function freshUpdate(text) {
+  const d = new Doc;
+  textOf(d).insert(0, text);
+  const u = encodeStateAsUpdate(d);
+  d.destroy();
+  return u;
+}
+function splitPoint(text, first) {
+  const mid = Math.floor(text.length / 2);
+  let fm = 0;
+  if (first && text.startsWith("---")) {
+    const m = /\r?\n---[ \t]*(\r?\n|$)/g;
+    m.lastIndex = 3;
+    const r = m.exec(text);
+    fm = r ? r.index + r[0].length : 0;
+  }
+  const after = text.indexOf(`
+`, Math.max(mid, fm));
+  if (after !== -1 && after + 1 < text.length)
+    return after + 1;
+  const before = text.lastIndexOf(`
+`, mid);
+  if (before > fm)
+    return before + 1;
+  let p = Math.max(mid, fm);
+  if (/[\uDC00-\uDFFF]/.test(text[p] ?? ""))
+    p--;
+  if (text[p - 1] === "\r" && text[p] === `
+`)
+    p--;
+  return p;
+}
+
 // src/core/people.ts
+var RECOVERY = "rh:";
+
 class People {
   sql;
   now;
@@ -10230,9 +10505,26 @@ class People {
       this.sql.run("UPDATE invites SET folders = ? WHERE code = ?", JSON.stringify(scope), code);
     return code;
   }
-  claim(code, personName, deviceName, publicKey) {
+  setRecovery(reader, hash) {
     return this.sql.tx(() => {
-      const invite = this.sql.all("SELECT kind, person_id, admin, expires, used, folders FROM invites WHERE code = ?", code)[0];
+      this.sql.run("DELETE FROM invites WHERE kind = 'recovery' AND person_id = ?", reader.person);
+      const created = this.now();
+      this.sql.run("INSERT INTO invites (code, kind, person_id, admin, created_by, expires, created) VALUES (?, 'recovery', ?, 0, ?, ?, ?)", RECOVERY + hash, reader.person, reader.person, Number.MAX_SAFE_INTEGER, created);
+      return { created };
+    });
+  }
+  recovery(reader) {
+    const row = this.sql.all("SELECT created FROM invites WHERE kind = 'recovery' AND person_id = ? AND used = 0", reader.person)[0];
+    return { created: row ? row.created ?? 0 : null };
+  }
+  cancelRecovery(reader) {
+    this.sql.run("DELETE FROM invites WHERE kind = 'recovery' AND person_id = ?", reader.person);
+  }
+  claim(code, personName, deviceName, publicKey, recoveryHash) {
+    return this.sql.tx(() => {
+      const invite = this.sql.all("SELECT kind, person_id, admin, expires, used, folders FROM invites WHERE code = ? AND kind != 'recovery'", code)[0] ?? (recoveryHash && /^[0-9a-f]{64}$/.test(recoveryHash) ? this.sql.all("SELECT kind, person_id, admin, expires, used, folders FROM invites WHERE code = ? AND kind = 'recovery'", RECOVERY + recoveryHash)[0] : undefined);
+      if (invite?.kind === "recovery")
+        code = RECOVERY + recoveryHash;
       if (!invite || invite.used || invite.expires < this.now())
         throw new SyncError("invite-used");
       this.sql.run("UPDATE invites SET used = 1 WHERE code = ?", code);
@@ -10743,7 +11035,15 @@ var MIGRATIONS = [
 			FROM files WHERE kind = 'blob'`, now);
     sql.run(`INSERT OR IGNORE INTO blob_versions (file_id, version, hash, size, mtime, created, replaced)
 			SELECT DISTINCT fc.file_id, fc.version, '', 0, 0, 0, ? FROM file_chunks fc`, now);
-  }
+  },
+  `
+	CREATE TABLE IF NOT EXISTS note_layouts (file_id TEXT PRIMARY KEY, layout INTEGER NOT NULL, keys TEXT NOT NULL, next INTEGER NOT NULL);
+	CREATE TABLE IF NOT EXISTS seg_facts (
+		seg_key TEXT PRIMARY KEY, file_id TEXT NOT NULL, start_state TEXT NOT NULL, end_state TEXT NOT NULL, facts TEXT NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS seg_facts_file ON seg_facts (file_id)
+	`,
+  (sql) => addColumn(sql, "invites", "created", "INTEGER")
 ];
 function addColumn(sql, table, column, type) {
   const has = sql.all(`PRAGMA table_info(${table})`).some((c) => c.name === column);
@@ -10780,6 +11080,7 @@ class VaultCore {
   people;
   files;
   notes;
+  segments;
   sharing;
   subs;
   configDir;
@@ -10794,6 +11095,7 @@ class VaultCore {
     this.people = new People(sql, now);
     this.files = new Files(sql, this.configDir, now);
     this.notes = new NoteHost(sql);
+    this.segments = new NoteSegments(sql, this.notes);
     this.sharing = new Sharing(sql, this.files, this.people, this.configDir, now);
     this.files.sharing = this.sharing;
     this.subs = new Subscriptions(sql, {
@@ -10806,7 +11108,7 @@ class VaultCore {
           return "hidden";
         return this.sharing.level(reader, row);
       },
-      text: (fileId) => this.notes.text(fileId),
+      text: (fileId) => this.segments.text(fileId),
       now
     });
     this.files.onLog = (fileId) => this.subs.touched(fileId);
@@ -10919,11 +11221,11 @@ class VaultCore {
       this.rememberVault(vault);
     return this.people.setup(personName, deviceName, publicKey);
   }
-  claim(code, personName, deviceName, publicKey, vault) {
+  claim(code, personName, deviceName, publicKey, vault, recoveryHash) {
     if (vault)
       this.rememberVault(vault);
     return this.sql.tx(() => {
-      const joined = this.people.claim(code, personName, deviceName, publicKey);
+      const joined = this.people.claim(code, personName, deviceName, publicKey, recoveryHash);
       this.sharing.addPerson(joined.personId);
       return joined;
     });
@@ -10973,25 +11275,27 @@ class VaultCore {
       throw new SyncError("forbidden");
     if (folders && !inFolders(getFile(this.sql, cmd.fileId).path, folders))
       throw new SyncError("not-found");
-    const doc = new Doc;
-    applyUpdate(doc, this.notes.state(cmd.fileId, encodeStateVector(new Doc)).update);
-    const text = textOf(doc);
-    const edit = cmd.t === "toggle-task" ? toggleTask(text.toString(), cmd.n, cmd.done, cmd.expect) : addTask(text.toString(), cmd.text);
-    if (edit === "not-found" || edit === "conflict")
+    const keys = this.segments.layout(cmd.fileId).keys;
+    const docs = keys.map((k) => {
+      const d = new Doc;
+      applyUpdate(d, this.notes.state(k, encodeStateVector(new Doc)).update);
+      return d;
+    });
+    const texts = docs.map((d) => textOf(d));
+    const whole = joinTexts(texts);
+    const edit = cmd.t === "toggle-task" ? toggleTask(whole, cmd.n, cmd.done, cmd.expect) : addTask(whole, cmd.text);
+    if (edit === "not-found" || edit === "conflict") {
+      docs.forEach((d) => d.destroy());
       throw new SyncError(edit);
-    if (edit) {
-      let update = null;
-      doc.on("update", (u) => update = u);
-      doc.transact(() => {
-        if (edit.remove)
-          text.delete(edit.at, edit.remove);
-        if (edit.insert)
-          text.insert(edit.at, edit.insert);
-      });
-      if (update)
-        this.applyNoteUpdate(reader, cmd.fileId, update, null);
     }
-    doc.destroy();
+    if (edit) {
+      const updates = new Map;
+      docs.forEach((d, i) => d.on("update", (u) => updates.set(keys[i], u)));
+      applyChange(texts, edit.at, edit.at + edit.remove, edit.insert, "widget");
+      for (const [k, u] of updates)
+        this.applyNoteUpdate(reader, k, u, null);
+    }
+    docs.forEach((d) => d.destroy());
     return { fileId: cmd.fileId };
   }
   requireAdmin(p) {
@@ -11005,6 +11309,17 @@ class VaultCore {
   }
   invite(p, kind, admin, folders) {
     return this.people.invite(this.people.authorize(p), kind, admin, folders);
+  }
+  setRecovery(p, hash) {
+    if (!/^[0-9a-f]{64}$/.test(hash))
+      throw new SyncError("bad-request");
+    return this.people.setRecovery(this.people.authorize(p), hash);
+  }
+  recovery(p) {
+    return this.people.recovery(this.people.authorize(p));
+  }
+  cancelRecovery(p) {
+    this.people.cancelRecovery(this.people.authorize(p));
   }
   listPeople(p) {
     this.people.authorize(p);
@@ -11057,7 +11372,7 @@ class VaultCore {
   commit(p, ops, facts = [], marker = 0) {
     const reader = this.people.authorize(p);
     const hold = marker > this.appliedMark(p.device) ? { device: p.device, mark: marker } : null;
-    const results = this.files.commit(reader, ops, { create: (fileId, update, path) => this.notes.create(fileId, update, path) }, facts, hold);
+    const results = this.files.commit(reader, ops, { create: (fileId, updates, path) => this.segments.create(fileId, updates, path) }, facts, hold);
     for (const [i, r] of results.entries()) {
       const op = ops[i];
       if (r.ok && op.op === "delete")
@@ -11076,15 +11391,56 @@ class VaultCore {
   file(p, fileId) {
     return this.files.file(this.people.authorize(p), fileId);
   }
-  noteState(p, fileId, sv) {
+  noteState(p, key, sv) {
     const reader = this.people.authorize(p);
+    const fileId = fileOfKey(key);
     this.readable(reader, fileId);
-    const state = this.notes.state(fileId, fromBase64(sv));
+    if (!this.segments.layout(fileId).keys.includes(key))
+      throw new SyncError("old-epoch");
+    const state = this.notes.state(key, fromBase64(sv));
     return { update: toBase64(state.update), sv: toBase64(state.sv) };
   }
-  noteUpdate(p, fileId, update) {
+  noteUpdate(p, key, update) {
     const reader = this.people.authorize(p);
-    this.applyNoteUpdate(reader, fileId, fromBase64(update), null);
+    this.applyNoteUpdate(reader, key, fromBase64(update), null);
+  }
+  noteLayout(p, fileId) {
+    this.readable(this.people.authorize(p), fileId);
+    return this.segments.layout(fileId);
+  }
+  proposeLayout(p, fileId, base, replace, svs, updates) {
+    const reader = this.people.authorize(p);
+    if (this.readable(reader, fileId) !== "edit")
+      throw new SyncError("forbidden");
+    const row = getFile(this.sql, fileId);
+    const result = this.sql.tx(() => {
+      const r = this.segments.propose(fileId, base, replace, svs.map(fromBase64), updates.map(fromBase64), row.path, !!row.private);
+      this.noteFactsChanged(reader, row, r.facts);
+      this.files.log(fileId, "note", row.path);
+      return r.layout;
+    });
+    this.announceLayout(fileId, result);
+    this.announceHead();
+    return result;
+  }
+  announceLayout(fileId, layout) {
+    const row = getFile(this.sql, fileId);
+    if (!row)
+      return;
+    const msg = JSON.stringify({ t: "layout", file: fileId, layout: layout.layout, keys: layout.keys });
+    for (const c of this.options.conns())
+      if (c.open.has(fileId) && this.levelOf(c, row) !== "hidden")
+        c.send(msg);
+  }
+  noteFactsChanged(reader, row, facts) {
+    this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", facts.facts, row.file_id);
+    const embedsBefore = embedsOf(row.facts ?? "{}");
+    this.sharing.recompute(row.file_id, reader.person);
+    const embeds = embedsOf(facts.facts);
+    if (embeds.join(`
+`) !== embedsBefore.join(`
+`))
+      this.sharing.setEmbeds(row.file_id, embeds, reader.person);
   }
   connected(conn) {
     try {
@@ -11154,37 +11510,58 @@ class VaultCore {
       return;
     }
     const level = this.readable(reader, msg.file);
-    const state = this.notes.state(msg.file, fromBase64(msg.sv));
+    const layout = this.segments.layout(msg.file);
     conn.open.add(msg.file);
     conn.save();
-    const opened = {
-      t: "opened",
-      file: msg.file,
-      update: toBase64(state.update),
-      sv: toBase64(state.sv),
-      level: level === "edit" ? "edit" : "read"
-    };
-    conn.send(JSON.stringify(opened));
+    const lvl = level === "edit" ? "edit" : "read";
+    if (layout.keys.length === 1 && layout.keys[0] === msg.file) {
+      const state = this.notes.state(msg.file, fromBase64(msg.sv));
+      conn.send(JSON.stringify({ t: "opened", file: msg.file, update: toBase64(state.update), sv: toBase64(state.sv), level: lvl, layout: layout.layout, keys: layout.keys }));
+      return;
+    }
+    const svs = {};
+    const missing = [];
+    for (const key of layout.keys) {
+      const theirs = msg.svs?.[key];
+      const state = this.notes.state(key, theirs ? fromBase64(theirs) : encodeStateVector(new Doc));
+      svs[key] = toBase64(state.sv);
+      missing.push([key, state.update]);
+    }
+    conn.send(JSON.stringify({ t: "opened", file: msg.file, update: "", sv: "", level: lvl, layout: layout.layout, keys: layout.keys, svs }));
+    for (const [key, update] of missing)
+      if (update.length > 2)
+        conn.send(encodeFrame({ type: FRAME.update, file: key, payload: update }));
   }
   frame(conn, reader, data) {
     const frame = decodeFrame(data);
-    if (!frame || !conn.open.has(frame.file))
+    const fileId = frame ? fileOfKey(frame.file) : "";
+    if (!frame || !conn.open.has(fileId))
       throw new SyncError("bad-request");
     if (frame.type === FRAME.update) {
-      this.applyNoteUpdate(reader, frame.file, frame.payload, conn);
+      try {
+        this.applyNoteUpdate(reader, frame.file, frame.payload, conn);
+      } catch (e) {
+        if (e instanceof SyncError && e.code === "old-epoch") {
+          const layout = this.segments.layout(fileId);
+          conn.send(JSON.stringify({ t: "layout", file: fileId, layout: layout.layout, keys: layout.keys }));
+          return;
+        }
+        throw e;
+      }
       return;
     }
-    this.readable(reader, frame.file);
-    const row = getFile(this.sql, frame.file);
+    this.readable(reader, fileId);
+    const row = getFile(this.sql, fileId);
     const out = encodeFrame(frame);
     for (const other of this.options.conns()) {
-      if (other === conn || !other.open.has(frame.file))
+      if (other === conn || !other.open.has(fileId))
         continue;
       if (this.levelOf(other, row) !== "hidden")
         other.send(out);
     }
   }
-  applyNoteUpdate(reader, fileId, update, from) {
+  applyNoteUpdate(reader, key, update, from) {
+    const fileId = fileOfKey(key);
     const row = getFile(this.sql, fileId);
     if (!row || row.kind !== "note" || row.deleted)
       throw new SyncError("not-found");
@@ -11193,19 +11570,17 @@ class VaultCore {
       throw new SyncError("not-found");
     if (level !== "edit")
       throw new SyncError("forbidden");
+    let split = null;
     const result = this.sql.tx(() => {
-      const applied = this.notes.apply(fileId, update, row.path, false);
+      const applied = this.segments.apply(key, update, row.path, false);
       if (!applied)
         return null;
-      if (applied.facts) {
-        this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", applied.facts.facts, fileId);
-        const embedsBefore = embedsOf(row.facts ?? "{}");
-        this.sharing.recompute(fileId, reader.person);
-        const embeds = embedsOf(applied.facts.facts);
-        if (embeds.join(`
-`) !== embedsBefore.join(`
-`))
-          this.sharing.setEmbeds(fileId, embeds, reader.person);
+      if (applied.facts)
+        this.noteFactsChanged(reader, row, applied.facts);
+      const near = this.segments.splitIfNear(key, row.path, false);
+      if (near) {
+        this.noteFactsChanged(reader, getFile(this.sql, fileId), near.facts);
+        split = near.layout;
       }
       this.files.log(fileId, "note", row.path);
       return true;
@@ -11213,7 +11588,7 @@ class VaultCore {
     if (!result)
       return;
     const updated = getFile(this.sql, fileId);
-    const out = encodeFrame({ type: FRAME.update, file: fileId, payload: update });
+    const out = encodeFrame({ type: FRAME.update, file: key, payload: update });
     for (const other of this.options.conns()) {
       if (!other.open.has(fileId) || other === from)
         continue;
@@ -11224,6 +11599,8 @@ class VaultCore {
       } else
         other.send(out);
     }
+    if (split)
+      this.announceLayout(fileId, split);
     this.announceHead();
   }
   mark(p, n) {
@@ -11259,7 +11636,7 @@ class VaultCore {
       c.save();
       c.send(JSON.stringify({ t: "closed", file: fileId, reason }));
     }
-    this.notes.forget(fileId);
+    this.segments.forget(fileId);
   }
   enforceOpen() {
     for (const c of this.options.conns()) {
