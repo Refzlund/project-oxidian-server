@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.0. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.1. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   chunkMin: 512 * 1024,
@@ -949,7 +949,7 @@ async function verifyEd25519(publicKeyB64, message, signatureB64) {
 var PROTOCOL_VERSION = 1;
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.0";
+var SERVER_VERSION = "0.1.1";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 
@@ -2367,7 +2367,7 @@ class ServerSetup {
     const stored = await this.store.get();
     if (stored)
       return this.cached = JSON.parse(stored.value);
-    const fresh = { firstSeen: this.now(), secret: randomId(32), claimCode: randomId(18), claimed: false };
+    const fresh = { firstSeen: null, secret: randomId(32), claimCode: randomId(18), claimed: false };
     await this.store.putIf(JSON.stringify(fresh), null);
     const again = await this.store.get();
     return this.cached = again ? JSON.parse(again.value) : fresh;
@@ -2375,22 +2375,49 @@ class ServerSetup {
   async secret() {
     return (await this.state()).secret;
   }
-  async claimOpen() {
-    const s = await this.state();
-    return !s.claimed && this.now() - s.firstSeen < CLAIM_WINDOW_MS;
+  async pageOpened() {
+    for (let i = 0;i < 3; i++) {
+      const stored = await this.store.get();
+      if (!stored) {
+        await this.state();
+        continue;
+      }
+      const s = JSON.parse(stored.value);
+      if (s.claimed || s.firstSeen !== null)
+        return s;
+      const next = { ...s, firstSeen: this.now() };
+      if (await this.store.putIf(JSON.stringify(next), stored.etag))
+        return next;
+    }
+    return this.state();
   }
-  async claim(code) {
+  open(s) {
+    return !s.claimed && (s.firstSeen === null || this.now() - s.firstSeen < CLAIM_WINDOW_MS);
+  }
+  async check(code) {
+    const s = await this.freshState();
+    return !!s && s.firstSeen !== null && this.open(s) && !!code && timingSafeEqual(code, s.claimCode);
+  }
+  async claim(code, by) {
     const stored = await this.store.get();
     if (!stored)
       return false;
     const s = JSON.parse(stored.value);
-    if (s.claimed || this.now() - s.firstSeen >= CLAIM_WINDOW_MS || !code || !timingSafeEqual(code, s.claimCode))
+    if (!(s.firstSeen !== null && this.open(s) && code && timingSafeEqual(code, s.claimCode)))
       return false;
-    const next = { ...s, claimed: true, claimCode: "" };
+    const next = { ...s, claimed: true, claimCode: "", claimedBy: by };
     if (!await this.store.putIf(JSON.stringify(next), stored.etag))
       return false;
     this.cached = next;
     return true;
+  }
+  async retried(vault, publicKey) {
+    const by = (await this.freshState())?.claimedBy;
+    return by && by.vault === vault && by.publicKey === publicKey ? { personId: by.personId, deviceId: by.deviceId } : null;
+  }
+  async freshState() {
+    const stored = await this.store.get();
+    return stored ? JSON.parse(stored.value) : null;
   }
 }
 function timingSafeEqual(a, b) {
@@ -2407,8 +2434,8 @@ function setupPage(origin, state, open) {
   const body = state.claimed ? `<p>This server is set up. To add a device or a person, use an invite from <b>Oxidian → Settings → Sync</b>.</p>` : open ? `<p>Your Oxidian sync server is running. Finish in Obsidian on the device you'll use most:</p>
 			<p><a class="button" href="${escape2(link)}">Open in Obsidian</a></p>
 			<p class="small">Nothing happens? In Obsidian, open <b>Settings → Oxidian → Sync → Set up a new vault</b> and paste:<br><code>${escape2(link)}</code></p>
-			<p class="small">Whoever uses this first becomes the server's first admin. It works once, within an hour of the server first starting.</p>` : `<p>The hour for setting this server up has passed, and nobody claimed it.</p>
-			<p class="small">Delete the Worker and deploy again, or add a <code>SETUP_KEY</code> secret in Cloudflare and use it in Oxidian's settings.</p>`;
+			<p class="small">Whoever uses this first becomes the server's first admin. It works once, within an hour of this page first opening. Until then, anyone who finds this address could claim the server: if Oxidian ever says it's already set up when you didn't, delete the Worker and its R2 bucket in Cloudflare and deploy again.</p>` : `<p>The hour for setting this server up has passed, and nobody claimed it.</p>
+			<p class="small">Add a <code>SETUP_KEY</code> secret to the Worker in Cloudflare (Settings → Variables and Secrets) and use it in Oxidian under <b>Settings → Sync → Set up with a setup key</b>. Or delete the Worker and its R2 bucket and deploy again.</p>`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Oxidian sync</title><style>
 body{font:16px/1.5 system-ui,sans-serif;max-width:34rem;margin:4rem auto;padding:0 1rem;color:#222}
@@ -2451,8 +2478,8 @@ async function route(request, platform) {
   if (url.pathname === "/api/health")
     return json({ ok: true, protocol: PROTOCOL_VERSION, version: SERVER_VERSION });
   if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/setup")) {
-    const state = await platform.setup.state();
-    return new Response(setupPage(url.origin, state, await platform.setup.claimOpen()), {
+    const state = await platform.setup.pageOpened();
+    return new Response(setupPage(url.origin, state, platform.setup.open(state)), {
       headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }
     });
   }
@@ -2481,9 +2508,17 @@ async function route(request, platform) {
   if (method === "POST" && rest === "setup") {
     const req = await body(SetupRequest);
     const byKey = !!platform.setupKey && !!req.setupKey && timingSafeEqual(req.setupKey, platform.setupKey);
-    if (!byKey && !(req.claimCode && await platform.setup.claim(req.claimCode)))
-      return fail("forbidden");
+    if (!byKey) {
+      const again = await platform.setup.retried(vaultId, req.publicKey);
+      if (again)
+        return json(again);
+      if (!req.claimCode || !await platform.setup.check(req.claimCode))
+        return fail("forbidden");
+    }
     const joined = await call("setup", req.personName, req.deviceName, req.publicKey);
+    if (!byKey && !await platform.setup.claim(req.claimCode, { vault: vaultId, publicKey: req.publicKey, ...joined })) {
+      return fail("forbidden");
+    }
     await platform.vaults.add(vaultId);
     return json(joined);
   }
@@ -2848,7 +2883,7 @@ class Files {
   }
   log(fileId, action, path, from = null, person = null) {
     if (action === "note")
-      this.sql.run("DELETE FROM log WHERE file_id = ? AND action = 'note'", fileId);
+      this.sql.run("DELETE FROM log WHERE file_id = ? AND action = 'note' AND person IS ?", fileId, person);
     this.sql.run("INSERT INTO log (file_id, action, path, from_path, person, at) VALUES (?, ?, ?, ?, ?, ?)", fileId, action, path, from, person, this.now());
   }
   apply(reader, op, notes, facts) {
@@ -2914,7 +2949,7 @@ class Files {
         this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", facts.facts, fileId);
       this.sharing.recompute(fileId, reader.person, true);
       if (facts)
-        this.sharing.setEmbeds(fileId, embedsOf(facts.facts));
+        this.sharing.setEmbeds(fileId, embedsOf(facts.facts), reader.person);
       else
         this.sharing.recompute(fileId, reader.person);
     } else {
@@ -2927,7 +2962,7 @@ class Files {
       if (facts) {
         this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", facts.facts, fileId);
         this.sharing.recompute(fileId, reader.person);
-        this.sharing.setEmbeds(fileId, embedsOf(facts.facts));
+        this.sharing.setEmbeds(fileId, embedsOf(facts.facts), reader.person);
       }
     }
     op.chunks.forEach((c, ord) => this.sql.run("INSERT INTO file_chunks (file_id, version, ord, hash, size) VALUES (?, ?, ?, ?, ?)", fileId, version, ord, c.hash, c.size));
@@ -2947,7 +2982,7 @@ class Files {
     this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", facts.facts, fileId);
     this.log(fileId, "note", op.path);
     this.sharing.recompute(fileId, reader.person, true);
-    this.sharing.setEmbeds(fileId, embedsOf(facts.facts));
+    this.sharing.setEmbeds(fileId, embedsOf(facts.facts), reader.person);
     return { ok: true, fileId, version: 1 };
   }
   remove(reader, op) {
@@ -2955,7 +2990,7 @@ class Files {
     this.sql.run("UPDATE files SET deleted = 1, version = version + 1 WHERE file_id = ?", row.file_id);
     this.log(row.file_id, "delete", row.path);
     if (row.kind === "note" || row.path.toLowerCase().endsWith(".md"))
-      this.sharing.setEmbeds(row.file_id, []);
+      this.sharing.setEmbeds(row.file_id, [], reader.person);
     return { ok: true, fileId: row.file_id, version: row.version + 1 };
   }
   rename(reader, op) {
@@ -9748,15 +9783,15 @@ class Sharing {
       } else if (target === prev.level) {
         if (prev.pending || prev.held)
           this.write(fileId, person, prev.level, null, null, 0);
-      } else if (prev.held) {} else if (editor === row.owner || editor === null || prev.pending) {
+      } else if (prev.held) {} else if (editor === row.owner || editor === null) {
         this.write(fileId, person, prev.level, target, this.now() + LIMITS.loosenQuietMs, 0);
-      } else {
+      } else if (prev.pending) {} else {
         this.write(fileId, person, prev.level, null, null, 1);
       }
     }
     if (row.kind === "note")
       for (const pic of this.embeddedBy(row))
-        this.recompute(pic, null);
+        this.recompute(pic, editor);
     return tightened;
   }
   addPerson(person) {
@@ -9771,6 +9806,12 @@ class Sharing {
       else
         this.write(row.file_id, person, target, null, null, 0);
     }
+  }
+  handOverRules(from, to) {
+    const last = this.sql.all("SELECT MAX(ord) AS n FROM rules WHERE owner = ?", to)[0]?.n ?? -1;
+    this.sql.run("UPDATE rules SET owner = ?, ord = ord + ? WHERE owner = ?", to, last + 1, from);
+    this.cache.delete(from);
+    this.cache.delete(to);
   }
   release(fileId, owner) {
     const row = getFile(this.sql, fileId);
@@ -9789,7 +9830,8 @@ class Sharing {
           this.write(a.file_id, a.person_id, a.level, null, null, 0);
           return;
         }
-        const target = this.target(a.person_id, row, a.level);
+        const fresh = this.target(a.person_id, row, a.level);
+        const target = a.pending && LEVEL_ORDER[a.pending] < LEVEL_ORDER[fresh] ? a.pending : fresh;
         this.write(a.file_id, a.person_id, target, null, null, 0);
         if (target === "hidden" && a.level !== "hidden")
           this.files.log(a.file_id, "hidden", row.path, null, a.person_id);
@@ -9807,7 +9849,7 @@ class Sharing {
   nextDue() {
     return this.sql.all("SELECT MIN(loosen_at) AS t FROM access WHERE loosen_at IS NOT NULL")[0]?.t ?? null;
   }
-  setEmbeds(noteId, embeds) {
+  setEmbeds(noteId, embeds, editor) {
     const before = this.embeddedByIds(noteId);
     this.sql.run("DELETE FROM embeds WHERE note_id = ?", noteId);
     for (const target of new Set(embeds.map(normaliseTarget)))
@@ -9816,7 +9858,7 @@ class Sharing {
     for (const id of after)
       this.sql.run("UPDATE files SET embedded_ever = 1 WHERE file_id = ?", id);
     for (const id of new Set([...before, ...after]))
-      this.recompute(id, null);
+      this.recompute(id, editor);
   }
   target(person, row, previous) {
     const file = { path: row.path, owner: row.owner, scope: row.scope, facts: factsOf2(row) };
@@ -10015,10 +10057,13 @@ class VaultCore {
           this.sql.run("UPDATE files SET owner = ?, version = version + 1 WHERE file_id = ?", reader.person, row.file_id);
           this.sql.run("DELETE FROM access WHERE file_id = ? AND person_id = ?", row.file_id, reader.person);
           this.files.log(row.file_id, row.kind === "note" ? "note" : "put", row.path, null, reader.person);
-          this.sharing.recompute(row.file_id, null);
         }
       }
       this.sql.run("DELETE FROM access WHERE person_id = ?", personId);
+      this.sharing.handOverRules(personId, reader.person);
+      for (const row of rows)
+        if (row.scope !== "person")
+          this.sharing.recompute(row.file_id, null);
     });
     this.enforceOpen();
     this.kick((c) => c.principal.person === personId);
@@ -10162,7 +10207,7 @@ class VaultCore {
         if (embeds.join(`
 `) !== embedsBefore.join(`
 `))
-          this.sharing.setEmbeds(fileId, embeds);
+          this.sharing.setEmbeds(fileId, embeds, reader.person);
       }
       this.files.log(fileId, "note", row.path);
       return true;

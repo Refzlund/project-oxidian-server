@@ -1,0 +1,26 @@
+# Updates this copy of the Oxidian sync server to the newest release, then Cloudflare redeploys it.
+# Run it from this repository's Actions tab: "Update Oxidian server" → "Run workflow".
+name: Update Oxidian server
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the newest server
+        run: git fetch --depth 1 https://github.com/Refzlund/project-oxidian-server.git next
+      - name: Apply it, keeping this copy's Worker and bucket names
+        run: |
+          git show FETCH_HEAD:.github/oxidian-update.mjs > "$RUNNER_TEMP/oxidian-update.mjs"
+          node "$RUNNER_TEMP/oxidian-update.mjs" FETCH_HEAD
+      - name: Commit and push (Cloudflare redeploys on the push)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then echo "Already up to date."; exit 0; fi
+          git commit -m "Update Oxidian server to $(node -p "require('./package.json').version")"
+          git push
