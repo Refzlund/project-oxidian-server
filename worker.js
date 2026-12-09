@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.9. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.10. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   chunkMin: 512 * 1024,
@@ -883,7 +883,7 @@ var ClaimRequest = object({
   publicKey: b64
 });
 var InviteRequest = object({
-  kind: picklist(["person", "device"]),
+  kind: picklist(["person", "device", "widget"]),
   admin: optional(boolean())
 });
 var SessionRequest = object({
@@ -937,6 +937,18 @@ var SubscriptionSchema = object({
 });
 var SubscribeRequest = object({ sub: SubscriptionSchema });
 var PushTokenRequest = object({ token: nullable(pipe(string(), minLength(1), maxLength(4096))) });
+var WidgetCommandSchema = variant("t", [
+  object({ t: literal("toggle-task"), fileId: id, n: count, done: boolean(), expect: optional(pipe(string(), maxLength(2000))) }),
+  object({ t: literal("add-task"), fileId: id, text: pipe(string(), minLength(1), maxLength(2000)) }),
+  object({
+    t: literal("add-note"),
+    folder: pipe(string(), maxLength(500)),
+    name: pipe(string(), minLength(1), maxLength(200)),
+    properties: optional(record(pipe(string(), maxLength(200)), union([pipe(string(), maxLength(2000)), number(), boolean()]))),
+    body: optional(pipe(string(), maxLength(64 * 1024)))
+  })
+]);
+var WidgetRequest = object({ cmd: WidgetCommandSchema });
 var ClientMessage = variant("t", [
   object({ t: literal("hello"), v: number() }),
   object({ t: literal("open"), file: id, sv: b64 }),
@@ -999,7 +1011,7 @@ var relaySignature = (key, body) => hmac(key, body);
 var PROTOCOL_VERSION = 1;
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.9";
+var SERVER_VERSION = "0.1.10";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 
@@ -2679,6 +2691,12 @@ async function route(request, platform) {
     return json(await call("snapshot", p));
   if (method === "GET" && rest === "invites/preview")
     return json(await call("invitePreview", p));
+  if (method === "GET" && rest === "held")
+    return json({ files: await call("heldFiles", p) });
+  if (method === "POST" && rest === "widget") {
+    const req = await body(WidgetRequest);
+    return json(await call("widgetCommand", p, req.cmd));
+  }
   if (method === "POST" && rest === "server/auto-update") {
     const req = await body(AutoUpdateRequest);
     await call("requireAdmin", p);
@@ -2849,16 +2867,22 @@ var RPC_METHODS = [
   "rules",
   "setRules",
   "release",
+  "heldFiles",
   "subscribe",
   "subscription",
   "unsubscribe",
-  "setPushToken"
+  "setPushToken",
+  "widgetCommand"
 ];
+var OPEN = new Set(["setup", "claim", "deviceKey"]);
+var WIDGET = new Set(["subscribe", "subscription", "unsubscribe", "setPushToken", "widgetCommand"]);
 function callCore(core, method, args) {
   if (!RPC_METHODS.includes(method))
     return { ok: false, code: "bad-request" };
   try {
     core.tick();
+    if (!OPEN.has(method) && !WIDGET.has(method))
+      core.requireFull(args[0]);
     const fn = core[method];
     return { ok: true, value: fn.apply(core, args) ?? null };
   } catch (e) {
@@ -3761,243 +3785,79 @@ function nextMidnight(now, zoneOffset) {
   return Math.floor(local / day) * day + day - zoneOffset * 60000;
 }
 
-// src/core/access.ts
-function levelFor(reader, file, configDir, stored) {
-  if (file.scope === "person")
-    return file.owner === reader.person ? "edit" : "hidden";
-  if (file.owner === reader.person)
-    return "edit";
-  const level = stored ?? "hidden";
-  if (level === "edit" && adminOnly(classifyPath(file.path, { configDir })) && !reader.admin)
-    return "read";
-  return level;
+// src/core/widgets.ts
+var TASK = /^([ \t]*(?:[-*+]|\d+[.)])[ \t]+\[)([ xX])(\][ \t]?)(.*)$/;
+function tasks(text) {
+  const out = [];
+  let at = 0;
+  let fence = null;
+  for (const line of text.split(`
+`)) {
+    const f = /^[ \t]*(`{3,}|~{3,})/.exec(line);
+    if (f)
+      fence = fence === null ? f[1][0] : line.trimStart().startsWith(fence) ? null : fence;
+    else if (fence === null) {
+      const m = TASK.exec(line.replace(/\r$/, ""));
+      if (m)
+        out.push({ mark: at + m[1].length, done: m[2] !== " ", text: m[4] });
+    }
+    at += line.length + 1;
+  }
+  return out;
 }
-function mayWritePath(reader, path, configDir) {
-  return reader.admin || !adminOnly(classifyPath(path, { configDir }));
+function toggleTask(text, n, done, expect) {
+  const task = tasks(text)[n];
+  if (!task)
+    return "not-found";
+  if (expect !== undefined && task.text.trim() !== expect.trim())
+    return "conflict";
+  if (task.done === done)
+    return null;
+  return { at: task.mark, remove: 1, insert: done ? "x" : " " };
 }
-
-// src/core/files.ts
-class Files {
-  sql;
-  configDir;
-  now;
-  sharing;
-  constructor(sql, configDir, now) {
-    this.sql = sql;
-    this.configDir = configDir;
-    this.now = now;
+function addTask(text, task) {
+  const line = `- [ ] ${task.replace(/[\r\n]+/g, " ").trim()}`;
+  const all = tasks(text);
+  if (all.length) {
+    const last = all[all.length - 1];
+    const end = text.indexOf(`
+`, last.mark);
+    return end === -1 ? { at: text.length, remove: 0, insert: `
+${line}` } : { at: end, remove: 0, insert: `
+${line}` };
   }
-  head() {
-    return this.sql.all("SELECT MAX(seq) AS seq FROM log")[0]?.seq ?? 0;
-  }
-  missing(hashes) {
-    const present = new Set;
-    for (let i = 0;i < hashes.length; i += 90) {
-      const batch = hashes.slice(i, i + 90);
-      for (const r of this.sql.all(`SELECT hash FROM chunks WHERE hash IN (${batch.map(() => "?").join(",")})`, ...batch))
-        present.add(r.hash);
-    }
-    return [...new Set(hashes)].filter((h) => !present.has(h));
-  }
-  chunkPresent(hash, size) {
-    this.sql.run("INSERT OR IGNORE INTO chunks (hash, size, created) VALUES (?, ?, ?)", hash, size, this.now());
-  }
-  canReadChunk(reader, hash) {
-    const rows = this.sql.all(`SELECT f.* FROM file_chunks fc JOIN files f ON f.file_id = fc.file_id AND f.version = fc.version
-			 WHERE fc.hash = ? AND f.deleted = 0 LIMIT 50`, hash);
-    return rows.some((row) => this.sharing.level(reader, row) !== "hidden");
-  }
-  file(reader, fileId) {
-    const row = getFile(this.sql, fileId);
-    const level = row ? this.sharing.level(reader, row) : "hidden";
-    if (!row || level === "hidden")
-      throw new SyncError("not-found");
-    return toMeta(this.sql, row, level);
-  }
-  commit(reader, ops, notes, facts = [], hold = null) {
-    this.hold = hold;
-    return ops.map((op, i) => {
-      try {
-        return this.sql.tx(() => this.apply(reader, op, notes, facts[i] ?? null));
-      } catch (e) {
-        if (e instanceof SyncError)
-          return { ok: false, code: e.code, current: e.detail };
-        throw e;
-      }
-    });
-  }
-  changes(reader, since) {
-    const rows = this.sql.all("SELECT seq, file_id, action, path, from_path, person FROM log WHERE seq > ? AND (person IS NULL OR person = ?) ORDER BY seq LIMIT ?", since, reader.person, LIMITS.changesPage);
-    const entries = [];
-    for (const r of rows) {
-      if (r.action === "hidden") {
-        entries.push({ seq: r.seq, action: "hidden", fileId: r.file_id, path: r.path });
-        continue;
-      }
-      const row = getFile(this.sql, r.file_id);
-      if (!row)
-        continue;
-      const level = this.sharing.level(reader, row);
-      if (level === "hidden")
-        continue;
-      const file = toMeta(this.sql, row, level);
-      if (r.action === "rename")
-        entries.push({ seq: r.seq, action: "rename", file, from: r.from_path ?? "" });
-      else
-        entries.push({ seq: r.seq, action: r.action, file });
-    }
-    const more = rows.length === LIMITS.changesPage;
-    return { entries, next: more ? rows[rows.length - 1].seq : Math.max(since, this.head()), more };
-  }
-  snapshot(reader) {
-    const head = this.head();
-    const files = this.sql.all("SELECT * FROM files WHERE deleted = 0").map((row) => ({ row, level: this.sharing.level(reader, row) })).filter((x) => x.level !== "hidden").map((x) => toMeta(this.sql, x.row, x.level));
-    return { files, head };
-  }
-  onLog = null;
-  log(fileId, action, path, from = null, person = null) {
-    if (action === "note")
-      this.sql.run("DELETE FROM log WHERE file_id = ? AND action = 'note' AND person IS ?", fileId, person);
-    this.sql.run("INSERT INTO log (file_id, action, path, from_path, person, at) VALUES (?, ?, ?, ?, ?, ?)", fileId, action, path, from, person, this.now());
-    this.onLog?.(fileId);
-  }
-  hold = null;
-  holdNew(fileId, scope) {
-    if (this.hold && scope === "vault")
-      this.sql.run("UPDATE files SET wait_device = ?, wait_mark = ? WHERE file_id = ?", this.hold.device, this.hold.mark, fileId);
-  }
-  apply(reader, op, notes, facts) {
-    switch (op.op) {
-      case "put":
-        return this.put(reader, op, facts);
-      case "note":
-        return this.createNote(reader, op, notes);
-      case "delete":
-        return this.remove(reader, op);
-      case "rename":
-        return this.rename(reader, op);
-    }
-  }
-  classify(reader, path) {
-    const cls = classifyPath(path, { configDir: this.configDir });
-    if (!syncs(cls))
-      throw new SyncError("bad-request");
-    if (!mayWritePath(reader, path, this.configDir))
-      throw new SyncError("forbidden");
-    return cls;
-  }
-  taken(reader, key) {
-    const row = this.sql.all("SELECT * FROM files WHERE path_key = ? AND deleted = 0", key)[0];
-    if (!row)
-      return;
-    const level = this.sharing.level(reader, row);
-    throw new SyncError("path-taken", undefined, level === "hidden" ? undefined : toMeta(this.sql, row, level));
-  }
-  editable(reader, fileId, base) {
-    const row = getFile(this.sql, fileId);
-    if (!row)
-      throw new SyncError("not-found");
-    const level = this.sharing.level(reader, row);
-    if (level === "hidden")
-      throw new SyncError("not-found");
-    if (level !== "edit")
-      throw new SyncError("forbidden");
-    if (row.deleted || row.version !== base)
-      throw new SyncError("conflict", undefined, toMeta(this.sql, row, level));
-    return row;
-  }
-  put(reader, op, facts) {
-    const cls = this.classify(reader, op.path);
-    if (cls === "note" && !facts)
-      throw new SyncError("bad-request");
-    if (this.missing(op.chunks.map((c) => c.hash)).length)
-      throw new SyncError("missing-chunks");
-    if (op.chunks.reduce((n, c) => n + c.size, 0) !== op.size)
-      throw new SyncError("bad-request");
-    const scope = scopeOf(cls);
-    let fileId;
-    let version;
-    if (!op.fileId) {
-      if (op.base !== null)
-        throw new SyncError("bad-request");
-      const key = pathKey(op.path, scope, reader.person);
-      this.taken(reader, key);
-      fileId = randomId(12);
-      version = 1;
-      this.sql.run("INSERT INTO files (file_id, path, scope, owner, kind, version, hash, size, mtime, path_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", fileId, op.path, scope, reader.person, "blob", version, op.hash, op.size, op.mtime, key);
-      if (facts)
-        this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", facts.facts, fileId);
-      this.holdNew(fileId, scope);
-      this.sharing.recompute(fileId, reader.person, true);
-      if (facts)
-        this.sharing.setEmbeds(fileId, embedsOf(facts.facts), reader.person);
-      else
-        this.sharing.recompute(fileId, reader.person);
-    } else {
-      const row = this.editable(reader, op.fileId, op.base ?? -1);
-      if (row.kind !== "blob" || row.path !== op.path)
-        throw new SyncError("bad-request");
-      fileId = row.file_id;
-      version = row.version + 1;
-      this.sql.run("UPDATE files SET version = ?, hash = ?, size = ?, mtime = ? WHERE file_id = ?", version, op.hash, op.size, op.mtime, fileId);
-      if (facts) {
-        this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", facts.facts, fileId);
-        this.sharing.recompute(fileId, reader.person);
-        this.sharing.setEmbeds(fileId, embedsOf(facts.facts), reader.person);
-      }
-    }
-    op.chunks.forEach((c, ord) => this.sql.run("INSERT INTO file_chunks (file_id, version, ord, hash, size) VALUES (?, ?, ?, ?, ?)", fileId, version, ord, c.hash, c.size));
-    this.log(fileId, "put", op.path);
-    return { ok: true, fileId, version };
-  }
-  createNote(reader, op, notes) {
-    const cls = this.classify(reader, op.path);
-    if (cls !== "note")
-      throw new SyncError("bad-request");
-    const scope = scopeOf(cls);
-    const key = pathKey(op.path, scope, reader.person);
-    this.taken(reader, key);
-    const fileId = randomId(12);
-    this.sql.run("INSERT INTO files (file_id, path, scope, owner, kind, version, mtime, path_key) VALUES (?, ?, ?, ?, ?, 1, ?, ?)", fileId, op.path, scope, reader.person, "note", op.mtime, key);
-    const facts = notes.create(fileId, fromBase64(op.update), op.path);
-    this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", facts.facts, fileId);
-    this.log(fileId, "note", op.path);
-    this.holdNew(fileId, scope);
-    this.sharing.recompute(fileId, reader.person, true);
-    this.sharing.setEmbeds(fileId, embedsOf(facts.facts), reader.person);
-    return { ok: true, fileId, version: 1 };
-  }
-  remove(reader, op) {
-    const row = this.editable(reader, op.fileId, op.base);
-    this.sql.run("UPDATE files SET deleted = 1, version = version + 1 WHERE file_id = ?", row.file_id);
-    this.log(row.file_id, "delete", row.path);
-    if (row.kind === "note" || row.path.toLowerCase().endsWith(".md"))
-      this.sharing.setEmbeds(row.file_id, [], reader.person);
-    return { ok: true, fileId: row.file_id, version: row.version + 1 };
-  }
-  rename(reader, op) {
-    const row = this.editable(reader, op.fileId, op.base);
-    const cls = this.classify(reader, op.to);
-    if (scopeOf(cls) !== row.scope || row.kind === "note" && cls !== "note")
-      throw new SyncError("bad-request");
-    if (!mayWritePath(reader, row.path, this.configDir))
-      throw new SyncError("forbidden");
-    const key = pathKey(op.to, row.scope, row.owner);
-    if (key !== row.path_key)
-      this.taken(reader, key);
-    this.sql.run("UPDATE files SET path = ?, path_key = ?, version = version + 1 WHERE file_id = ?", op.to, key, row.file_id);
-    this.log(row.file_id, "rename", op.to, row.path);
-    this.sharing.recompute(row.file_id, reader.person);
-    return { ok: true, fileId: row.file_id, version: row.version + 1 };
-  }
+  if (!text)
+    return { at: 0, remove: 0, insert: `${line}
+` };
+  return { at: text.length, remove: 0, insert: `${text.endsWith(`
+`) ? "" : `
+`}${line}
+` };
 }
-function embedsOf(facts) {
-  try {
-    const parsed = JSON.parse(facts);
-    return Array.isArray(parsed.embeds) ? parsed.embeds.filter((e) => typeof e === "string") : [];
-  } catch {
-    return [];
-  }
+function noteText(properties, body = "") {
+  const keys = Object.keys(properties);
+  const yaml = keys.map((k) => `${yamlKey(k)}: ${yamlValue(properties[k])}`).join(`
+`);
+  return (keys.length ? `---
+${yaml}
+---
+` : "") + body;
+}
+var yamlKey = (k) => /^[A-Za-z0-9 _-]+$/.test(k) ? k : JSON.stringify(k);
+function yamlValue(v) {
+  if (typeof v !== "string")
+    return String(v);
+  if (/^\d{4}-\d{2}-\d{2}(T[\d:.]+Z?)?$/.test(v) || /^[A-Za-z][\w .,'-]*$/.test(v))
+    return v;
+  return JSON.stringify(v);
+}
+function widgetNotePath(folder, name) {
+  const clean = (s) => s.replace(/[\\:*?"<>|#^[\]]/g, "").trim();
+  const parts = folder.split("/").map(clean).filter(Boolean);
+  const file = clean(name.replace(/\//g, " "));
+  if (!file || parts.some((p) => p === ".." || p.startsWith(".")) || file.startsWith("."))
+    return null;
+  return [...parts, `${file}.md`].join("/");
 }
 
 // ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/map.js
@@ -9880,6 +9740,245 @@ function joinParts(parts) {
   return out;
 }
 
+// src/core/access.ts
+function levelFor(reader, file, configDir, stored) {
+  if (file.scope === "person")
+    return file.owner === reader.person ? "edit" : "hidden";
+  if (file.owner === reader.person)
+    return "edit";
+  const level = stored ?? "hidden";
+  if (level === "edit" && adminOnly(classifyPath(file.path, { configDir })) && !reader.admin)
+    return "read";
+  return level;
+}
+function mayWritePath(reader, path, configDir) {
+  return reader.admin || !adminOnly(classifyPath(path, { configDir }));
+}
+
+// src/core/files.ts
+class Files {
+  sql;
+  configDir;
+  now;
+  sharing;
+  constructor(sql, configDir, now) {
+    this.sql = sql;
+    this.configDir = configDir;
+    this.now = now;
+  }
+  head() {
+    return this.sql.all("SELECT MAX(seq) AS seq FROM log")[0]?.seq ?? 0;
+  }
+  missing(hashes) {
+    const present = new Set;
+    for (let i = 0;i < hashes.length; i += 90) {
+      const batch = hashes.slice(i, i + 90);
+      for (const r of this.sql.all(`SELECT hash FROM chunks WHERE hash IN (${batch.map(() => "?").join(",")})`, ...batch))
+        present.add(r.hash);
+    }
+    return [...new Set(hashes)].filter((h) => !present.has(h));
+  }
+  chunkPresent(hash, size) {
+    this.sql.run("INSERT OR IGNORE INTO chunks (hash, size, created) VALUES (?, ?, ?)", hash, size, this.now());
+  }
+  canReadChunk(reader, hash) {
+    const rows = this.sql.all(`SELECT f.* FROM file_chunks fc JOIN files f ON f.file_id = fc.file_id AND f.version = fc.version
+			 WHERE fc.hash = ? AND f.deleted = 0 LIMIT 50`, hash);
+    return rows.some((row) => this.sharing.level(reader, row) !== "hidden");
+  }
+  file(reader, fileId) {
+    const row = getFile(this.sql, fileId);
+    const level = row ? this.sharing.level(reader, row) : "hidden";
+    if (!row || level === "hidden")
+      throw new SyncError("not-found");
+    return toMeta(this.sql, row, level);
+  }
+  commit(reader, ops, notes, facts = [], hold = null) {
+    this.hold = hold;
+    return ops.map((op, i) => {
+      try {
+        return this.sql.tx(() => this.apply(reader, op, notes, facts[i] ?? null));
+      } catch (e) {
+        if (e instanceof SyncError)
+          return { ok: false, code: e.code, current: e.detail };
+        throw e;
+      }
+    });
+  }
+  changes(reader, since) {
+    const rows = this.sql.all("SELECT seq, file_id, action, path, from_path, person FROM log WHERE seq > ? AND (person IS NULL OR person = ?) ORDER BY seq LIMIT ?", since, reader.person, LIMITS.changesPage);
+    const entries = [];
+    for (const r of rows) {
+      if (r.action === "hidden") {
+        entries.push({ seq: r.seq, action: "hidden", fileId: r.file_id, path: r.path });
+        continue;
+      }
+      const row = getFile(this.sql, r.file_id);
+      if (!row)
+        continue;
+      const level = this.sharing.level(reader, row);
+      if (level === "hidden")
+        continue;
+      const file = toMeta(this.sql, row, level);
+      if (r.action === "rename")
+        entries.push({ seq: r.seq, action: "rename", file, from: r.from_path ?? "" });
+      else
+        entries.push({ seq: r.seq, action: r.action, file });
+    }
+    const more = rows.length === LIMITS.changesPage;
+    return { entries, next: more ? rows[rows.length - 1].seq : Math.max(since, this.head()), more };
+  }
+  snapshot(reader) {
+    const head = this.head();
+    const files = this.sql.all("SELECT * FROM files WHERE deleted = 0").map((row) => ({ row, level: this.sharing.level(reader, row) })).filter((x) => x.level !== "hidden").map((x) => toMeta(this.sql, x.row, x.level));
+    return { files, head };
+  }
+  onLog = null;
+  log(fileId, action, path, from = null, person = null) {
+    if (action === "note")
+      this.sql.run("DELETE FROM log WHERE file_id = ? AND action = 'note' AND person IS ?", fileId, person);
+    this.sql.run("INSERT INTO log (file_id, action, path, from_path, person, at) VALUES (?, ?, ?, ?, ?, ?)", fileId, action, path, from, person, this.now());
+    this.onLog?.(fileId);
+  }
+  hold = null;
+  holdNew(fileId, scope) {
+    if (this.hold && scope === "vault")
+      this.sql.run("UPDATE files SET wait_device = ?, wait_mark = ? WHERE file_id = ?", this.hold.device, this.hold.mark, fileId);
+  }
+  apply(reader, op, notes, facts) {
+    switch (op.op) {
+      case "put":
+        return this.put(reader, op, facts);
+      case "note":
+        return this.createNote(reader, op, notes);
+      case "delete":
+        return this.remove(reader, op);
+      case "rename":
+        return this.rename(reader, op);
+    }
+  }
+  classify(reader, path) {
+    const cls = classifyPath(path, { configDir: this.configDir });
+    if (!syncs(cls))
+      throw new SyncError("bad-request");
+    if (!mayWritePath(reader, path, this.configDir))
+      throw new SyncError("forbidden");
+    return cls;
+  }
+  taken(reader, key) {
+    const row = this.sql.all("SELECT * FROM files WHERE path_key = ? AND deleted = 0", key)[0];
+    if (!row)
+      return;
+    const level = this.sharing.level(reader, row);
+    throw new SyncError("path-taken", undefined, level === "hidden" ? undefined : toMeta(this.sql, row, level));
+  }
+  editable(reader, fileId, base) {
+    const row = getFile(this.sql, fileId);
+    if (!row)
+      throw new SyncError("not-found");
+    const level = this.sharing.level(reader, row);
+    if (level === "hidden")
+      throw new SyncError("not-found");
+    if (level !== "edit")
+      throw new SyncError("forbidden");
+    if (row.deleted || row.version !== base)
+      throw new SyncError("conflict", undefined, toMeta(this.sql, row, level));
+    return row;
+  }
+  put(reader, op, facts) {
+    const cls = this.classify(reader, op.path);
+    if (cls === "note" && !facts)
+      throw new SyncError("bad-request");
+    if (this.missing(op.chunks.map((c) => c.hash)).length)
+      throw new SyncError("missing-chunks");
+    if (op.chunks.reduce((n, c) => n + c.size, 0) !== op.size)
+      throw new SyncError("bad-request");
+    const scope = scopeOf(cls);
+    let fileId;
+    let version;
+    if (!op.fileId) {
+      if (op.base !== null)
+        throw new SyncError("bad-request");
+      const key = pathKey(op.path, scope, reader.person);
+      this.taken(reader, key);
+      fileId = randomId(12);
+      version = 1;
+      this.sql.run("INSERT INTO files (file_id, path, scope, owner, kind, version, hash, size, mtime, path_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", fileId, op.path, scope, reader.person, "blob", version, op.hash, op.size, op.mtime, key);
+      if (facts)
+        this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", facts.facts, fileId);
+      this.holdNew(fileId, scope);
+      this.sharing.recompute(fileId, reader.person, true);
+      if (facts)
+        this.sharing.setEmbeds(fileId, embedsOf(facts.facts), reader.person);
+      else
+        this.sharing.recompute(fileId, reader.person);
+    } else {
+      const row = this.editable(reader, op.fileId, op.base ?? -1);
+      if (row.kind !== "blob" || row.path !== op.path)
+        throw new SyncError("bad-request");
+      fileId = row.file_id;
+      version = row.version + 1;
+      this.sql.run("UPDATE files SET version = ?, hash = ?, size = ?, mtime = ? WHERE file_id = ?", version, op.hash, op.size, op.mtime, fileId);
+      if (facts) {
+        this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", facts.facts, fileId);
+        this.sharing.recompute(fileId, reader.person);
+        this.sharing.setEmbeds(fileId, embedsOf(facts.facts), reader.person);
+      }
+    }
+    op.chunks.forEach((c, ord) => this.sql.run("INSERT INTO file_chunks (file_id, version, ord, hash, size) VALUES (?, ?, ?, ?, ?)", fileId, version, ord, c.hash, c.size));
+    this.log(fileId, "put", op.path);
+    return { ok: true, fileId, version };
+  }
+  createNote(reader, op, notes) {
+    const cls = this.classify(reader, op.path);
+    if (cls !== "note")
+      throw new SyncError("bad-request");
+    const scope = scopeOf(cls);
+    const key = pathKey(op.path, scope, reader.person);
+    this.taken(reader, key);
+    const fileId = randomId(12);
+    this.sql.run("INSERT INTO files (file_id, path, scope, owner, kind, version, mtime, path_key) VALUES (?, ?, ?, ?, ?, 1, ?, ?)", fileId, op.path, scope, reader.person, "note", op.mtime, key);
+    const facts = notes.create(fileId, fromBase64(op.update), op.path);
+    this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", facts.facts, fileId);
+    this.log(fileId, "note", op.path);
+    this.holdNew(fileId, scope);
+    this.sharing.recompute(fileId, reader.person, true);
+    this.sharing.setEmbeds(fileId, embedsOf(facts.facts), reader.person);
+    return { ok: true, fileId, version: 1 };
+  }
+  remove(reader, op) {
+    const row = this.editable(reader, op.fileId, op.base);
+    this.sql.run("UPDATE files SET deleted = 1, version = version + 1 WHERE file_id = ?", row.file_id);
+    this.log(row.file_id, "delete", row.path);
+    if (row.kind === "note" || row.path.toLowerCase().endsWith(".md"))
+      this.sharing.setEmbeds(row.file_id, [], reader.person);
+    return { ok: true, fileId: row.file_id, version: row.version + 1 };
+  }
+  rename(reader, op) {
+    const row = this.editable(reader, op.fileId, op.base);
+    const cls = this.classify(reader, op.to);
+    if (scopeOf(cls) !== row.scope || row.kind === "note" && cls !== "note")
+      throw new SyncError("bad-request");
+    if (!mayWritePath(reader, row.path, this.configDir))
+      throw new SyncError("forbidden");
+    const key = pathKey(op.to, row.scope, row.owner);
+    if (key !== row.path_key)
+      this.taken(reader, key);
+    this.sql.run("UPDATE files SET path = ?, path_key = ?, version = version + 1 WHERE file_id = ?", op.to, key, row.file_id);
+    this.log(row.file_id, "rename", op.to, row.path);
+    this.sharing.recompute(row.file_id, reader.person);
+    return { ok: true, fileId: row.file_id, version: row.version + 1 };
+  }
+}
+function embedsOf(facts) {
+  try {
+    const parsed = JSON.parse(facts);
+    return Array.isArray(parsed.embeds) ? parsed.embeds.filter((e) => typeof e === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
 // src/core/sql.ts
 function bytes(value) {
   if (value instanceof Uint8Array)
@@ -10052,7 +10151,7 @@ class People {
     if (kind === "person" && !reader.admin)
       throw new SyncError("forbidden");
     const code = randomId(18);
-    this.sql.run("INSERT INTO invites (code, kind, person_id, admin, created_by, expires) VALUES (?, ?, ?, ?, ?, ?)", code, kind, kind === "device" ? reader.person : null, admin && reader.admin ? 1 : 0, reader.person, this.now() + LIMITS.inviteMs);
+    this.sql.run("INSERT INTO invites (code, kind, person_id, admin, created_by, expires) VALUES (?, ?, ?, ?, ?, ?)", code, kind, kind === "person" ? null : reader.person, admin && reader.admin ? 1 : 0, reader.person, this.now() + LIMITS.inviteMs);
     return code;
   }
   claim(code, personName, deviceName, publicKey) {
@@ -10068,8 +10167,14 @@ class People {
         personId = this.addPerson(personName, !!invite.admin);
       } else if (!personId || this.person(personId)?.removed)
         throw new SyncError("invite-used");
-      return { personId, deviceId: this.addDevice(personId, deviceName, publicKey) };
+      const deviceId = this.addDevice(personId, deviceName, publicKey);
+      if (invite.kind === "widget")
+        this.sql.run("UPDATE devices SET kind = 'widget' WHERE device_id = ?", deviceId);
+      return { personId, deviceId };
     });
+  }
+  limited(deviceId) {
+    return this.sql.all("SELECT kind FROM devices WHERE device_id = ?", deviceId)[0]?.kind === "widget";
   }
   device(deviceId) {
     return this.sql.all("SELECT * FROM devices WHERE device_id = ?", deviceId)[0] ?? null;
@@ -10333,6 +10438,21 @@ class Sharing {
       this.sql.run("UPDATE access SET loosen_at = ? WHERE file_id = ? AND pending IS NOT NULL AND loosen_at IS NULL", now + LIMITS.holdMs, file_id);
     }
   }
+  heldFiles(owner) {
+    const rows = this.sql.all(`SELECT f.*, d.name AS device_name,
+				EXISTS (SELECT 1 FROM access a WHERE a.file_id = f.file_id AND a.held = 1) AS held_any
+			 FROM files f LEFT JOIN devices d ON d.device_id = f.wait_device
+			 WHERE f.owner = ? AND f.deleted = 0 AND f.scope = 'vault'
+			   AND (f.wait_device IS NOT NULL OR EXISTS (SELECT 1 FROM access a WHERE a.file_id = f.file_id AND a.held = 1))
+			 ORDER BY f.path`, owner);
+    return rows.map((r) => ({
+      fileId: r.file_id,
+      path: r.path,
+      reason: r.wait_device ? "waiting" : "held",
+      device: r.wait_device ? r.device_name ?? "a removed device" : null,
+      embedded: this.isNote(r) || this.embedders(r).length > 0
+    }));
+  }
   heldBack(fileId) {
     return this.sql.all("SELECT COUNT(*) AS n FROM access WHERE file_id = ? AND held = 1", fileId)[0].n > 0;
   }
@@ -10504,7 +10624,8 @@ var MIGRATIONS = [
   (sql) => {
     addColumn(sql, "devices", "last_wake", "INTEGER");
     addColumn(sql, "devices", "wake_due", "INTEGER");
-  }
+  },
+  (sql) => addColumn(sql, "devices", "kind", "TEXT NOT NULL DEFAULT 'full'")
 ];
 function addColumn(sql, table, column, type) {
   const has = sql.all(`PRAGMA table_info(${table})`).some((c) => c.name === column);
@@ -10646,6 +10767,9 @@ class VaultCore {
     this.enforceOpen();
     this.announceHead();
   }
+  heldFiles(p) {
+    return this.sharing.heldFiles(this.people.authorize(p).person);
+  }
   release(p, fileId) {
     this.sharing.release(fileId, this.people.authorize(p).person);
     this.announceHead();
@@ -10653,6 +10777,47 @@ class VaultCore {
   deviceKey(deviceId) {
     const d = this.people.device(deviceId);
     return d && !d.revoked ? { publicKey: d.public_key, personId: d.person_id } : null;
+  }
+  requireFull(p) {
+    this.people.authorize(p);
+    if (this.people.limited(p.device))
+      throw new SyncError("forbidden");
+  }
+  widgetCommand(p, cmd) {
+    const reader = this.people.authorize(p);
+    if (cmd.t === "add-note") {
+      const path = widgetNotePath(cmd.folder, cmd.name);
+      if (!path)
+        throw new SyncError("bad-request");
+      const doc = new Doc;
+      textOf(doc).insert(0, noteText(cmd.properties ?? {}, cmd.body ?? ""));
+      const [result] = this.commit(p, [{ op: "note", path, update: toBase64(encodeStateAsUpdate(doc)), mtime: this.now() }]);
+      if (!result.ok)
+        throw new SyncError(result.code);
+      return { fileId: result.fileId };
+    }
+    if (this.readable(reader, cmd.fileId) !== "edit")
+      throw new SyncError("forbidden");
+    const doc = new Doc;
+    applyUpdate(doc, this.notes.state(cmd.fileId, encodeStateVector(new Doc)).update);
+    const text = textOf(doc);
+    const edit = cmd.t === "toggle-task" ? toggleTask(text.toString(), cmd.n, cmd.done, cmd.expect) : addTask(text.toString(), cmd.text);
+    if (edit === "not-found" || edit === "conflict")
+      throw new SyncError(edit);
+    if (edit) {
+      let update = null;
+      doc.on("update", (u) => update = u);
+      doc.transact(() => {
+        if (edit.remove)
+          text.delete(edit.at, edit.remove);
+        if (edit.insert)
+          text.insert(edit.at, edit.insert);
+      });
+      if (update)
+        this.applyNoteUpdate(reader, cmd.fileId, update, null);
+    }
+    doc.destroy();
+    return { fileId: cmd.fileId };
   }
   requireAdmin(p) {
     if (!this.people.authorize(p).admin)
@@ -10748,6 +10913,8 @@ class VaultCore {
   connected(conn) {
     try {
       this.people.authorize(conn.principal);
+      if (this.people.limited(conn.principal.device))
+        conn.close(4003, "forbidden");
     } catch {
       conn.close(4001, "unauthorized");
     }
@@ -10757,6 +10924,8 @@ class VaultCore {
     let reader;
     try {
       reader = this.people.authorize(conn.principal);
+      if (this.people.limited(conn.principal.device))
+        throw new SyncError("forbidden");
     } catch {
       conn.close(4003, "revoked");
       return;
