@@ -949,6 +949,7 @@ async function verifyEd25519(publicKeyB64, message, signatureB64) {
 var PROTOCOL_VERSION = 1;
 var PING = "ping";
 var PONG = "pong";
+var SERVER_VERSION = "0.1.0";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 
@@ -2416,10 +2417,6 @@ h1{font-size:1.6rem}.button{display:inline-block;background:#7c3aed;color:#fff;p
 @media (prefers-color-scheme:dark){body{background:#1e1e1e;color:#ddd}.small{color:#aaa}code{background:#2d2640}}
 </style></head><body><h1>Oxidian sync</h1>${body}</body></html>`;
 }
-
-// src/version.ts
-var SERVER_VERSION = "0.1.0";
-
 // src/http/router.ts
 var json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json", "x-oxidian-protocol": String(PROTOCOL_VERSION) } });
 var fail = (code) => json({ error: code }, statusFor(code));
