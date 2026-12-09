@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.1. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.2. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   chunkMin: 512 * 1024,
@@ -949,7 +949,7 @@ async function verifyEd25519(publicKeyB64, message, signatureB64) {
 var PROTOCOL_VERSION = 1;
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.1";
+var SERVER_VERSION = "0.1.2";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 
@@ -2510,8 +2510,10 @@ async function route(request, platform) {
     const byKey = !!platform.setupKey && !!req.setupKey && timingSafeEqual(req.setupKey, platform.setupKey);
     if (!byKey) {
       const again = await platform.setup.retried(vaultId, req.publicKey);
-      if (again)
+      if (again) {
+        await platform.vaults.add(vaultId);
         return json(again);
+      }
       if (!req.claimCode || !await platform.setup.check(req.claimCode))
         return fail("forbidden");
     }
@@ -9729,25 +9731,26 @@ class Sharing {
     if (!hit) {
       hit = this.sql.all("SELECT * FROM rules WHERE owner = ? ORDER BY ord", owner).map((r) => {
         const c = compileRule({ id: r.rule_id, owner, filter: JSON.parse(r.filter), who: JSON.parse(r.who), level: r.level });
-        return c.ok ? c.rule : { id: r.rule_id, owner, filter: "", who: JSON.parse(r.who), level: "hidden", ast: { expr: { k: "lit", v: true }, source: "true" } };
+        const rule = c.ok ? c.rule : { id: r.rule_id, owner, filter: "", who: JSON.parse(r.who), level: "hidden", ast: { expr: { k: "lit", v: true }, source: "true" } };
+        return { ...rule, from: r.scope ?? undefined };
       });
       this.cache.set(owner, hit);
     }
     return hit;
   }
   listRules(owner) {
-    return this.rules(owner).map(({ ast: _ast, ...rule }) => rule);
+    return this.rules(owner).filter((r) => !r.from).map(({ ast: _ast, from: _from, ...rule }) => rule);
   }
   setRules(owner, rules) {
     const compiled = rules.map((r) => compileRule({ ...r, owner, id: r.id || randomId(6) }));
     if (compiled.some((c) => !c.ok))
       throw new SyncError("bad-request");
     this.sql.tx(() => {
-      this.sql.run("DELETE FROM rules WHERE owner = ?", owner);
+      this.sql.run("DELETE FROM rules WHERE owner = ? AND scope IS NULL", owner);
       compiled.forEach((c, ord) => {
         if (!c.ok)
           return;
-        this.sql.run("INSERT INTO rules (rule_id, owner, filter, who, level, ord) VALUES (?, ?, ?, ?, ?, ?)", c.rule.id, owner, JSON.stringify(c.rule.filter), JSON.stringify(c.rule.who), c.rule.level, ord);
+        this.sql.run("INSERT OR REPLACE INTO rules (rule_id, owner, filter, who, level, ord) VALUES (?, ?, ?, ?, ?, ?)", c.rule.id, owner, JSON.stringify(c.rule.filter), JSON.stringify(c.rule.who), c.rule.level, ord);
       });
       this.cache.delete(owner);
       for (const row of this.sql.all("SELECT * FROM files WHERE owner = ? AND deleted = 0 AND scope = 'vault'", owner)) {
@@ -9809,7 +9812,7 @@ class Sharing {
   }
   handOverRules(from, to) {
     const last = this.sql.all("SELECT MAX(ord) AS n FROM rules WHERE owner = ?", to)[0]?.n ?? -1;
-    this.sql.run("UPDATE rules SET owner = ?, ord = ord + ? WHERE owner = ?", to, last + 1, from);
+    this.sql.run("UPDATE rules SET owner = ?, ord = ord + ?, scope = COALESCE(scope, ?) WHERE owner = ?", to, last + 1, from, from);
     this.cache.delete(from);
     this.cache.delete(to);
   }
@@ -9862,7 +9865,7 @@ class Sharing {
   }
   target(person, row, previous) {
     const file = { path: row.path, owner: row.owner, scope: row.scope, facts: factsOf2(row) };
-    const rules = this.rules(row.owner);
+    const rules = this.rules(row.owner).filter((r) => !r.from || r.from === row.handed_from);
     if (row.kind === "note" || classifyPath(row.path, { configDir: this.configDir }) === "note")
       return accessFor(person, file, rules, previous);
     const embedders = this.embedders(row);
@@ -9937,7 +9940,8 @@ var MIGRATIONS = [
 		file_id TEXT PRIMARY KEY, path TEXT NOT NULL, scope TEXT NOT NULL, owner TEXT NOT NULL, kind TEXT NOT NULL,
 		version INTEGER NOT NULL, hash TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0,
 		mtime INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0,
-		facts TEXT, path_key TEXT NOT NULL, embedded_ever INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT 0
+		facts TEXT, path_key TEXT NOT NULL, embedded_ever INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT 0,
+		handed_from TEXT
 	);
 	CREATE UNIQUE INDEX files_live_path ON files (path_key) WHERE deleted = 0;
 	CREATE TABLE file_chunks (file_id TEXT NOT NULL, version INTEGER NOT NULL, ord INTEGER NOT NULL, hash TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY (file_id, version, ord));
@@ -9956,7 +9960,7 @@ var MIGRATIONS = [
 	CREATE INDEX access_loosen ON access (loosen_at) WHERE loosen_at IS NOT NULL;
 	CREATE TABLE rules (
 		rule_id TEXT NOT NULL, owner TEXT NOT NULL, filter TEXT NOT NULL, who TEXT NOT NULL, level TEXT NOT NULL,
-		ord INTEGER NOT NULL, PRIMARY KEY (owner, rule_id)
+		ord INTEGER NOT NULL, scope TEXT, PRIMARY KEY (owner, rule_id)
 	);
 	CREATE TABLE embeds (note_id TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY (note_id, target));
 	CREATE INDEX embeds_target ON embeds (target);
@@ -10054,7 +10058,7 @@ class VaultCore {
           this.sql.run("UPDATE files SET deleted = 1, version = version + 1 WHERE file_id = ?", row.file_id);
           this.files.log(row.file_id, "delete", row.path, null, personId);
         } else {
-          this.sql.run("UPDATE files SET owner = ?, version = version + 1 WHERE file_id = ?", reader.person, row.file_id);
+          this.sql.run("UPDATE files SET owner = ?, handed_from = ?, version = version + 1 WHERE file_id = ?", reader.person, personId, row.file_id);
           this.sql.run("DELETE FROM access WHERE file_id = ? AND person_id = ?", row.file_id, reader.person);
           this.files.log(row.file_id, row.kind === "note" ? "note" : "put", row.path, null, reader.person);
         }
