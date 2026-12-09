@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.5. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.6. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   chunkMin: 512 * 1024,
@@ -898,6 +898,7 @@ var CommitRequest = object({
   marker: optional(count)
 });
 var NoteUpdateRequest = object({ update: b64 });
+var MarkRequest = object({ n: count });
 var RemovePersonRequest = object({ personId: id });
 var RevokeDeviceRequest = object({ deviceId: id });
 var RuleSchema = object({
@@ -960,7 +961,7 @@ async function verifyEd25519(publicKeyB64, message, signatureB64) {
 var PROTOCOL_VERSION = 1;
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.5";
+var SERVER_VERSION = "0.1.6";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 
@@ -2617,6 +2618,13 @@ async function route(request, platform) {
   }
   if (method === "GET" && rest === "snapshot")
     return json(await call("snapshot", p));
+  if (method === "GET" && rest === "invites/preview")
+    return json(await call("invitePreview", p));
+  if (method === "POST" && rest === "mark") {
+    const req = await body(MarkRequest);
+    await call("mark", p, req.n);
+    return json({ ok: true });
+  }
   if (method === "GET" && rest === "rules")
     return json({ rules: await call("rules", p) });
   if (method === "POST" && rest === "rules") {
@@ -2742,6 +2750,7 @@ var RPC_METHODS = [
   "claim",
   "deviceKey",
   "invite",
+  "invitePreview",
   "listPeople",
   "revokeDevice",
   "removePerson",
@@ -2749,6 +2758,7 @@ var RPC_METHODS = [
   "chunkPresent",
   "canReadChunk",
   "commit",
+  "mark",
   "changes",
   "snapshot",
   "file",
@@ -9791,7 +9801,9 @@ class Sharing {
       if (!prev) {
         if (created)
           this.write(fileId, person, "hidden", target === "hidden" ? null : target, target === "hidden" ? null : this.now() + LIMITS.holdMs, 0);
-        else {
+        else if (target !== "hidden" && this.waiting(fileId)) {
+          this.write(fileId, person, "hidden", target, this.now() + LIMITS.holdMs, 0);
+        } else {
           this.write(fileId, person, target, null, null, 0);
           if (target !== "hidden")
             this.files.log(fileId, row.kind === "note" ? "note" : "put", row.path, null, person);
@@ -9824,8 +9836,8 @@ class Sharing {
         continue;
       const target = this.target(person, row, null);
       const holdEnds = row.created + LIMITS.holdMs;
-      if (holdEnds > now && target !== "hidden")
-        this.write(row.file_id, person, "hidden", target, holdEnds, 0);
+      if ((holdEnds > now || row.wait_device) && target !== "hidden")
+        this.write(row.file_id, person, "hidden", target, Math.max(holdEnds, now + 1), 0);
       else
         this.write(row.file_id, person, target, null, null, 0);
     }
@@ -9895,17 +9907,39 @@ class Sharing {
       this.recompute(id, editor);
   }
   target(person, row, previous) {
-    const file = { path: row.path, owner: row.owner, scope: row.scope, facts: factsOf2(row) };
+    const reader = this.people.readerFor(person);
+    return this.levelBy(person, row, previous, (n) => reader ? this.level(reader, n) : "hidden");
+  }
+  rulesFor(row) {
     const from = handedFrom(row);
-    const rules = this.rules(row.owner).filter((r) => !r.from || from.includes(r.from));
-    if (row.kind === "note" || classifyPath(row.path, { configDir: this.configDir }) === "note")
+    return this.rules(row.owner).filter((r) => !r.from || from.includes(r.from));
+  }
+  isNote(row) {
+    return row.kind === "note" || classifyPath(row.path, { configDir: this.configDir }) === "note";
+  }
+  levelBy(person, row, previous, noteLevel) {
+    const file = { path: row.path, owner: row.owner, scope: row.scope, facts: factsOf2(row) };
+    const rules = this.rulesFor(row);
+    if (this.isNote(row))
       return accessFor(person, file, rules, previous);
     const embedders = this.embedders(row);
     if (!embedders.length)
       return attachmentAccess(person, file, rules, row.embedded_ever ? [] : null, previous);
-    const reader = this.people.readerFor(person);
-    const levels = embedders.map((n) => reader ? this.level(reader, n) : "hidden");
-    return attachmentAccess(person, file, rules, levels, previous);
+    return attachmentAccess(person, file, rules, embedders.map(noteLevel), previous);
+  }
+  previewNewcomer() {
+    const ghost = "\x00newcomer";
+    const rows = this.sql.all("SELECT * FROM files WHERE deleted = 0 AND scope = 'vault'");
+    const notes = new Map;
+    for (const row of rows)
+      if (this.isNote(row))
+        notes.set(row.file_id, this.levelBy(ghost, row, null, () => "hidden"));
+    const counts = { files: rows.length, edit: 0, read: 0, hidden: 0 };
+    for (const row of rows) {
+      const level = notes.get(row.file_id) ?? this.levelBy(ghost, row, null, (n) => notes.get(n.file_id) ?? "hidden");
+      counts[level]++;
+    }
+    return counts;
   }
   embedders(row) {
     return this.sql.all(`SELECT f.*, e.target FROM embeds e JOIN files f ON f.file_id = e.note_id WHERE f.deleted = 0 AND f.owner = ?
@@ -10087,6 +10121,11 @@ class VaultCore {
     const d = this.people.device(deviceId);
     return d && !d.revoked ? { publicKey: d.public_key, personId: d.person_id } : null;
   }
+  invitePreview(p) {
+    if (!this.people.authorize(p).admin)
+      throw new SyncError("forbidden");
+    return this.sharing.previewNewcomer();
+  }
   invite(p, kind, admin) {
     return this.people.invite(this.people.authorize(p), kind, admin);
   }
@@ -10218,10 +10257,7 @@ class VaultCore {
       return;
     }
     if (msg.t === "mark") {
-      this.sql.tx(() => {
-        this.sql.run("UPDATE devices SET applied_mark = MAX(applied_mark, ?) WHERE device_id = ?", msg.n, conn.principal.device);
-        this.sharing.marked(conn.principal.device, msg.n);
-      });
+      this.applyMark(conn.principal.device, msg.n);
       return;
     }
     const level = this.readable(reader, msg.file);
@@ -10296,6 +10332,16 @@ class VaultCore {
         other.send(out);
     }
     this.announceHead();
+  }
+  mark(p, n) {
+    this.people.authorize(p);
+    this.applyMark(p.device, n);
+  }
+  applyMark(device, n) {
+    this.sql.tx(() => {
+      this.sql.run("UPDATE devices SET applied_mark = MAX(applied_mark, ?) WHERE device_id = ?", n, device);
+      this.sharing.marked(device, n);
+    });
   }
   appliedMark(device) {
     return this.sql.all("SELECT applied_mark AS m FROM devices WHERE device_id = ?", device)[0]?.m ?? 0;
