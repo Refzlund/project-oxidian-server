@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.4. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.5. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   chunkMin: 512 * 1024,
@@ -42,7 +42,10 @@ var ERROR_MESSAGES = {
   "bad-hash": "The uploaded data did not match its hash.",
   "invite-used": "That invite has already been used or has expired.",
   "already-set-up": "This vault has already been set up.",
-  "path-taken": "Another file already has that path."
+  "path-taken": "Another file already has that path.",
+  "rate-limited": "The server is over its request limit (on Cloudflare's free plan, about 100,000 a day). Sync carries on when the limit resets.",
+  "server-error": "The server had a problem. Sync tries again shortly.",
+  network: "Couldn't reach the server."
 };
 
 class SyncError extends Error {
@@ -74,6 +77,12 @@ function statusFor(code) {
       return 413;
     case "outdated-client":
       return 426;
+    case "rate-limited":
+      return 429;
+    case "server-error":
+      return 500;
+    case "network":
+      return 0;
     default:
       return 400;
   }
@@ -885,7 +894,8 @@ var CommitOpSchema = variant("op", [
   object({ op: literal("rename"), fileId: id, to: path, base: count })
 ]);
 var CommitRequest = object({
-  ops: pipe(array(CommitOpSchema), minLength(1), maxLength(LIMITS.commitBatch))
+  ops: pipe(array(CommitOpSchema), minLength(1), maxLength(LIMITS.commitBatch)),
+  marker: optional(count)
 });
 var NoteUpdateRequest = object({ update: b64 });
 var RemovePersonRequest = object({ personId: id });
@@ -900,7 +910,8 @@ var RulesRequest = object({ rules: pipe(array(RuleSchema), maxLength(200)) });
 var ClientMessage = variant("t", [
   object({ t: literal("hello"), v: number() }),
   object({ t: literal("open"), file: id, sv: b64 }),
-  object({ t: literal("close"), file: id })
+  object({ t: literal("close"), file: id }),
+  object({ t: literal("mark"), n: count })
 ]);
 function parse(schema, value) {
   const result = safeParse(schema, value);
@@ -949,7 +960,7 @@ async function verifyEd25519(publicKeyB64, message, signatureB64) {
 var PROTOCOL_VERSION = 1;
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.4";
+var SERVER_VERSION = "0.1.5";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 
@@ -2596,7 +2607,7 @@ async function route(request, platform) {
       if (op.op === "put" && await contentHash(op.chunks) !== op.hash)
         return fail("bad-hash");
     const facts = await Promise.all(req.ops.map((op) => wholeFileFacts(platform, vaultId, op)));
-    return json({ results: await call("commit", p, req.ops, facts) });
+    return json({ results: await call("commit", p, req.ops, facts, req.marker ?? 0) });
   }
   if (method === "GET" && rest === "changes") {
     const since = Number(url.searchParams.get("since") ?? 0);
@@ -2845,7 +2856,8 @@ class Files {
       throw new SyncError("not-found");
     return toMeta(this.sql, row, level);
   }
-  commit(reader, ops, notes, facts = []) {
+  commit(reader, ops, notes, facts = [], hold = null) {
+    this.hold = hold;
     return ops.map((op, i) => {
       try {
         return this.sql.tx(() => this.apply(reader, op, notes, facts[i] ?? null));
@@ -2888,6 +2900,11 @@ class Files {
     if (action === "note")
       this.sql.run("DELETE FROM log WHERE file_id = ? AND action = 'note' AND person IS ?", fileId, person);
     this.sql.run("INSERT INTO log (file_id, action, path, from_path, person, at) VALUES (?, ?, ?, ?, ?, ?)", fileId, action, path, from, person, this.now());
+  }
+  hold = null;
+  holdNew(fileId, scope) {
+    if (this.hold && scope === "vault")
+      this.sql.run("UPDATE files SET wait_device = ?, wait_mark = ? WHERE file_id = ?", this.hold.device, this.hold.mark, fileId);
   }
   apply(reader, op, notes, facts) {
     switch (op.op) {
@@ -2950,6 +2967,7 @@ class Files {
       this.sql.run("INSERT INTO files (file_id, path, scope, owner, kind, version, hash, size, mtime, path_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", fileId, op.path, scope, reader.person, "blob", version, op.hash, op.size, op.mtime, key);
       if (facts)
         this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", facts.facts, fileId);
+      this.holdNew(fileId, scope);
       this.sharing.recompute(fileId, reader.person, true);
       if (facts)
         this.sharing.setEmbeds(fileId, embedsOf(facts.facts), reader.person);
@@ -2984,6 +3002,7 @@ class Files {
     const facts = notes.create(fileId, fromBase64(op.update), op.path);
     this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", facts.facts, fileId);
     this.log(fileId, "note", op.path);
+    this.holdNew(fileId, scope);
     this.sharing.recompute(fileId, reader.person, true);
     this.sharing.setEmbeds(fileId, embedsOf(facts.facts), reader.person);
     return { ok: true, fileId, version: 1 };
@@ -9822,6 +9841,7 @@ class Sharing {
     if (!row || row.owner !== owner)
       throw new SyncError("forbidden");
     this.sql.run("UPDATE access SET held = 0 WHERE file_id = ?", fileId);
+    this.sql.run("UPDATE files SET wait_device = NULL, wait_mark = NULL WHERE file_id = ?", fileId);
     this.recompute(fileId, owner);
   }
   tick() {
@@ -9849,6 +9869,16 @@ class Sharing {
       });
     }
     return opened;
+  }
+  marked(device, mark) {
+    const now = this.now();
+    for (const { file_id } of this.sql.all("SELECT file_id FROM files WHERE wait_device = ? AND wait_mark <= ?", device, mark)) {
+      this.sql.run("UPDATE files SET wait_device = NULL, wait_mark = NULL, created = ? WHERE file_id = ?", now, file_id);
+      this.sql.run("UPDATE access SET loosen_at = ? WHERE file_id = ? AND pending IS NOT NULL AND loosen_at IS NULL", now + LIMITS.holdMs, file_id);
+    }
+  }
+  waiting(fileId) {
+    return !!this.sql.all("SELECT wait_device AS w FROM files WHERE file_id = ?", fileId)[0]?.w;
   }
   nextDue() {
     return this.sql.all("SELECT MIN(loosen_at) AS t FROM access WHERE loosen_at IS NOT NULL")[0]?.t ?? null;
@@ -9902,6 +9932,8 @@ class Sharing {
     return this.sql.all("SELECT * FROM access WHERE file_id = ? AND person_id = ?", fileId, person)[0] ?? null;
   }
   write(fileId, person, level, pending, loosenAt, held) {
+    if (pending !== null && loosenAt !== null && this.waiting(fileId))
+      loosenAt = null;
     this.sql.run(`INSERT INTO access (file_id, person_id, level, pending, loosen_at, held) VALUES (?, ?, ?, ?, ?, ?)
 			 ON CONFLICT (file_id, person_id) DO UPDATE SET level = excluded.level, pending = excluded.pending,
 			 loosen_at = excluded.loosen_at, held = excluded.held`, fileId, person, level, pending, loosenAt, held);
@@ -9969,6 +10001,11 @@ var MIGRATIONS = [
   (sql) => {
     addColumn(sql, "files", "handed_from", "TEXT");
     addColumn(sql, "rules", "scope", "TEXT");
+  },
+  (sql) => {
+    addColumn(sql, "devices", "applied_mark", "INTEGER NOT NULL DEFAULT 0");
+    addColumn(sql, "files", "wait_device", "TEXT");
+    addColumn(sql, "files", "wait_mark", "INTEGER");
   }
 ];
 function addColumn(sql, table, column, type) {
@@ -10098,9 +10135,10 @@ class VaultCore {
   canReadChunk(p, hash) {
     return this.files.canReadChunk(this.people.authorize(p), hash);
   }
-  commit(p, ops, facts = []) {
+  commit(p, ops, facts = [], marker = 0) {
     const reader = this.people.authorize(p);
-    const results = this.files.commit(reader, ops, { create: (fileId, update, path) => this.notes.create(fileId, update, path) }, facts);
+    const hold = marker > this.appliedMark(p.device) ? { device: p.device, mark: marker } : null;
+    const results = this.files.commit(reader, ops, { create: (fileId, update, path) => this.notes.create(fileId, update, path) }, facts, hold);
     for (const [i, r] of results.entries()) {
       const op = ops[i];
       if (r.ok && op.op === "delete")
@@ -10164,13 +10202,26 @@ class VaultCore {
         conn.close(4026, "outdated-client");
         return;
       }
-      const welcome = { t: "welcome", person: conn.principal.person, device: conn.principal.device, head: this.files.head() };
+      const welcome = {
+        t: "welcome",
+        person: conn.principal.person,
+        device: conn.principal.device,
+        head: this.files.head(),
+        mark: this.appliedMark(conn.principal.device)
+      };
       conn.send(JSON.stringify(welcome));
       return;
     }
     if (msg.t === "close") {
       conn.open.delete(msg.file);
       conn.save();
+      return;
+    }
+    if (msg.t === "mark") {
+      this.sql.tx(() => {
+        this.sql.run("UPDATE devices SET applied_mark = MAX(applied_mark, ?) WHERE device_id = ?", msg.n, conn.principal.device);
+        this.sharing.marked(conn.principal.device, msg.n);
+      });
       return;
     }
     const level = this.readable(reader, msg.file);
@@ -10245,6 +10296,9 @@ class VaultCore {
         other.send(out);
     }
     this.announceHead();
+  }
+  appliedMark(device) {
+    return this.sql.all("SELECT applied_mark AS m FROM devices WHERE device_id = ?", device)[0]?.m ?? 0;
   }
   readable(reader, fileId) {
     const row = getFile(this.sql, fileId);
