@@ -29,4 +29,4 @@ repository variable `OXIDIAN_SERVER_URL` with your server's address (Settings â†
 Variables), so the scheduled run can read that setting. Without the variable, scheduled runs always update.
 
 This repository is generated from the Project Oxidian sources; changes here are overwritten by the next release.
-Server 0.1.17.
+Server 0.1.18.

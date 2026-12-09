@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.17. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.18. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   chunkMin: 512 * 1024,
@@ -1039,7 +1039,7 @@ var relaySignature = (key, body) => hmac(key, body);
 var PROTOCOL_VERSION = 1;
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.17";
+var SERVER_VERSION = "0.1.18";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 
@@ -2734,6 +2734,17 @@ async function route(request, platform) {
     return json(await call("invitePreview", p));
   if (method === "GET" && rest === "held")
     return json({ files: await call("heldFiles", p) });
+  const noteVersions = /^notes\/([A-Za-z0-9_-]{1,64})\/versions(?:\/(\d{1,9})(\/restore)?)?$/.exec(rest);
+  if (noteVersions) {
+    const [, id, n, restore] = noteVersions;
+    if (method === "GET" && !n)
+      return json(await call("noteVersions", p, id));
+    if (method === "GET" && n && !restore)
+      return json(await call("noteVersion", p, id, Number(n)));
+    if (method === "POST" && n && restore)
+      return json(await call("restoreNote", p, id, Number(n)));
+    return fail("bad-request");
+  }
   const versions = /^files\/([A-Za-z0-9_-]{1,64})\/versions$/.exec(rest);
   if (versions && method === "GET")
     return json(await call("versions", p, versions[1]));
@@ -2933,7 +2944,10 @@ var RPC_METHODS = [
   "setPushToken",
   "widgetCommand",
   "versions",
-  "deletedFiles"
+  "deletedFiles",
+  "noteVersions",
+  "noteVersion",
+  "restoreNote"
 ];
 var OPEN = new Set(["setup", "claim", "deviceKey"]);
 var WIDGET = new Set(["subscribe", "subscription", "unsubscribe", "setPushToken", "widgetCommand"]);
@@ -9781,9 +9795,95 @@ if (glo[importIdentifier] === true) {
 glo[importIdentifier] = true;
 
 // ../packages/notes/src/segments.ts
+var isHigh = (c) => c >= 55296 && c <= 56319;
+var isLow = (c) => c >= 56320 && c <= 57343;
 var segmentKey = (fileId, n) => `${fileId}~${n}`;
 var fileOfKey = (key) => key.split("~")[0];
 var singleLayout = (fileId) => ({ layout: 0, keys: [fileId] });
+function frontmatterEnd(text) {
+  if (!/^---\r?\n/.test(text))
+    return 0;
+  const close = /\r?\n---[ \t]*(\r?\n|$)/g;
+  close.lastIndex = 3;
+  const m = close.exec(text);
+  return m ? m.index + m[0].length : null;
+}
+function safeCut(text, at) {
+  let p = Math.max(1, Math.min(at, text.length - 1));
+  const code = text.charCodeAt(p);
+  if (code >= 56320 && code <= 57343)
+    p--;
+  if (text[p - 1] === "\r" && text[p] === `
+`)
+    p--;
+  return p;
+}
+function layoutText(text, sizes, first = true) {
+  const fm = first ? frontmatterEnd(text) : 0;
+  if (fm === null ? text.length > sizes.hardCap : fm > sizes.hardCap)
+    return null;
+  if (text.length <= sizes.splitAt)
+    return [text];
+  const pieces = [];
+  let start = 0;
+  if (fm && fm > sizes.target / 2) {
+    pieces.push(text.slice(0, fm));
+    start = fm;
+  }
+  const fences = fenceRanges(text);
+  const inFence = (p) => fences.some(([a, b]) => p > a && p < b);
+  while (text.length - start > sizes.splitAt || start === 0 && fm && text.length - start > sizes.target && fm > sizes.target) {
+    const ideal = start + sizes.target;
+    const min = Math.max(start + 1, start === 0 && fm ? fm : start + 1, start + Math.floor(sizes.target / 2));
+    const max = Math.min(text.length - 1, start + sizes.hardCap);
+    let cut = -1;
+    for (let p = text.indexOf(`
+`, ideal - 1);p !== -1 && p + 1 <= max; p = text.indexOf(`
+`, p + 1)) {
+      if (!inFence(p + 1)) {
+        cut = p + 1;
+        break;
+      }
+    }
+    if (cut === -1) {
+      for (let p = text.lastIndexOf(`
+`, ideal - 1);p !== -1 && p + 1 >= min; p = text.lastIndexOf(`
+`, p - 1)) {
+        if (!inFence(p + 1)) {
+          cut = p + 1;
+          break;
+        }
+      }
+    }
+    if (cut === -1) {
+      const p = text.indexOf(`
+`, ideal - 1);
+      cut = p !== -1 && p + 1 <= max ? p + 1 : safeCut(text, ideal);
+    }
+    if (cut <= start)
+      cut = safeCut(text, ideal);
+    pieces.push(text.slice(start, cut));
+    start = cut;
+  }
+  pieces.push(text.slice(start));
+  return pieces;
+}
+function fenceRanges(text) {
+  const out = [];
+  const re = /^[ \t]{0,3}(`{3,}|~{3,})/gm;
+  let open = null;
+  for (let m = re.exec(text);m; m = re.exec(text)) {
+    if (!open)
+      open = { at: m.index, fence: m[1] };
+    else if (m[1][0] === open.fence[0] && m[1].length >= open.fence.length) {
+      out.push([open.at, m.index + m[0].length]);
+      open = null;
+    }
+  }
+  if (open)
+    out.push([open.at, text.length]);
+  return out;
+}
 var joinTexts = (texts) => texts.map((t) => t.toString()).join("");
 function applyChange(texts, from, to, insert, origin) {
   let offset = 0;
@@ -9810,6 +9910,27 @@ function applyChange(texts, from, to, insert, origin) {
   }
   if (!inserted && texts.length)
     texts[texts.length - 1].doc.transact(() => texts[texts.length - 1].insert(texts[texts.length - 1].length, insert), origin);
+}
+function changeBetween(from, to) {
+  if (from === to)
+    return null;
+  let start = 0;
+  const max = Math.min(from.length, to.length);
+  while (start < max && from.charCodeAt(start) === to.charCodeAt(start))
+    start++;
+  if (start > 0 && isHigh(from.charCodeAt(start - 1)))
+    start--;
+  let end = 0;
+  while (end < max - start && from.charCodeAt(from.length - 1 - end) === to.charCodeAt(to.length - 1 - end))
+    end++;
+  if (end > 0 && isLow(from.charCodeAt(from.length - end)))
+    end--;
+  return { at: start, remove: from.length - start - end, insert: to.slice(start, to.length - end) };
+}
+function setSegmentsText(texts, to, origin) {
+  const c = changeBetween(joinTexts(texts), to);
+  if (c)
+    applyChange(texts, c.at, c.at + c.remove, c.insert, origin);
 }
 
 // ../packages/notes/src/index.ts
@@ -9897,15 +10018,22 @@ class Files {
     if (row.owner !== reader.person)
       throw new SyncError("forbidden");
     const current = row.content_version ?? row.version;
-    const versions = this.sql.all("SELECT version, hash, size, mtime, created, replaced FROM blob_versions WHERE file_id = ? AND hash != ? ORDER BY version DESC", fileId, "").map((v) => ({ ...v, current: v.version === current && !row.deleted, chunks: chunksOf(this.sql, fileId, v.version) }));
+    const versions = this.sql.all("SELECT version, hash, size, mtime, created, replaced FROM blob_versions WHERE file_id = ? AND hash != ? ORDER BY version DESC", fileId, "").map((v) => ({ ...v, current: v.version === current && !row.deleted, chunks: chunksOf(this.sql, fileId, v.version) })).filter((v) => v.current || !row.history_from || v.created >= row.history_from);
     return { path: row.path, deleted: !!row.deleted, versions };
   }
   deletedFiles(reader) {
+    const notes = this.sql.all(`SELECT f.file_id, f.path, nv.size, nv.created AS at FROM files f
+				 JOIN note_versions nv ON nv.file_id = f.file_id AND nv.n = (SELECT MAX(n) FROM note_versions WHERE file_id = f.file_id)
+				 WHERE f.owner = ? AND f.deleted = 1 AND f.kind = 'note'
+				 ORDER BY nv.created DESC LIMIT 200`, reader.person).map((r) => ({ fileId: r.file_id, path: r.path, size: r.size, deleted: r.at, kind: "note" }));
+    return [...notes, ...this.blobsDeleted(reader)].sort((a, b) => b.deleted - a.deleted).slice(0, 200);
+  }
+  blobsDeleted(reader) {
     return this.sql.all(`SELECT f.file_id, f.path, bv.size, bv.replaced AS at FROM files f
 				 JOIN blob_versions bv ON bv.file_id = f.file_id AND bv.version = COALESCE(f.content_version, f.version)
 				 WHERE f.owner = ? AND f.deleted = 1 AND f.kind = 'blob' AND bv.hash != ''
 				   AND NOT EXISTS (SELECT 1 FROM files g WHERE g.deleted = 0 AND g.path_key = f.path_key AND g.file_id != f.file_id AND 0)
-				 ORDER BY bv.replaced DESC LIMIT 200`, reader.person).map((r) => ({ fileId: r.file_id, path: r.path, size: r.size, deleted: r.at }));
+				 ORDER BY bv.replaced DESC LIMIT 200`, reader.person).map((r) => ({ fileId: r.file_id, path: r.path, size: r.size, deleted: r.at, kind: "blob" }));
   }
   collect(keepMs, graceMs, max = 1000) {
     const now = this.now();
@@ -10208,7 +10336,7 @@ class NoteHost {
     entry.cost = text.length * 2;
     this.evict();
     const textChanged = text !== textBefore;
-    return { facts: textChanged && options.facts !== false ? factsOf2(path, text, wasPrivate) : null, textChanged };
+    return { facts: textChanged && options.facts !== false ? factsOf2(path, text, wasPrivate) : null, textChanged, before: textBefore, after: text };
   }
   forget(fileId) {
     this.loaded.get(fileId)?.doc.destroy();
@@ -10341,12 +10469,12 @@ class NoteSegments {
       throw new SyncError("old-epoch");
     if (layout.keys.length === 1 && key === fileId) {
       const r = this.notes.apply(key, update, path, wasPrivate, { check: (t) => this.cap(t) });
-      return r && { facts: r.facts };
+      return r && { facts: r.facts, before: r.before, after: r.after };
     }
     const r = this.notes.apply(key, update, path, wasPrivate, { facts: false, check: (t) => this.cap(t) });
     if (!r)
       return null;
-    return { facts: r.textChanged ? this.readFrom(fileId, path, at, wasPrivate) : null };
+    return { facts: r.textChanged ? this.readFrom(fileId, path, at, wasPrivate) : null, before: r.before, after: r.after };
   }
   cap(text) {
     if (text.length > LIMITS.segmentHardCap)
@@ -10389,6 +10517,14 @@ class NoteSegments {
     if (cut <= 0 || cut >= text.length)
       return null;
     return this.replaceSegments(fileId, current, at, 1, [freshUpdate(text.slice(0, cut)), freshUpdate(text.slice(cut))], path, wasPrivate);
+  }
+  rewrite(fileId, text, path, wasPrivate) {
+    const sizes = { target: LIMITS.segmentTarget, splitAt: LIMITS.segmentSplitAt, hardCap: LIMITS.segmentHardCap };
+    const pieces = text.length > sizes.splitAt ? layoutText(text, sizes) : [text];
+    if (!pieces)
+      throw new SyncError("too-large");
+    const current = this.layout(fileId);
+    return this.replaceSegments(fileId, current, 0, current.keys.length, pieces.map(freshUpdate), path, wasPrivate);
   }
   replaceSegments(fileId, current, at, count, updates, path, wasPrivate) {
     const row = this.sql.all("SELECT next FROM note_layouts WHERE file_id = ?", fileId)[0];
@@ -10489,6 +10625,106 @@ function splitPoint(text, first) {
 `)
     p--;
   return p;
+}
+
+// src/core/note-history.ts
+var NOTE_VERSION_EVERY_MS = 10 * 60000;
+var NOTE_VERSION_MIN_GAP_MS = 60000;
+var NOTE_SOURCE_QUIET_MS = 2 * 60000;
+var NOTE_CUT_MIN = 200;
+var NOTE_CUT_SHARE = 0.3;
+var NOTE_CUT_ALWAYS = 1000;
+var NOTE_VERSIONS_MAX = 100;
+var NOTE_HISTORY_BYTES_MAX = 64 * 1024 * 1024;
+var VAULT_HISTORY_BYTES_MAX = 2 * 1024 * 1024 * 1024;
+var PART = 1024 * 1024;
+
+class NoteHistory {
+  sql;
+  now;
+  constructor(sql, now) {
+    this.sql = sql;
+    this.now = now;
+  }
+  due(fileId, source, cut = () => ({ removed: 0, base: 0 })) {
+    const last = this.sql.all("SELECT MAX(created) AS created FROM note_versions WHERE file_id = ?", fileId)[0]?.created;
+    const age = last == null ? Infinity : this.now() - last;
+    if (age >= NOTE_VERSION_EVERY_MS)
+      return true;
+    if (age < NOTE_VERSION_MIN_GAP_MS)
+      return false;
+    const prev = this.sql.all("SELECT source, at FROM note_sources WHERE file_id = ?", fileId)[0];
+    if (prev && prev.source !== source && this.now() - prev.at >= NOTE_SOURCE_QUIET_MS)
+      return true;
+    const { removed, base } = cut();
+    return removed >= NOTE_CUT_ALWAYS || removed >= NOTE_CUT_MIN && removed >= base * NOTE_CUT_SHARE;
+  }
+  changedBy(fileId, source) {
+    const prev = this.sql.all("SELECT source, at FROM note_sources WHERE file_id = ?", fileId)[0];
+    if (prev && prev.source === source && this.now() - prev.at < 30000)
+      return;
+    this.sql.run("INSERT OR REPLACE INTO note_sources (file_id, source, at) VALUES (?, ?, ?)", fileId, source, this.now());
+  }
+  keep(fileId, text, by) {
+    const latest = this.sql.all("SELECT MAX(n) AS n FROM note_versions WHERE file_id = ?", fileId)[0]?.n ?? null;
+    if (latest !== null && this.text(fileId, latest) === text)
+      return null;
+    const next = this.sql.all("SELECT next FROM note_version_next WHERE file_id = ?", fileId)[0]?.next ?? 1;
+    const n = Math.max(next, (latest ?? 0) + 1);
+    this.sql.run("INSERT OR REPLACE INTO note_version_next (file_id, next) VALUES (?, ?)", fileId, n + 1);
+    const bytes = utf8.encode(text);
+    const parts = Math.max(1, Math.ceil(bytes.length / PART));
+    this.sql.run("INSERT INTO note_versions (file_id, n, created, size, by_person, parts) VALUES (?, ?, ?, ?, ?, ?)", fileId, n, this.now(), bytes.length, by, parts);
+    for (let i = 0;i < parts; i++)
+      this.sql.run("INSERT INTO note_version_parts (file_id, n, part, data) VALUES (?, ?, ?, ?)", fileId, n, i, bytes.slice(i * PART, (i + 1) * PART));
+    const extra = this.sql.all("SELECT n FROM note_versions WHERE file_id = ? ORDER BY n DESC LIMIT -1 OFFSET ?", fileId, NOTE_VERSIONS_MAX);
+    for (const e of extra)
+      this.drop(fileId, e.n);
+    let total = 0;
+    for (const v of this.sql.all("SELECT n, size FROM note_versions WHERE file_id = ? ORDER BY n DESC", fileId)) {
+      total += v.size;
+      if (v.n !== n && total > NOTE_HISTORY_BYTES_MAX)
+        this.drop(fileId, v.n);
+    }
+    let vault = this.sql.all("SELECT SUM(size) AS s FROM note_versions")[0]?.s ?? 0;
+    while (vault > VAULT_HISTORY_BYTES_MAX) {
+      const oldest = this.sql.all("SELECT file_id, n, size FROM note_versions ORDER BY created LIMIT 1")[0];
+      if (!oldest || oldest.file_id === fileId && oldest.n === n)
+        break;
+      this.drop(oldest.file_id, oldest.n);
+      vault -= oldest.size;
+    }
+    return n;
+  }
+  list(fileId) {
+    return this.sql.all("SELECT n, created, size, by_person FROM note_versions WHERE file_id = ? ORDER BY n DESC", fileId).map((r) => ({ n: r.n, created: r.created, size: r.size, by: r.by_person }));
+  }
+  text(fileId, n) {
+    const parts = this.sql.all("SELECT data FROM note_version_parts WHERE file_id = ? AND n = ? ORDER BY part", fileId, n);
+    if (!parts.length)
+      return null;
+    const chunks = parts.map((p) => p.data instanceof Uint8Array ? p.data : new Uint8Array(p.data));
+    const all = new Uint8Array(chunks.reduce((s, c) => s + c.length, 0));
+    let at = 0;
+    for (const c of chunks) {
+      all.set(c, at);
+      at += c.length;
+    }
+    return new TextDecoder().decode(all);
+  }
+  collect(keepMs) {
+    for (const v of this.sql.all("SELECT file_id, n FROM note_versions WHERE created < ?", this.now() - keepMs))
+      this.drop(v.file_id, v.n);
+  }
+  dropFile(fileId) {
+    this.sql.run("DELETE FROM note_sources WHERE file_id = ?", fileId);
+    this.sql.run("DELETE FROM note_version_parts WHERE file_id = ?", fileId);
+    this.sql.run("DELETE FROM note_versions WHERE file_id = ?", fileId);
+  }
+  drop(fileId, n) {
+    this.sql.run("DELETE FROM note_version_parts WHERE file_id = ? AND n = ?", fileId, n);
+    this.sql.run("DELETE FROM note_versions WHERE file_id = ? AND n = ?", fileId, n);
+  }
 }
 
 // src/core/people.ts
@@ -11063,7 +11299,20 @@ var MIGRATIONS = [
 	);
 	CREATE INDEX IF NOT EXISTS seg_facts_file ON seg_facts (file_id)
 	`,
-  (sql) => addColumn(sql, "invites", "created", "INTEGER")
+  (sql) => addColumn(sql, "invites", "created", "INTEGER"),
+  (sql) => {
+    addColumn(sql, "files", "history_from", "INTEGER");
+    sql.run(`CREATE TABLE IF NOT EXISTS note_versions (
+			file_id TEXT NOT NULL, n INTEGER NOT NULL, created INTEGER NOT NULL, size INTEGER NOT NULL, by_person TEXT,
+			parts INTEGER NOT NULL, PRIMARY KEY (file_id, n)
+		)`);
+    sql.run("CREATE INDEX IF NOT EXISTS note_versions_created ON note_versions (created)");
+    sql.run("CREATE TABLE IF NOT EXISTS note_version_next (file_id TEXT PRIMARY KEY, next INTEGER NOT NULL)");
+    sql.run("CREATE TABLE IF NOT EXISTS note_sources (file_id TEXT PRIMARY KEY, source TEXT NOT NULL, at INTEGER NOT NULL)");
+    sql.run(`CREATE TABLE IF NOT EXISTS note_version_parts (
+			file_id TEXT NOT NULL, n INTEGER NOT NULL, part INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (file_id, n, part)
+		)`);
+  }
 ];
 function addColumn(sql, table, column, type) {
   const has = sql.all(`PRAGMA table_info(${table})`).some((c) => c.name === column);
@@ -11101,6 +11350,7 @@ class VaultCore {
   files;
   notes;
   segments;
+  history;
   sharing;
   subs;
   configDir;
@@ -11116,6 +11366,7 @@ class VaultCore {
     this.files = new Files(sql, this.configDir, now);
     this.notes = new NoteHost(sql);
     this.segments = new NoteSegments(sql, this.notes);
+    this.history = new NoteHistory(sql, now);
     this.sharing = new Sharing(sql, this.files, this.people, this.configDir, now);
     this.files.sharing = this.sharing;
     this.subs = new Subscriptions(sql, {
@@ -11150,6 +11401,70 @@ class VaultCore {
   versions(p, fileId) {
     return this.files.versions(this.people.authorize(p), fileId);
   }
+  noteVersions(p, fileId) {
+    const row = this.ownNote(this.people.authorize(p), fileId, true);
+    return { path: row.path, versions: this.history.list(fileId) };
+  }
+  noteVersion(p, fileId, n) {
+    this.ownNote(this.people.authorize(p), fileId, true);
+    const text = this.history.text(fileId, n);
+    if (text === null)
+      throw new SyncError("not-found");
+    return { text };
+  }
+  restoreNote(p, fileId, n) {
+    const reader = this.people.authorize(p);
+    this.ownNote(reader, fileId);
+    const old = this.history.text(fileId, n);
+    if (old === null)
+      throw new SyncError("not-found");
+    const keys = this.segments.layout(fileId).keys;
+    const docs = keys.map((k) => {
+      const d = new Doc;
+      applyUpdate(d, this.notes.state(k, encodeStateVector(new Doc)).update);
+      return d;
+    });
+    try {
+      const texts = docs.map((d) => textOf(d));
+      const now = joinTexts(texts);
+      if (now === old)
+        return { kept: null };
+      const updates = new Map;
+      docs.forEach((d, i) => d.on("update", (u) => updates.set(keys[i], u)));
+      setSegmentsText(texts, old, "restore");
+      try {
+        this.applyNoteUpdates(reader, fileId, [...updates], null, null);
+      } catch (e) {
+        if (!(e instanceof SyncError && e.code === "too-large"))
+          throw e;
+        this.rewriteNote(reader, fileId, old);
+      }
+      return { kept: this.history.keep(fileId, now, null) };
+    } finally {
+      docs.forEach((d) => d.destroy());
+    }
+  }
+  rewriteNote(reader, fileId, text) {
+    const row = getFile(this.sql, fileId);
+    const layout = this.sql.tx(() => {
+      const r = this.segments.rewrite(fileId, text, row.path, !!row.private);
+      this.noteFactsChanged(reader, row, r.facts);
+      this.files.log(fileId, "note", row.path);
+      return r.layout;
+    });
+    this.announceLayout(fileId, layout);
+    this.announceHead();
+  }
+  ownNote(reader, fileId, deleted = false) {
+    const row = getFile(this.sql, fileId);
+    if (!row || row.kind !== "note" || row.deleted && !deleted)
+      throw new SyncError("not-found");
+    if (!row.deleted && this.sharing.level(reader, row) === "hidden")
+      throw new SyncError("not-found");
+    if (row.owner !== reader.person)
+      throw new SyncError("forbidden");
+    return row;
+  }
   deletedFiles(p) {
     return this.files.deletedFiles(this.people.authorize(p));
   }
@@ -11175,6 +11490,7 @@ class VaultCore {
     if (Number(meta("gc_at") ?? 0) <= this.now())
       this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('gc_at', ?)", String(this.now() + GC_EVERY_MS));
     this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('gc_retry_at', ?)", String(this.now() + GC_RETRY_MS));
+    this.history.collect(VERSION_KEEP_MS);
     return this.files.collect(VERSION_KEEP_MS, CHUNK_GRACE_MS);
   }
   chunksDeleted(hashes) {
@@ -11313,7 +11629,7 @@ class VaultCore {
       docs.forEach((d, i) => d.on("update", (u) => updates.set(keys[i], u)));
       applyChange(texts, edit.at, edit.at + edit.remove, edit.insert, "widget");
       for (const [k, u] of updates)
-        this.applyNoteUpdate(reader, k, u, null);
+        this.applyNoteUpdate(reader, k, u, null, `widget:${p.device}`);
     }
     docs.forEach((d) => d.destroy());
     return { fileId: cmd.fileId };
@@ -11363,7 +11679,8 @@ class VaultCore {
           this.files.log(row.file_id, "delete", row.path, null, personId);
         } else {
           const chain = JSON.stringify([...handedFrom(row), personId]);
-          this.sql.run("UPDATE files SET owner = ?, handed_from = ?, version = version + 1 WHERE file_id = ?", reader.person, chain, row.file_id);
+          this.sql.run("UPDATE files SET owner = ?, handed_from = ?, version = version + 1, history_from = ? WHERE file_id = ?", reader.person, chain, this.now(), row.file_id);
+          this.history.dropFile(row.file_id);
           this.sql.run("DELETE FROM access WHERE file_id = ? AND person_id = ?", row.file_id, reader.person);
           this.files.log(row.file_id, row.kind === "note" ? "note" : "put", row.path, null, reader.person);
         }
@@ -11392,11 +11709,23 @@ class VaultCore {
   commit(p, ops, facts = [], marker = 0) {
     const reader = this.people.authorize(p);
     const hold = marker > this.appliedMark(p.device) ? { device: p.device, mark: marker } : null;
+    const deleting = new Map;
+    for (const op of ops) {
+      if (op.op !== "delete")
+        continue;
+      const row = getFile(this.sql, op.fileId);
+      if (row?.kind === "note" && !row.deleted)
+        deleting.set(op.fileId, this.segments.text(op.fileId));
+    }
     const results = this.files.commit(reader, ops, { create: (fileId, updates, path) => this.segments.create(fileId, updates, path) }, facts, hold);
     for (const [i, r] of results.entries()) {
       const op = ops[i];
-      if (r.ok && op.op === "delete")
+      if (r.ok && op.op === "delete") {
+        const text = deleting.get(r.fileId);
+        if (text)
+          this.history.keep(r.fileId, text, reader.person);
         this.closeEverywhere(r.fileId, "deleted");
+      }
     }
     if (results.some((r) => r.ok))
       this.announceHead();
@@ -11422,7 +11751,7 @@ class VaultCore {
   }
   noteUpdate(p, key, update) {
     const reader = this.people.authorize(p);
-    this.applyNoteUpdate(reader, key, fromBase64(update), null);
+    this.applyNoteUpdate(reader, key, fromBase64(update), null, `${p.device}:sync`);
   }
   noteLayout(p, fileId) {
     this.readable(this.people.authorize(p), fileId);
@@ -11568,7 +11897,7 @@ class VaultCore {
           throw new SyncError("bad-request");
       }
       try {
-        this.applyNoteUpdates(reader, fileId, parts, conn);
+        this.applyNoteUpdates(reader, fileId, parts, conn, `${conn.principal.device}:live`);
       } catch (e) {
         if (e instanceof SyncError && e.code === "old-epoch") {
           const layout = this.segments.layout(fileId);
@@ -11589,10 +11918,10 @@ class VaultCore {
         other.send(out);
     }
   }
-  applyNoteUpdate(reader, key, update, from) {
-    this.applyNoteUpdates(reader, fileOfKey(key), [[key, update]], from);
+  applyNoteUpdate(reader, key, update, from, source) {
+    this.applyNoteUpdates(reader, fileOfKey(key), [[key, update]], from, source);
   }
-  applyNoteUpdates(reader, fileId, parts, from) {
+  applyNoteUpdates(reader, fileId, parts, from, source) {
     const row = getFile(this.sql, fileId);
     if (!row || row.kind !== "note" || row.deleted)
       throw new SyncError("not-found");
@@ -11606,17 +11935,40 @@ class VaultCore {
     let result;
     try {
       result = this.sql.tx(() => {
+        const keysBefore = this.segments.layout(fileId).keys;
+        const pre = new Map;
+        const post = new Map;
         let facts = null;
         for (const [key, update] of parts) {
           const applied = this.segments.apply(key, update, row.path, false);
           if (!applied)
             continue;
           changed.push([key, update]);
+          if (!pre.has(key))
+            pre.set(key, applied.before);
+          post.set(key, applied.after);
           if (applied.facts)
             facts = applied.facts;
         }
         if (!changed.length)
           return null;
+        if (source !== null) {
+          const cut = () => {
+            let removed = 0;
+            let base = 0;
+            for (const [key, was] of pre) {
+              removed += changeBetween(was, post.get(key))?.remove ?? 0;
+              base += was.length;
+            }
+            return { removed, base };
+          };
+          if (this.history.due(fileId, source, cut)) {
+            const before = keysBefore.map((k) => pre.get(k) ?? this.notes.text(k)).join("");
+            if (before !== "")
+              this.history.keep(fileId, before, reader.person);
+          }
+          this.history.changedBy(fileId, source);
+        }
         if (facts)
           this.noteFactsChanged(reader, row, facts);
         for (const [key] of changed) {
