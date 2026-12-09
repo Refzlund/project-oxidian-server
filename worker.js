@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.11. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.12. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   chunkMin: 512 * 1024,
@@ -1011,7 +1011,7 @@ var relaySignature = (key, body) => hmac(key, body);
 var PROTOCOL_VERSION = 1;
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.11";
+var SERVER_VERSION = "0.1.12";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 
@@ -3478,9 +3478,7 @@ function getFile(sql, fileId) {
   return sql.all("SELECT * FROM files WHERE file_id = ?", fileId)[0] ?? null;
 }
 function chunksOf(sql, fileId, version) {
-  return sql.all(`SELECT hash, size FROM file_chunks WHERE file_id = ? AND version = (
-			SELECT MAX(version) FROM file_chunks WHERE file_id = ? AND version <= ?
-		) ORDER BY ord`, fileId, fileId, version);
+  return sql.all("SELECT hash, size FROM file_chunks WHERE file_id = ? AND version = ? ORDER BY ord", fileId, version);
 }
 function toMeta(sql, row, level) {
   const meta = {
@@ -3497,7 +3495,7 @@ function toMeta(sql, row, level) {
     level
   };
   if (row.kind === "blob" && !row.deleted)
-    meta.chunks = chunksOf(sql, row.file_id, row.version);
+    meta.chunks = chunksOf(sql, row.file_id, row.content_version ?? row.version);
   return meta;
 }
 
@@ -3854,10 +3852,13 @@ function yamlValue(v) {
   return JSON.stringify(v);
 }
 function widgetNotePath(folder, name) {
-  const clean = (s) => s.replace(/[\\:*?"<>|#^[\]]/g, "").trim();
+  const clean = (s) => s.replace(/[\\:*?"<>|#^[\]\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().replace(/[. ]+$/, "");
+  const reserved = (s) => /^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i.test(s);
+  if ([...folder.split("/"), name].some((p) => p.trim().startsWith(".")))
+    return null;
   const parts = folder.split("/").map(clean).filter(Boolean);
   const file = clean(name.replace(/\//g, " "));
-  if (!file || parts.some((p) => p === ".." || p.startsWith(".")) || file.startsWith("."))
+  if (!file || [...parts, file].some((p) => p === ".." || p.startsWith(".") || reserved(p)))
     return null;
   return [...parts, `${file}.md`].join("/");
 }
@@ -9784,8 +9785,7 @@ class Files {
     this.sql.run("INSERT OR IGNORE INTO chunks (hash, size, created) VALUES (?, ?, ?)", hash, size, this.now());
   }
   canReadChunk(reader, hash) {
-    const rows = this.sql.all(`SELECT f.* FROM file_chunks fc JOIN files f ON f.file_id = fc.file_id
-			 AND fc.version = (SELECT MAX(version) FROM file_chunks WHERE file_id = f.file_id AND version <= f.version)
+    const rows = this.sql.all(`SELECT f.* FROM file_chunks fc JOIN files f ON f.file_id = fc.file_id AND fc.version = COALESCE(f.content_version, f.version)
 			 WHERE fc.hash = ? AND f.deleted = 0 LIMIT 50`, hash);
     return rows.some((row) => this.sharing.level(reader, row) !== "hidden");
   }
@@ -9906,7 +9906,7 @@ class Files {
       this.taken(reader, key);
       fileId = randomId(12);
       version = 1;
-      this.sql.run("INSERT INTO files (file_id, path, scope, owner, kind, version, hash, size, mtime, path_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", fileId, op.path, scope, reader.person, "blob", version, op.hash, op.size, op.mtime, key);
+      this.sql.run("INSERT INTO files (file_id, path, scope, owner, kind, version, hash, size, mtime, path_key, content_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)", fileId, op.path, scope, reader.person, "blob", version, op.hash, op.size, op.mtime, key);
       if (facts)
         this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", facts.facts, fileId);
       this.holdNew(fileId, scope);
@@ -9921,7 +9921,7 @@ class Files {
         throw new SyncError("bad-request");
       fileId = row.file_id;
       version = row.version + 1;
-      this.sql.run("UPDATE files SET version = ?, hash = ?, size = ?, mtime = ? WHERE file_id = ?", version, op.hash, op.size, op.mtime, fileId);
+      this.sql.run("UPDATE files SET version = ?, content_version = ?, hash = ?, size = ?, mtime = ? WHERE file_id = ?", version, version, op.hash, op.size, op.mtime, fileId);
       if (facts) {
         this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", facts.facts, fileId);
         this.sharing.recompute(fileId, reader.person);
@@ -10628,7 +10628,13 @@ var MIGRATIONS = [
     addColumn(sql, "devices", "last_wake", "INTEGER");
     addColumn(sql, "devices", "wake_due", "INTEGER");
   },
-  (sql) => addColumn(sql, "devices", "kind", "TEXT NOT NULL DEFAULT 'full'")
+  (sql) => addColumn(sql, "devices", "kind", "TEXT NOT NULL DEFAULT 'full'"),
+  (sql) => {
+    addColumn(sql, "files", "content_version", "INTEGER");
+    sql.run(`UPDATE files SET content_version = COALESCE(
+			(SELECT MAX(fc.version) FROM file_chunks fc WHERE fc.file_id = files.file_id AND fc.version <= files.version),
+			files.version) WHERE content_version IS NULL`);
+  }
 ];
 function addColumn(sql, table, column, type) {
   const has = sql.all(`PRAGMA table_info(${table})`).some((c) => c.name === column);
