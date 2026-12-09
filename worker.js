@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.18. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.19. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   chunkMin: 512 * 1024,
@@ -14,6 +14,7 @@ var LIMITS = {
   loosenQuietMs: 30000,
   conflictsPerFileDay: 3,
   conflictsPerPass: 20,
+  conflictsInVault: 200,
   messageMax: 1024 * 1024,
   updatePartMax: 512 * 1024,
   segmentTarget: 256 * 1024,
@@ -926,6 +927,7 @@ var MarkRequest = object({ n: count });
 var AutoUpdateRequest = object({ on: boolean() });
 var RemovePersonRequest = object({ personId: id });
 var RevokeDeviceRequest = object({ deviceId: id });
+var SeenRequest = object({ id: pipe(number(), integer(), minValue(0)) });
 var RuleSchema = object({
   id: optional(pipe(string(), maxLength(64)), ""),
   filter: union([pipe(string(), maxLength(4000)), record(string(), unknown())]),
@@ -1039,7 +1041,7 @@ var relaySignature = (key, body) => hmac(key, body);
 var PROTOCOL_VERSION = 1;
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.18";
+var SERVER_VERSION = "0.1.19";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 
@@ -2648,8 +2650,13 @@ async function route(request, platform) {
     if (Math.abs(Date.now() - req.at) > LIMITS.clockSkewMs)
       return fail("unauthorized");
     const key = await call("deviceKey", req.deviceId);
-    if (!key)
+    if (!key) {
+      const removed = await call("removal", req.deviceId);
+      if (removed && await verifyEd25519(removed.publicKey, sessionChallenge(vaultId, req.deviceId, req.at), req.signature)) {
+        return json({ error: "revoked", removed: { at: removed.at, by: removed.by, byRecovery: removed.byRecovery } }, statusFor("revoked"));
+      }
       return fail("unauthorized");
+    }
     const ok = await verifyEd25519(key.publicKey, sessionChallenge(vaultId, req.deviceId, req.at), req.signature);
     if (!ok)
       return fail("unauthorized");
@@ -2683,6 +2690,13 @@ async function route(request, platform) {
   }
   if (method === "GET" && rest === "recovery")
     return json(await call("recovery", p));
+  if (method === "GET" && rest === "notices")
+    return json({ notices: await call("notices", p) });
+  if (method === "POST" && rest === "notices/seen") {
+    const req = await body(SeenRequest);
+    await call("seeNotices", p, req.id);
+    return json({ ok: true });
+  }
   if (method === "POST" && rest === "recovery/cancel") {
     await call("cancelRecovery", p);
     return json({ ok: true });
@@ -2913,11 +2927,14 @@ var RPC_METHODS = [
   "setup",
   "claim",
   "deviceKey",
+  "removal",
   "invite",
   "invitePreview",
   "setRecovery",
   "recovery",
   "cancelRecovery",
+  "notices",
+  "seeNotices",
   "requireAdmin",
   "listPeople",
   "revokeDevice",
@@ -2949,7 +2966,7 @@ var RPC_METHODS = [
   "noteVersion",
   "restoreNote"
 ];
-var OPEN = new Set(["setup", "claim", "deviceKey"]);
+var OPEN = new Set(["setup", "claim", "deviceKey", "removal"]);
 var WIDGET = new Set(["subscribe", "subscription", "unsubscribe", "setPushToken", "widgetCommand"]);
 function callCore(core, method, args) {
   if (!RPC_METHODS.includes(method))
@@ -10773,6 +10790,17 @@ class People {
     const row = this.sql.all("SELECT created FROM invites WHERE kind = 'recovery' AND person_id = ? AND used = 0", reader.person)[0];
     return { created: row ? row.created ?? 0 : null };
   }
+  notices(personId, deviceId) {
+    const seen = this.sql.all("SELECT notice_seen AS n FROM devices WHERE device_id = ?", deviceId)[0]?.n ?? 0;
+    return this.sql.all("SELECT id, kind, device_id, device_name, at FROM notices WHERE person_id = ? AND id > ? AND device_id != ? ORDER BY id LIMIT 50", personId, seen, deviceId).map((r) => ({ id: r.id, kind: "recovery-used", deviceId: r.device_id, deviceName: r.device_name, at: r.at }));
+  }
+  seeNotices(deviceId, id) {
+    this.sql.run("UPDATE devices SET notice_seen = MAX(notice_seen, ?) WHERE device_id = ?", id, deviceId);
+  }
+  lastNotice(personId) {
+    const r = this.sql.all("SELECT id, device_id, device_name, at FROM notices WHERE person_id = ? ORDER BY id DESC LIMIT 1", personId)[0];
+    return r ? { id: r.id, kind: "recovery-used", deviceId: r.device_id, deviceName: r.device_name, at: r.at } : null;
+  }
   cancelRecovery(reader) {
     this.sql.run("DELETE FROM invites WHERE kind = 'recovery' AND person_id = ?", reader.person);
   }
@@ -10792,6 +10820,8 @@ class People {
       } else if (!personId || this.person(personId)?.removed)
         throw new SyncError("invite-used");
       const deviceId = this.addDevice(personId, deviceName, publicKey);
+      if (invite.kind === "recovery")
+        this.sql.run("INSERT INTO notices (person_id, kind, device_id, device_name, at) VALUES (?, 'recovery-used', ?, ?, ?)", personId, deviceId, deviceName, this.now());
       if (invite.kind === "widget")
         this.sql.run("UPDATE devices SET kind = 'widget', folders = ? WHERE device_id = ?", invite.folders, deviceId);
       return { personId, deviceId };
@@ -10827,13 +10857,21 @@ class People {
       devices: this.sql.all("SELECT * FROM devices ORDER BY created").map((d) => ({ deviceId: d.device_id, personId: d.person_id, name: d.name, revoked: !!d.revoked }))
     };
   }
-  revokeDevice(reader, deviceId) {
+  revokeDevice(reader, deviceId, by) {
     const device = this.device(deviceId);
     if (!device)
       throw new SyncError("not-found");
     if (device.person_id !== reader.person && !reader.admin)
       throw new SyncError("forbidden");
-    this.sql.run("UPDATE devices SET revoked = 1 WHERE device_id = ?", deviceId);
+    this.sql.run("UPDATE devices SET revoked = 1, revoked_by = ?, revoked_at = ? WHERE device_id = ? AND revoked = 0", by ?? null, this.now(), deviceId);
+  }
+  removal(deviceId) {
+    const d = this.sql.all("SELECT public_key, revoked, revoked_by, revoked_at, person_id FROM devices WHERE device_id = ?", deviceId)[0];
+    if (!d || !d.revoked)
+      return null;
+    const by = d.revoked_by ? this.device(d.revoked_by) : null;
+    const byRecovery = !!d.revoked_by && this.sql.all("SELECT 1 FROM notices WHERE person_id = ? AND kind = 'recovery-used' AND device_id = ?", d.person_id, d.revoked_by).length > 0;
+    return { publicKey: d.public_key, at: d.revoked_at, by: by?.name ?? null, byRecovery };
   }
   remove(reader, personId) {
     if (!reader.admin)
@@ -10859,7 +10897,8 @@ class People {
   }
   addDevice(personId, name, publicKey) {
     const id = randomId(9);
-    this.sql.run("INSERT INTO devices (device_id, person_id, name, public_key, created) VALUES (?, ?, ?, ?, ?)", id, personId, name, publicKey, this.now());
+    const seen = this.sql.all("SELECT MAX(id) AS n FROM notices WHERE person_id = ?", personId)[0]?.n ?? 0;
+    this.sql.run("INSERT INTO devices (device_id, person_id, name, public_key, created, notice_seen) VALUES (?, ?, ?, ?, ?, ?)", id, personId, name, publicKey, this.now(), seen);
     return id;
   }
 }
@@ -11312,6 +11351,16 @@ var MIGRATIONS = [
     sql.run(`CREATE TABLE IF NOT EXISTS note_version_parts (
 			file_id TEXT NOT NULL, n INTEGER NOT NULL, part INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (file_id, n, part)
 		)`);
+  },
+  (sql) => {
+    sql.run(`CREATE TABLE IF NOT EXISTS notices (
+			id INTEGER PRIMARY KEY AUTOINCREMENT, person_id TEXT NOT NULL, kind TEXT NOT NULL, device_id TEXT NOT NULL,
+			device_name TEXT NOT NULL, at INTEGER NOT NULL
+		)`);
+    sql.run("CREATE INDEX IF NOT EXISTS notices_person ON notices (person_id, id)");
+    addColumn(sql, "devices", "notice_seen", "INTEGER NOT NULL DEFAULT 0");
+    addColumn(sql, "devices", "revoked_by", "TEXT");
+    addColumn(sql, "devices", "revoked_at", "INTEGER");
   }
 ];
 function addColumn(sql, table, column, type) {
@@ -11560,11 +11609,19 @@ class VaultCore {
   claim(code, personName, deviceName, publicKey, vault, recoveryHash) {
     if (vault)
       this.rememberVault(vault);
-    return this.sql.tx(() => {
-      const joined = this.people.claim(code, personName, deviceName, publicKey, recoveryHash);
-      this.sharing.addPerson(joined.personId);
-      return joined;
+    const joined = this.sql.tx(() => {
+      const j = this.people.claim(code, personName, deviceName, publicKey, recoveryHash);
+      this.sharing.addPerson(j.personId);
+      return j;
     });
+    const notice = this.people.lastNotice(joined.personId);
+    if (notice && notice.deviceId === joined.deviceId) {
+      const msg = JSON.stringify({ t: "notice", notice });
+      for (const c of this.options.conns())
+        if (c.principal.person === joined.personId && c.principal.device !== joined.deviceId)
+          c.send(msg);
+    }
+    return joined;
   }
   rules(p) {
     return this.sharing.listRules(this.people.authorize(p).person);
@@ -11581,6 +11638,9 @@ class VaultCore {
   release(p, fileId) {
     this.sharing.release(fileId, this.people.authorize(p).person);
     this.announceHead();
+  }
+  removal(deviceId) {
+    return this.people.removal(deviceId);
   }
   deviceKey(deviceId) {
     const d = this.people.device(deviceId);
@@ -11654,6 +11714,14 @@ class VaultCore {
   recovery(p) {
     return this.people.recovery(this.people.authorize(p));
   }
+  notices(p) {
+    this.people.authorize(p);
+    return this.people.notices(p.person, p.device);
+  }
+  seeNotices(p, id) {
+    this.people.authorize(p);
+    this.people.seeNotices(p.device, id);
+  }
   cancelRecovery(p) {
     this.people.cancelRecovery(this.people.authorize(p));
   }
@@ -11662,7 +11730,7 @@ class VaultCore {
     return this.people.list();
   }
   revokeDevice(p, deviceId) {
-    this.people.revokeDevice(this.people.authorize(p), deviceId);
+    this.people.revokeDevice(this.people.authorize(p), deviceId, p.device);
     this.subs.dropDevices({ device: deviceId });
     this.kick((c) => c.principal.device === deviceId);
   }
@@ -11838,7 +11906,8 @@ class VaultCore {
         device: conn.principal.device,
         head: this.files.head(),
         mark: this.appliedMark(conn.principal.device),
-        version: SERVER_VERSION
+        version: SERVER_VERSION,
+        notices: this.people.notices(conn.principal.person, conn.principal.device)
       };
       conn.send(JSON.stringify(welcome));
       return;
