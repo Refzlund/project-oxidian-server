@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.6. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.7. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   chunkMin: 512 * 1024,
@@ -284,6 +284,22 @@ function maxLength(requirement, message$1) {
     "~run"(dataset, config$1) {
       if (dataset.typed && dataset.value.length > this.requirement)
         _addIssue(this, "length", dataset, config$1, { received: `${dataset.value.length}` });
+      return dataset;
+    }
+  };
+}
+function maxValue(requirement, message$1) {
+  return {
+    kind: "validation",
+    type: "max_value",
+    reference: maxValue,
+    async: false,
+    expects: `<=${requirement instanceof Date ? requirement.toJSON() : /* @__PURE__ */ _stringify(requirement)}`,
+    requirement,
+    message: message$1,
+    "~run"(dataset, config$1) {
+      if (dataset.typed && !(dataset.value <= this.requirement))
+        _addIssue(this, "value", dataset, config$1, { received: dataset.value instanceof Date ? dataset.value.toJSON() : /* @__PURE__ */ _stringify(dataset.value) });
       return dataset;
     }
   };
@@ -908,11 +924,24 @@ var RuleSchema = object({
   level: picklist(["hidden", "read", "edit"])
 });
 var RulesRequest = object({ rules: pipe(array(RuleSchema), maxLength(200)) });
+var SubscriptionSchema = object({
+  id,
+  filter: union([pipe(string(), minLength(1), maxLength(4000)), record(string(), unknown())]),
+  props: optional(pipe(array(pipe(string(), maxLength(200))), maxLength(50))),
+  text: optional(boolean()),
+  sort: optional(object({ prop: pipe(string(), maxLength(200)), desc: optional(boolean()) })),
+  limit: optional(pipe(number(), integer(), minValue(1), maxValue(500))),
+  zoneOffset: optional(pipe(number(), integer(), minValue(-840), maxValue(840)))
+});
+var SubscribeRequest = object({ sub: SubscriptionSchema });
+var PushTokenRequest = object({ token: nullable(pipe(string(), minLength(1), maxLength(4096))) });
 var ClientMessage = variant("t", [
   object({ t: literal("hello"), v: number() }),
   object({ t: literal("open"), file: id, sv: b64 }),
   object({ t: literal("close"), file: id }),
-  object({ t: literal("mark"), n: count })
+  object({ t: literal("mark"), n: count }),
+  object({ t: literal("subscribe"), sub: SubscriptionSchema }),
+  object({ t: literal("unsubscribe"), id })
 ]);
 function parse(schema, value) {
   const result = safeParse(schema, value);
@@ -961,7 +990,7 @@ async function verifyEd25519(publicKeyB64, message, signatureB64) {
 var PROTOCOL_VERSION = 1;
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.6";
+var SERVER_VERSION = "0.1.7";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 
@@ -2620,6 +2649,22 @@ async function route(request, platform) {
     return json(await call("snapshot", p));
   if (method === "GET" && rest === "invites/preview")
     return json(await call("invitePreview", p));
+  if (method === "POST" && rest === "subscriptions") {
+    const req = await body(SubscribeRequest);
+    return json(await call("subscribe", p, req.sub));
+  }
+  const sub = /^subscriptions\/([A-Za-z0-9_-]{1,64})$/.exec(rest);
+  if (sub && method === "GET")
+    return json(await call("subscription", p, sub[1]));
+  if (sub && method === "DELETE") {
+    await call("unsubscribe", p, sub[1]);
+    return json({ ok: true });
+  }
+  if (method === "POST" && rest === "push-token") {
+    const req = await body(PushTokenRequest);
+    await call("setPushToken", p, req.token);
+    return json({ ok: true });
+  }
   if (method === "POST" && rest === "mark") {
     const req = await body(MarkRequest);
     await call("mark", p, req.n);
@@ -2766,7 +2811,11 @@ var RPC_METHODS = [
   "noteUpdate",
   "rules",
   "setRules",
-  "release"
+  "release",
+  "subscribe",
+  "subscription",
+  "unsubscribe",
+  "setPushToken"
 ];
 function callCore(core, method, args) {
   if (!RPC_METHODS.includes(method))
@@ -2785,19 +2834,534 @@ function callCore(core, method, args) {
   }
 }
 
-// src/core/access.ts
-function levelFor(reader, file, configDir, stored) {
-  if (file.scope === "person")
-    return file.owner === reader.person ? "edit" : "hidden";
-  if (file.owner === reader.person)
-    return "edit";
-  const level = stored ?? "hidden";
-  if (level === "edit" && adminOnly(classifyPath(file.path, { configDir })) && !reader.admin)
-    return "read";
-  return level;
+// ../packages/filters/src/expr.ts
+class FilterSyntaxError extends Error {
 }
-function mayWritePath(reader, path, configDir) {
-  return reader.admin || !adminOnly(classifyPath(path, { configDir }));
+function lex(src) {
+  const out = [];
+  let i = 0;
+  while (i < src.length) {
+    const c = src[i];
+    if (/\s/.test(c)) {
+      i++;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      let s = "";
+      i++;
+      while (i < src.length && src[i] !== c) {
+        if (src[i] === "\\" && i + 1 < src.length)
+          i++;
+        s += src[i++];
+      }
+      if (src[i] !== c)
+        throw new FilterSyntaxError("unterminated string");
+      i++;
+      out.push({ t: "str", v: s });
+      continue;
+    }
+    if (/[0-9]/.test(c)) {
+      const m = /^[0-9]+(\.[0-9]+)?/.exec(src.slice(i));
+      out.push({ t: "num", v: Number(m[0]) });
+      i += m[0].length;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(c)) {
+      const m = /^[A-Za-z_$][A-Za-z0-9_$]*/.exec(src.slice(i));
+      out.push({ t: "id", v: m[0] });
+      i += m[0].length;
+      continue;
+    }
+    const two = src.slice(i, i + 2);
+    if (["&&", "||", "==", "!=", ">=", "<="].includes(two)) {
+      out.push({ t: "op", v: two });
+      i += 2;
+      continue;
+    }
+    if ("!<>+-().,[]".includes(c)) {
+      out.push({ t: "op", v: c });
+      i++;
+      continue;
+    }
+    throw new FilterSyntaxError(`unexpected "${c}"`);
+  }
+  return out;
+}
+var PRECEDENCE = { "||": 1, "&&": 2, "==": 3, "!=": 3, ">": 4, "<": 4, ">=": 4, "<=": 4, "+": 5, "-": 5 };
+function parseExpr(src) {
+  const tokens = lex(src);
+  let pos = 0;
+  const peek = () => tokens[pos];
+  const isOp = (v) => peek()?.t === "op" && peek().v === v;
+  const expect = (v) => {
+    if (!isOp(v))
+      throw new FilterSyntaxError(`expected "${v}"`);
+    pos++;
+  };
+  const args = () => {
+    expect("(");
+    const list = [];
+    if (!isOp(")")) {
+      do
+        list.push(binary(0));
+      while (isOp(",") && ++pos);
+    }
+    expect(")");
+    return list;
+  };
+  const primary = () => {
+    const tok = tokens[pos++];
+    if (!tok)
+      throw new FilterSyntaxError("unexpected end");
+    if (tok.t === "str" || tok.t === "num")
+      return { k: "lit", v: tok.v };
+    if (tok.t === "op" && tok.v === "(") {
+      const e = binary(0);
+      expect(")");
+      return e;
+    }
+    if (tok.t === "op" && tok.v === "[") {
+      const items = [];
+      if (!isOp("]")) {
+        do
+          items.push(binary(0));
+        while (isOp(",") && ++pos);
+      }
+      expect("]");
+      return { k: "list", items };
+    }
+    if (tok.t === "op" && tok.v === "!")
+      return { k: "not", e: postfix(primary()) };
+    if (tok.t === "op" && tok.v === "-") {
+      const e = postfix(primary());
+      return { k: "bin", op: "-", a: { k: "lit", v: 0 }, b: e };
+    }
+    if (tok.t === "id") {
+      if (tok.v === "true" || tok.v === "false")
+        return { k: "lit", v: tok.v === "true" };
+      if (tok.v === "null")
+        return { k: "lit", v: null };
+      if (isOp("("))
+        return { k: "call", fn: tok.v, args: args() };
+      return { k: "name", path: [tok.v] };
+    }
+    throw new FilterSyntaxError(`unexpected "${tok.v}"`);
+  };
+  const postfix = (e) => {
+    for (;; ) {
+      if (isOp(".")) {
+        pos++;
+        const id = tokens[pos++];
+        if (id?.t !== "id")
+          throw new FilterSyntaxError('expected a name after "."');
+        if (isOp("("))
+          e = { k: "method", target: e, name: id.v, args: args() };
+        else if (e.k === "name")
+          e = { k: "name", path: [...e.path, id.v] };
+        else
+          e = { k: "method", target: e, name: id.v, args: [] };
+      } else if (isOp("[") && e.k === "name") {
+        pos++;
+        const key = tokens[pos++];
+        if (key?.t !== "str")
+          throw new FilterSyntaxError("expected a quoted name in [ ]");
+        expect("]");
+        e = { k: "name", path: [...e.path, key.v] };
+      } else
+        return e;
+    }
+  };
+  const binary = (min) => {
+    let left = postfix(primary());
+    for (;; ) {
+      const tok = peek();
+      if (tok?.t !== "op" || !(tok.v in PRECEDENCE) || PRECEDENCE[tok.v] < min)
+        return left;
+      pos++;
+      const right = binary(PRECEDENCE[tok.v] + 1);
+      left = { k: "bin", op: tok.v, a: left, b: right };
+    }
+  };
+  const e = binary(0);
+  if (pos !== tokens.length)
+    throw new FilterSyntaxError("unexpected text after the expression");
+  return e;
+}
+function walk(e, visit) {
+  visit(e);
+  switch (e.k) {
+    case "list":
+      e.items.forEach((x) => walk(x, visit));
+      break;
+    case "call":
+      e.args.forEach((x) => walk(x, visit));
+      break;
+    case "method":
+      walk(e.target, visit);
+      e.args.forEach((x) => walk(x, visit));
+      break;
+    case "not":
+      walk(e.e, visit);
+      break;
+    case "bin":
+      walk(e.a, visit);
+      walk(e.b, visit);
+      break;
+  }
+}
+
+// ../packages/filters/src/evaluate.ts
+class FilterEvalError extends Error {
+}
+var DAY = 86400000;
+var isDate = (v) => typeof v === "object" && v !== null && !Array.isArray(v) && ("date" in v);
+var isFile = (v) => typeof v === "object" && v !== null && !Array.isArray(v) && ("file" in v);
+var baseName = (path) => path.slice(path.lastIndexOf("/") + 1);
+var stripExt = (name) => name.lastIndexOf(".") > 0 ? name.slice(0, name.lastIndexOf(".")) : name;
+var folderOf = (path) => path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+var extOf = (path) => {
+  const n = baseName(path);
+  return n.lastIndexOf(".") > 0 ? n.slice(n.lastIndexOf(".") + 1) : "";
+};
+function parseDate(text) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?/.exec(text.trim());
+  if (!m)
+    return null;
+  return Date.UTC(+m[1], +m[2] - 1, +m[3], +(m[4] ?? 0), +(m[5] ?? 0), +(m[6] ?? 0));
+}
+function addDuration(date, text, sign) {
+  const m = /^\s*(\d+)\s*([a-zA-Z]*)\s*$/.exec(text);
+  if (!m)
+    throw new FilterEvalError(`not a duration: "${text}"`);
+  const n = +m[1] * sign;
+  const unit = m[2];
+  const d = new Date(date);
+  if (/^(M|months?)$/.test(unit))
+    d.setUTCMonth(d.getUTCMonth() + n);
+  else if (/^(y|years?)$/i.test(unit))
+    d.setUTCFullYear(d.getUTCFullYear() + n);
+  else if (/^(w|weeks?)$/i.test(unit))
+    return date + n * 7 * DAY;
+  else if (/^(d|days?|)$/i.test(unit))
+    return date + n * DAY;
+  else if (/^(h|hours?)$/i.test(unit))
+    return date + n * 3600000;
+  else if (/^(m|minutes?)$/.test(unit))
+    return date + n * 60000;
+  else
+    throw new FilterEvalError(`unknown duration unit "${unit}"`);
+  return d.getTime();
+}
+function property(facts, name) {
+  const lower = name.toLowerCase();
+  for (const [k, v] of Object.entries(facts.properties))
+    if (k.toLowerCase() === lower)
+      return toValue(v);
+  return null;
+}
+function toValue(v) {
+  if (Array.isArray(v))
+    return v.map(toValue);
+  if (v === undefined)
+    return null;
+  if (typeof v === "string" || typeof v === "number" || typeof v === "boolean" || v === null)
+    return v;
+  return String(v);
+}
+function fileField(file, field) {
+  switch (field) {
+    case "name":
+      return baseName(file.path);
+    case "basename":
+      return stripExt(baseName(file.path));
+    case "path":
+      return file.path;
+    case "folder":
+      return folderOf(file.path);
+    case "ext":
+      return extOf(file.path);
+    case "size":
+      return file.size ?? null;
+    case "mtime":
+      return file.mtime === undefined ? null : { date: file.mtime };
+    case "tags":
+      return file.facts.tags;
+    case "links":
+      return file.facts.links;
+    case "embeds":
+      return file.facts.embeds;
+    case "properties":
+      return Object.keys(file.facts.properties);
+  }
+  throw new FilterEvalError(`unknown file field "${field}"`);
+}
+function linkMatches(target, path) {
+  const t = target.toLowerCase().replace(/^\.?\//, "");
+  const p = path.toLowerCase();
+  return t === p || t + ".md" === p || t === baseName(p) || t + ".md" === baseName(p);
+}
+var tagMatches = (have, want) => {
+  const h = have.toLowerCase().replace(/^#/, "");
+  const w = want.toLowerCase().replace(/^#/, "");
+  return h === w || h.startsWith(w + "/");
+};
+function eq(a, b) {
+  if (isDate(a) || isDate(b)) {
+    const x = asDate(a);
+    const y = asDate(b);
+    return x !== null && x === y;
+  }
+  if (Array.isArray(a) || Array.isArray(b))
+    return JSON.stringify(a) === JSON.stringify(b);
+  if (typeof a === "number" && typeof b === "string")
+    return a === Number(b);
+  if (typeof b === "number" && typeof a === "string")
+    return b === Number(a);
+  return a === b;
+}
+function asDate(v) {
+  if (isDate(v))
+    return v.date;
+  if (typeof v === "string")
+    return parseDate(v);
+  return null;
+}
+function compare(a, b) {
+  if (isDate(a) || isDate(b)) {
+    const x = asDate(a);
+    const y = asDate(b);
+    return x === null || y === null ? null : x - y;
+  }
+  if (typeof a === "number" && typeof b === "number")
+    return a - b;
+  if (typeof a === "string" && typeof b === "string")
+    return a < b ? -1 : a > b ? 1 : 0;
+  if (typeof a === "number" && typeof b === "string" && b.trim() !== "" && !isNaN(+b))
+    return a - +b;
+  if (typeof b === "number" && typeof a === "string" && a.trim() !== "" && !isNaN(+a))
+    return +a - b;
+  return null;
+}
+var truthy = (v) => Array.isArray(v) ? v.length > 0 : isDate(v) || isFile(v) ? true : v !== null && v !== false && v !== "" && v !== 0;
+var contains = (hay, needle) => {
+  if (Array.isArray(hay))
+    return hay.some((x) => typeof x === "string" && typeof needle === "string" ? x.toLowerCase() === needle.toLowerCase() : eq(x, needle));
+  if (typeof hay === "string" && typeof needle === "string")
+    return hay.toLowerCase().includes(needle.toLowerCase());
+  return false;
+};
+function evaluate(e, file, ctx) {
+  const ev = (x) => evaluate(x, file, ctx);
+  switch (e.k) {
+    case "lit":
+      return e.v;
+    case "list":
+      return e.items.map(ev);
+    case "name": {
+      const [head, ...rest] = e.path;
+      let subject = file;
+      let path = rest;
+      if (head === "this") {
+        if (!ctx.this)
+          return null;
+        subject = ctx.this;
+        if (!rest.length)
+          return { file: subject };
+      } else if (head !== "file" && head !== "note")
+        path = e.path;
+      if (head === "file" || head === "this" && rest[0] === "file") {
+        const fields = head === "file" ? rest : rest.slice(1);
+        if (!fields.length)
+          return { file: subject };
+        return fileField(subject, fields[0]);
+      }
+      if (head === "note" || head === "this")
+        return path.length ? property(subject.facts, path.join(".")) : null;
+      return property(subject.facts, path.join("."));
+    }
+    case "call":
+      return call(e.fn, e.args.map(ev), ctx);
+    case "method":
+      return method(e, file, ctx);
+    case "not":
+      return !truthy(ev(e.e));
+    case "bin": {
+      if (e.op === "&&")
+        return truthy(ev(e.a)) && truthy(ev(e.b));
+      if (e.op === "||")
+        return truthy(ev(e.a)) || truthy(ev(e.b));
+      const a = ev(e.a);
+      const b = ev(e.b);
+      if (e.op === "==")
+        return eq(a, b);
+      if (e.op === "!=")
+        return !eq(a, b);
+      if (e.op === "+" || e.op === "-") {
+        const sign = e.op === "+" ? 1 : -1;
+        const da = asDate(a);
+        if (isDate(a) && typeof b === "string")
+          return { date: addDuration(a.date, b, sign) };
+        if (da !== null && isDate(b))
+          return e.op === "-" ? da - b.date : null;
+        if (typeof a === "number" && typeof b === "number")
+          return a + sign * b;
+        if (e.op === "+" && typeof a === "string")
+          return a + String(b ?? "");
+        return null;
+      }
+      const c = compare(a, b);
+      if (c === null)
+        return false;
+      return e.op === ">" ? c > 0 : e.op === "<" ? c < 0 : e.op === ">=" ? c >= 0 : c <= 0;
+    }
+  }
+}
+function call(fn, args, ctx) {
+  const now = (ctx.now ?? Date.now()) + (ctx.zoneOffset ?? 0) * 60000;
+  switch (fn) {
+    case "today":
+      return { date: Math.floor(now / DAY) * DAY };
+    case "now":
+      return { date: now };
+    case "date": {
+      const d = typeof args[0] === "string" ? parseDate(args[0]) : null;
+      return d === null ? null : { date: d };
+    }
+    case "if":
+      return truthy(args[0]) ? args[1] ?? null : args[2] ?? null;
+  }
+  throw new FilterEvalError(`unknown function "${fn}"`);
+}
+function method(e, file, ctx) {
+  const args = e.args.map((x) => evaluate(x, file, ctx));
+  if (e.target.k === "name" && (e.target.path[0] === "file" || e.target.path[0] === "this" && e.target.path[1] === "file")) {
+    const subject = e.target.path[0] === "this" ? ctx.this : file;
+    if (!subject)
+      return false;
+    switch (e.name) {
+      case "hasTag":
+        return args.some((t) => typeof t === "string" && subject.facts.tags.some((have) => tagMatches(have, t)));
+      case "inFolder":
+        return args.some((f) => typeof f === "string" && (f === "" || subject.path.toLowerCase().startsWith(f.toLowerCase().replace(/\/$/, "") + "/")));
+      case "hasProperty":
+        return args.some((p) => typeof p === "string" && Object.keys(subject.facts.properties).some((k) => k.toLowerCase() === p.toLowerCase()));
+      case "hasLink":
+        return args.some((t) => {
+          const path = isFile(t) ? t.file.path : typeof t === "string" ? t : null;
+          return !!path && [...subject.facts.links, ...subject.facts.embeds].some((l) => linkMatches(l, path) || linkMatches(path, l));
+        });
+    }
+  }
+  const target = evaluate(e.target, file, ctx);
+  switch (e.name) {
+    case "contains":
+      return contains(target, args[0] ?? null);
+    case "containsAny":
+      return args.some((a) => contains(target, a));
+    case "containsAll":
+      return args.every((a) => contains(target, a));
+    case "startsWith":
+      return typeof target === "string" && typeof args[0] === "string" && target.toLowerCase().startsWith(args[0].toLowerCase());
+    case "endsWith":
+      return typeof target === "string" && typeof args[0] === "string" && target.toLowerCase().endsWith(args[0].toLowerCase());
+    case "isEmpty":
+      return !truthy(target);
+    case "lower":
+      return typeof target === "string" ? target.toLowerCase() : target;
+    case "length":
+      return Array.isArray(target) || typeof target === "string" ? target.length : null;
+  }
+  throw new FilterEvalError(`unknown method "${e.name}"`);
+}
+
+// ../packages/filters/src/index.ts
+var FUNCTIONS = new Set(["today", "now", "date", "if"]);
+var METHODS = new Set([
+  "hasTag",
+  "inFolder",
+  "hasProperty",
+  "hasLink",
+  "contains",
+  "containsAny",
+  "containsAll",
+  "startsWith",
+  "endsWith",
+  "isEmpty",
+  "lower",
+  "length"
+]);
+function parseFilter(source, use) {
+  try {
+    return { ok: true, value: build(source, use) };
+  } catch (e) {
+    return { ok: false, error: { error: e instanceof Error ? e.message : String(e) } };
+  }
+}
+function build(source, use) {
+  if (typeof source === "string") {
+    const expr = parseExpr(source);
+    check2(expr, use);
+    return { expr, source };
+  }
+  if (source && typeof source === "object" && !Array.isArray(source)) {
+    const keys = Object.keys(source);
+    if (keys.length !== 1 || !["and", "or", "not"].includes(keys[0]))
+      throw new FilterSyntaxError("a group must be one of and, or, not");
+    const list = source[keys[0]];
+    if (!Array.isArray(list))
+      throw new FilterSyntaxError(`"${keys[0]}" must hold a list`);
+    const items = list.map((x) => build(x, use));
+    return keys[0] === "and" ? { and: items } : keys[0] === "or" ? { or: items } : { not: items };
+  }
+  throw new FilterSyntaxError("a filter is an expression or an and/or/not group");
+}
+function check2(expr, use) {
+  walk(expr, (e) => {
+    if (e.k === "call" && !FUNCTIONS.has(e.fn))
+      throw new FilterSyntaxError(`unknown function "${e.fn}"`);
+    if (e.k === "method" && !METHODS.has(e.name))
+      throw new FilterSyntaxError(`unknown method "${e.name}"`);
+    if (e.k === "name" && e.path[0] === "formula")
+      throw new FilterSyntaxError("formulas are not supported");
+    if (use !== "rule")
+      return;
+    if (e.k === "name" && e.path[0] === "this")
+      throw new FilterSyntaxError('a sharing rule can only look at the file itself, not "this"');
+    if (e.k === "call" && (e.fn === "today" || e.fn === "now"))
+      throw new FilterSyntaxError("a sharing rule cannot depend on the date");
+    if (e.k === "method" && e.name === "hasLink")
+      throw new FilterSyntaxError("a sharing rule cannot depend on links to other files");
+  });
+}
+function matchesOrError(ast, file, ctx = {}) {
+  try {
+    return { ok: true, value: run(ast, file, ctx) };
+  } catch (e) {
+    return { ok: false, error: { error: e instanceof Error ? e.message : String(e) } };
+  }
+}
+function run(ast, file, ctx) {
+  if ("and" in ast)
+    return ast.and.every((x) => run(x, file, ctx));
+  if ("or" in ast)
+    return ast.or.some((x) => run(x, file, ctx));
+  if ("not" in ast)
+    return !ast.not.some((x) => run(x, file, ctx));
+  return truthy(evaluate(ast.expr, file, ctx));
+}
+function dependsOnTime(ast) {
+  if ("and" in ast)
+    return ast.and.some(dependsOnTime);
+  if ("or" in ast)
+    return ast.or.some(dependsOnTime);
+  if ("not" in ast)
+    return ast.not.some(dependsOnTime);
+  let found = false;
+  walk(ast.expr, (e) => {
+    if (e.k === "call" && (e.fn === "today" || e.fn === "now"))
+      found = true;
+  });
+  return found;
 }
 
 // src/core/rows.ts
@@ -2826,6 +3390,261 @@ function toMeta(sql, row, level) {
   if (row.kind === "blob" && !row.deleted)
     meta.chunks = chunksOf(sql, row.file_id, row.version);
   return meta;
+}
+
+// src/core/subscriptions.ts
+var SUB_TEXT_MAX = 64 * 1024;
+var SUBS_PER_DEVICE = 50;
+
+class Subscriptions {
+  sql;
+  ports;
+  compiled = new Map;
+  loaded = false;
+  pending = new Map;
+  constructor(sql, ports) {
+    this.sql = sql;
+    this.ports = ports;
+  }
+  register(reader, device, spec) {
+    const parsed = parseFilter(spec.filter, "subscription");
+    if (!parsed.ok)
+      throw new SyncError("bad-request", undefined, parsed.error);
+    const existing = this.sql.all("SELECT COUNT(*) AS n FROM subscriptions WHERE device_id = ? AND sub_id != ?", device, spec.id)[0].n;
+    if (existing >= SUBS_PER_DEVICE)
+      throw new SyncError("too-large");
+    const recheck = dependsOnTime(parsed.value) ? nextMidnight(this.ports.now(), spec.zoneOffset ?? 0) : null;
+    this.sql.tx(() => {
+      const old = this.sql.all("SELECT version FROM subscriptions WHERE device_id = ? AND sub_id = ?", device, spec.id)[0];
+      this.sql.run("DELETE FROM sub_items WHERE device_id = ? AND sub_id = ?", device, spec.id);
+      this.sql.run(`INSERT INTO subscriptions (device_id, sub_id, person_id, spec, recheck_at, version) VALUES (?, ?, ?, ?, ?, ?)
+				 ON CONFLICT (device_id, sub_id) DO UPDATE SET person_id = excluded.person_id, spec = excluded.spec,
+				 recheck_at = excluded.recheck_at, version = excluded.version`, device, spec.id, reader.person, JSON.stringify(spec), recheck, (old?.version ?? 0) + 1);
+      this.compiled.delete(key(device, spec.id));
+      const sub = this.load(device, spec.id);
+      for (const row of this.sql.all("SELECT * FROM files WHERE deleted = 0 AND scope = 'vault' OR (deleted = 0 AND owner = ?)", reader.person)) {
+        const item = this.evaluate(sub, row);
+        if (item)
+          this.store(sub, row.file_id, item);
+      }
+    });
+    return this.answer(reader, device, spec.id);
+  }
+  unregister(device, subId) {
+    this.sql.run("DELETE FROM sub_items WHERE device_id = ? AND sub_id = ?", device, subId);
+    this.sql.run("DELETE FROM subscriptions WHERE device_id = ? AND sub_id = ?", device, subId);
+    this.compiled.delete(key(device, subId));
+  }
+  dropDevices(where) {
+    const rows = where.device ? this.sql.all("SELECT * FROM subscriptions WHERE device_id = ?", where.device) : this.sql.all("SELECT * FROM subscriptions WHERE person_id = ?", where.person ?? "");
+    for (const r of rows)
+      this.unregister(r.device_id, r.sub_id);
+  }
+  answer(reader, device, subId) {
+    const sub = this.load(device, subId);
+    if (!sub || sub.row.person_id !== reader.person)
+      throw new SyncError("not-found");
+    return { id: subId, version: sub.row.version, items: this.window(sub).map((x) => x.item) };
+  }
+  touched(fileId) {
+    const row = getFile(this.sql, fileId);
+    for (const sub of this.all())
+      this.check(sub, fileId, row);
+  }
+  tick() {
+    const now = this.ports.now();
+    for (const r of this.sql.all("SELECT * FROM subscriptions WHERE recheck_at IS NOT NULL AND recheck_at <= ?", now)) {
+      const sub = this.load(r.device_id, r.sub_id);
+      if (!sub)
+        continue;
+      this.sql.run("UPDATE subscriptions SET recheck_at = ? WHERE device_id = ? AND sub_id = ?", nextMidnight(now, sub.spec.zoneOffset ?? 0), r.device_id, r.sub_id);
+      sub.row.recheck_at = nextMidnight(now, sub.spec.zoneOffset ?? 0);
+      const ids = new Set([
+        ...this.sql.all("SELECT file_id FROM sub_items WHERE device_id = ? AND sub_id = ?", r.device_id, r.sub_id).map((x) => x.file_id),
+        ...this.sql.all("SELECT file_id FROM files WHERE deleted = 0").map((x) => x.file_id)
+      ]);
+      for (const id of ids)
+        this.check(sub, id, getFile(this.sql, id));
+    }
+  }
+  nextDue() {
+    return this.sql.all("SELECT MIN(recheck_at) AS t FROM subscriptions")[0]?.t ?? null;
+  }
+  drain() {
+    const out = [...this.pending.entries()].map(([k, change]) => ({ device: k.slice(0, k.indexOf("\x00")), change }));
+    this.pending.clear();
+    return out;
+  }
+  check(sub, fileId, row) {
+    const before = this.sql.all("SELECT sig FROM sub_items WHERE device_id = ? AND sub_id = ? AND file_id = ?", sub.row.device_id, sub.row.sub_id, fileId)[0];
+    const item = row ? this.evaluate(sub, row) : null;
+    if (!before && !item)
+      return;
+    if (before && item && before.sig === signature(item))
+      return;
+    const windowBefore = sub.spec.limit ? this.window(sub) : null;
+    if (item)
+      this.store(sub, fileId, item);
+    else
+      this.sql.run("DELETE FROM sub_items WHERE device_id = ? AND sub_id = ? AND file_id = ?", sub.row.device_id, sub.row.sub_id, fileId);
+    const change = this.change(sub);
+    if (windowBefore) {
+      const windowAfter = this.window(sub);
+      const was = new Map(windowBefore.map((x) => [x.item.fileId, x.sig]));
+      const is = new Map(windowAfter.map((x) => [x.item.fileId, x]));
+      let any = false;
+      for (const [id, x] of is) {
+        if (!was.has(id))
+          change.added.push(x.item), any = true;
+        else if (was.get(id) !== x.sig)
+          change.changed.push(x.item), any = true;
+      }
+      for (const id of was.keys())
+        if (!is.has(id))
+          change.removed.push(id), any = true;
+      if (!any)
+        return;
+    } else if (item && !before)
+      change.added.push(item);
+    else if (item)
+      change.changed.push(item);
+    else
+      change.removed.push(fileId);
+    this.bump(sub);
+  }
+  change(sub) {
+    const k = key(sub.row.device_id, sub.row.sub_id);
+    let c = this.pending.get(k);
+    if (!c) {
+      c = { id: sub.row.sub_id, version: sub.row.version, added: [], changed: [], removed: [] };
+      this.pending.set(k, c);
+    }
+    return c;
+  }
+  bump(sub) {
+    sub.row.version++;
+    this.sql.run("UPDATE subscriptions SET version = ? WHERE device_id = ? AND sub_id = ?", sub.row.version, sub.row.device_id, sub.row.sub_id);
+    const c = this.change(sub);
+    c.version = sub.row.version;
+    const last = new Map;
+    for (const i of c.changed)
+      last.set(i.fileId, i);
+    c.changed = [...last.values()].filter((i) => !c.added.some((a) => a.fileId === i.fileId));
+    c.added = [...new Map(c.added.map((i) => [i.fileId, i])).values()];
+    c.removed = [...new Set(c.removed)].filter((id) => !c.added.some((a) => a.fileId === id));
+  }
+  evaluate(sub, row) {
+    if (row.deleted)
+      return null;
+    if (this.ports.level(sub.row.person_id, row) === "hidden")
+      return null;
+    const facts = factsOf(row);
+    if (!facts)
+      return null;
+    const m = matchesOrError(sub.ast, { path: row.path, facts, size: row.size, mtime: row.mtime }, { now: this.ports.now(), zoneOffset: sub.spec.zoneOffset ?? 0 });
+    if (!m.ok || !m.value)
+      return null;
+    const props = {};
+    for (const p of sub.spec.props ?? []) {
+      const found = Object.keys(facts.properties).find((k) => k.toLowerCase() === p.toLowerCase());
+      if (found !== undefined)
+        props[p] = facts.properties[found];
+    }
+    const item = { fileId: row.file_id, path: row.path, mtime: row.mtime, props };
+    if (sub.spec.text && row.kind === "note") {
+      const text = this.ports.text(row.file_id);
+      if (text.length <= SUB_TEXT_MAX)
+        item.text = text;
+    }
+    return item;
+  }
+  store(sub, fileId, item) {
+    this.sql.run(`INSERT INTO sub_items (device_id, sub_id, file_id, sig, item) VALUES (?, ?, ?, ?, ?)
+			 ON CONFLICT (device_id, sub_id, file_id) DO UPDATE SET sig = excluded.sig, item = excluded.item`, sub.row.device_id, sub.row.sub_id, fileId, signature(item), JSON.stringify(item));
+  }
+  window(sub) {
+    const all = this.sql.all("SELECT sig, item FROM sub_items WHERE device_id = ? AND sub_id = ?", sub.row.device_id, sub.row.sub_id).map((r) => ({ sig: r.sig, item: JSON.parse(r.item) }));
+    const sort = sub.spec.sort;
+    all.sort((a, b) => {
+      if (sort) {
+        const c = compareValues(sortValue(a.item, sort.prop), sortValue(b.item, sort.prop));
+        if (c)
+          return sort.desc ? -c : c;
+      }
+      return a.item.path.localeCompare(b.item.path);
+    });
+    return sub.spec.limit ? all.slice(0, sub.spec.limit) : all;
+  }
+  all() {
+    if (!this.loaded) {
+      for (const r of this.sql.all("SELECT * FROM subscriptions"))
+        this.load(r.device_id, r.sub_id);
+      this.loaded = true;
+    }
+    return [...this.compiled.values()];
+  }
+  load(device, subId) {
+    const k = key(device, subId);
+    const hit = this.compiled.get(k);
+    if (hit)
+      return hit;
+    const row = this.sql.all("SELECT * FROM subscriptions WHERE device_id = ? AND sub_id = ?", device, subId)[0];
+    if (!row)
+      return null;
+    const spec = JSON.parse(row.spec);
+    const parsed = parseFilter(spec.filter, "subscription");
+    const ast = parsed.ok ? parsed.value : { expr: { k: "lit", v: false }, source: "false" };
+    const c = { row, spec, ast };
+    this.compiled.set(k, c);
+    return c;
+  }
+}
+var key = (device, subId) => `${device}\x00${subId}`;
+var signature = (item) => JSON.stringify([item.path, item.props, item.text ?? null]);
+function factsOf(row) {
+  if (!row.facts)
+    return row.kind === "note" ? null : EMPTY_FACTS;
+  try {
+    const f = JSON.parse(row.facts);
+    return "error" in f ? null : f;
+  } catch {
+    return null;
+  }
+}
+function sortValue(item, prop) {
+  if (prop === "file.path")
+    return item.path;
+  if (prop === "file.mtime")
+    return item.mtime;
+  return item.props[prop];
+}
+function compareValues(a, b) {
+  const missing = (v) => v === undefined || v === null || v === "";
+  if (missing(a) || missing(b))
+    return missing(a) === missing(b) ? 0 : missing(a) ? 1 : -1;
+  if (typeof a === "number" && typeof b === "number")
+    return a - b;
+  return String(a).localeCompare(String(b));
+}
+function nextMidnight(now, zoneOffset) {
+  const day = 86400000;
+  const local = now + zoneOffset * 60000;
+  return Math.floor(local / day) * day + day - zoneOffset * 60000;
+}
+
+// src/core/access.ts
+function levelFor(reader, file, configDir, stored) {
+  if (file.scope === "person")
+    return file.owner === reader.person ? "edit" : "hidden";
+  if (file.owner === reader.person)
+    return "edit";
+  const level = stored ?? "hidden";
+  if (level === "edit" && adminOnly(classifyPath(file.path, { configDir })) && !reader.admin)
+    return "read";
+  return level;
+}
+function mayWritePath(reader, path, configDir) {
+  return reader.admin || !adminOnly(classifyPath(path, { configDir }));
 }
 
 // src/core/files.ts
@@ -2906,10 +3725,12 @@ class Files {
     const files = this.sql.all("SELECT * FROM files WHERE deleted = 0").map((row) => ({ row, level: this.sharing.level(reader, row) })).filter((x) => x.level !== "hidden").map((x) => toMeta(this.sql, x.row, x.level));
     return { files, head };
   }
+  onLog = null;
   log(fileId, action, path, from = null, person = null) {
     if (action === "note")
       this.sql.run("DELETE FROM log WHERE file_id = ? AND action = 'note' AND person IS ?", fileId, person);
     this.sql.run("INSERT INTO log (file_id, action, path, from_path, person, at) VALUES (?, ?, ?, ?, ?, ?)", fileId, action, path, from, person, this.now());
+    this.onLog?.(fileId);
   }
   hold = null;
   holdNew(fileId, scope) {
@@ -8958,7 +9779,7 @@ class NoteHost {
     }
     this.store(fileId, update);
     this.remember(fileId, { doc, stored: 1, used: 0, cost: 0 });
-    return factsOf(path, textOf(doc).toString(), true);
+    return factsOf2(path, textOf(doc).toString(), true);
   }
   text(fileId) {
     return textOf(this.load(fileId).doc).toString();
@@ -9001,7 +9822,7 @@ class NoteHost {
     const text = textOf(entry.doc).toString();
     entry.cost = text.length * 2;
     this.evict();
-    return { facts: text === textBefore ? null : factsOf(path, text, wasPrivate) };
+    return { facts: text === textBefore ? null : factsOf2(path, text, wasPrivate) };
   }
   forget(fileId) {
     this.loaded.get(fileId)?.doc.destroy();
@@ -9071,7 +9892,7 @@ class NoteHost {
     }
   }
 }
-function factsOf(path, text, fallback) {
+function factsOf2(path, text, fallback) {
   const result = readFacts(path, text);
   if (!result.ok)
     return { private: fallback, facts: JSON.stringify({ error: result.error.error }) };
@@ -9179,522 +10000,6 @@ class People {
   }
 }
 
-// ../packages/filters/src/expr.ts
-class FilterSyntaxError extends Error {
-}
-function lex(src) {
-  const out = [];
-  let i = 0;
-  while (i < src.length) {
-    const c = src[i];
-    if (/\s/.test(c)) {
-      i++;
-      continue;
-    }
-    if (c === '"' || c === "'") {
-      let s = "";
-      i++;
-      while (i < src.length && src[i] !== c) {
-        if (src[i] === "\\" && i + 1 < src.length)
-          i++;
-        s += src[i++];
-      }
-      if (src[i] !== c)
-        throw new FilterSyntaxError("unterminated string");
-      i++;
-      out.push({ t: "str", v: s });
-      continue;
-    }
-    if (/[0-9]/.test(c)) {
-      const m = /^[0-9]+(\.[0-9]+)?/.exec(src.slice(i));
-      out.push({ t: "num", v: Number(m[0]) });
-      i += m[0].length;
-      continue;
-    }
-    if (/[A-Za-z_$]/.test(c)) {
-      const m = /^[A-Za-z_$][A-Za-z0-9_$]*/.exec(src.slice(i));
-      out.push({ t: "id", v: m[0] });
-      i += m[0].length;
-      continue;
-    }
-    const two = src.slice(i, i + 2);
-    if (["&&", "||", "==", "!=", ">=", "<="].includes(two)) {
-      out.push({ t: "op", v: two });
-      i += 2;
-      continue;
-    }
-    if ("!<>+-().,[]".includes(c)) {
-      out.push({ t: "op", v: c });
-      i++;
-      continue;
-    }
-    throw new FilterSyntaxError(`unexpected "${c}"`);
-  }
-  return out;
-}
-var PRECEDENCE = { "||": 1, "&&": 2, "==": 3, "!=": 3, ">": 4, "<": 4, ">=": 4, "<=": 4, "+": 5, "-": 5 };
-function parseExpr(src) {
-  const tokens = lex(src);
-  let pos = 0;
-  const peek = () => tokens[pos];
-  const isOp = (v) => peek()?.t === "op" && peek().v === v;
-  const expect = (v) => {
-    if (!isOp(v))
-      throw new FilterSyntaxError(`expected "${v}"`);
-    pos++;
-  };
-  const args = () => {
-    expect("(");
-    const list = [];
-    if (!isOp(")")) {
-      do
-        list.push(binary(0));
-      while (isOp(",") && ++pos);
-    }
-    expect(")");
-    return list;
-  };
-  const primary = () => {
-    const tok = tokens[pos++];
-    if (!tok)
-      throw new FilterSyntaxError("unexpected end");
-    if (tok.t === "str" || tok.t === "num")
-      return { k: "lit", v: tok.v };
-    if (tok.t === "op" && tok.v === "(") {
-      const e = binary(0);
-      expect(")");
-      return e;
-    }
-    if (tok.t === "op" && tok.v === "[") {
-      const items = [];
-      if (!isOp("]")) {
-        do
-          items.push(binary(0));
-        while (isOp(",") && ++pos);
-      }
-      expect("]");
-      return { k: "list", items };
-    }
-    if (tok.t === "op" && tok.v === "!")
-      return { k: "not", e: postfix(primary()) };
-    if (tok.t === "op" && tok.v === "-") {
-      const e = postfix(primary());
-      return { k: "bin", op: "-", a: { k: "lit", v: 0 }, b: e };
-    }
-    if (tok.t === "id") {
-      if (tok.v === "true" || tok.v === "false")
-        return { k: "lit", v: tok.v === "true" };
-      if (tok.v === "null")
-        return { k: "lit", v: null };
-      if (isOp("("))
-        return { k: "call", fn: tok.v, args: args() };
-      return { k: "name", path: [tok.v] };
-    }
-    throw new FilterSyntaxError(`unexpected "${tok.v}"`);
-  };
-  const postfix = (e) => {
-    for (;; ) {
-      if (isOp(".")) {
-        pos++;
-        const id = tokens[pos++];
-        if (id?.t !== "id")
-          throw new FilterSyntaxError('expected a name after "."');
-        if (isOp("("))
-          e = { k: "method", target: e, name: id.v, args: args() };
-        else if (e.k === "name")
-          e = { k: "name", path: [...e.path, id.v] };
-        else
-          e = { k: "method", target: e, name: id.v, args: [] };
-      } else if (isOp("[") && e.k === "name") {
-        pos++;
-        const key = tokens[pos++];
-        if (key?.t !== "str")
-          throw new FilterSyntaxError("expected a quoted name in [ ]");
-        expect("]");
-        e = { k: "name", path: [...e.path, key.v] };
-      } else
-        return e;
-    }
-  };
-  const binary = (min) => {
-    let left = postfix(primary());
-    for (;; ) {
-      const tok = peek();
-      if (tok?.t !== "op" || !(tok.v in PRECEDENCE) || PRECEDENCE[tok.v] < min)
-        return left;
-      pos++;
-      const right = binary(PRECEDENCE[tok.v] + 1);
-      left = { k: "bin", op: tok.v, a: left, b: right };
-    }
-  };
-  const e = binary(0);
-  if (pos !== tokens.length)
-    throw new FilterSyntaxError("unexpected text after the expression");
-  return e;
-}
-function walk(e, visit) {
-  visit(e);
-  switch (e.k) {
-    case "list":
-      e.items.forEach((x) => walk(x, visit));
-      break;
-    case "call":
-      e.args.forEach((x) => walk(x, visit));
-      break;
-    case "method":
-      walk(e.target, visit);
-      e.args.forEach((x) => walk(x, visit));
-      break;
-    case "not":
-      walk(e.e, visit);
-      break;
-    case "bin":
-      walk(e.a, visit);
-      walk(e.b, visit);
-      break;
-  }
-}
-
-// ../packages/filters/src/evaluate.ts
-class FilterEvalError extends Error {
-}
-var DAY = 86400000;
-var isDate = (v) => typeof v === "object" && v !== null && !Array.isArray(v) && ("date" in v);
-var isFile = (v) => typeof v === "object" && v !== null && !Array.isArray(v) && ("file" in v);
-var baseName = (path) => path.slice(path.lastIndexOf("/") + 1);
-var stripExt = (name) => name.lastIndexOf(".") > 0 ? name.slice(0, name.lastIndexOf(".")) : name;
-var folderOf = (path) => path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
-var extOf = (path) => {
-  const n = baseName(path);
-  return n.lastIndexOf(".") > 0 ? n.slice(n.lastIndexOf(".") + 1) : "";
-};
-function parseDate(text) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?/.exec(text.trim());
-  if (!m)
-    return null;
-  return Date.UTC(+m[1], +m[2] - 1, +m[3], +(m[4] ?? 0), +(m[5] ?? 0), +(m[6] ?? 0));
-}
-function addDuration(date, text, sign) {
-  const m = /^\s*(\d+)\s*([a-zA-Z]*)\s*$/.exec(text);
-  if (!m)
-    throw new FilterEvalError(`not a duration: "${text}"`);
-  const n = +m[1] * sign;
-  const unit = m[2];
-  const d = new Date(date);
-  if (/^(M|months?)$/.test(unit))
-    d.setUTCMonth(d.getUTCMonth() + n);
-  else if (/^(y|years?)$/i.test(unit))
-    d.setUTCFullYear(d.getUTCFullYear() + n);
-  else if (/^(w|weeks?)$/i.test(unit))
-    return date + n * 7 * DAY;
-  else if (/^(d|days?|)$/i.test(unit))
-    return date + n * DAY;
-  else if (/^(h|hours?)$/i.test(unit))
-    return date + n * 3600000;
-  else if (/^(m|minutes?)$/.test(unit))
-    return date + n * 60000;
-  else
-    throw new FilterEvalError(`unknown duration unit "${unit}"`);
-  return d.getTime();
-}
-function property(facts, name) {
-  const lower = name.toLowerCase();
-  for (const [k, v] of Object.entries(facts.properties))
-    if (k.toLowerCase() === lower)
-      return toValue(v);
-  return null;
-}
-function toValue(v) {
-  if (Array.isArray(v))
-    return v.map(toValue);
-  if (v === undefined)
-    return null;
-  if (typeof v === "string" || typeof v === "number" || typeof v === "boolean" || v === null)
-    return v;
-  return String(v);
-}
-function fileField(file, field) {
-  switch (field) {
-    case "name":
-      return baseName(file.path);
-    case "basename":
-      return stripExt(baseName(file.path));
-    case "path":
-      return file.path;
-    case "folder":
-      return folderOf(file.path);
-    case "ext":
-      return extOf(file.path);
-    case "size":
-      return file.size ?? null;
-    case "mtime":
-      return file.mtime === undefined ? null : { date: file.mtime };
-    case "tags":
-      return file.facts.tags;
-    case "links":
-      return file.facts.links;
-    case "embeds":
-      return file.facts.embeds;
-    case "properties":
-      return Object.keys(file.facts.properties);
-  }
-  throw new FilterEvalError(`unknown file field "${field}"`);
-}
-function linkMatches(target, path) {
-  const t = target.toLowerCase().replace(/^\.?\//, "");
-  const p = path.toLowerCase();
-  return t === p || t + ".md" === p || t === baseName(p) || t + ".md" === baseName(p);
-}
-var tagMatches = (have, want) => {
-  const h = have.toLowerCase().replace(/^#/, "");
-  const w = want.toLowerCase().replace(/^#/, "");
-  return h === w || h.startsWith(w + "/");
-};
-function eq(a, b) {
-  if (isDate(a) || isDate(b)) {
-    const x = asDate(a);
-    const y = asDate(b);
-    return x !== null && x === y;
-  }
-  if (Array.isArray(a) || Array.isArray(b))
-    return JSON.stringify(a) === JSON.stringify(b);
-  if (typeof a === "number" && typeof b === "string")
-    return a === Number(b);
-  if (typeof b === "number" && typeof a === "string")
-    return b === Number(a);
-  return a === b;
-}
-function asDate(v) {
-  if (isDate(v))
-    return v.date;
-  if (typeof v === "string")
-    return parseDate(v);
-  return null;
-}
-function compare(a, b) {
-  if (isDate(a) || isDate(b)) {
-    const x = asDate(a);
-    const y = asDate(b);
-    return x === null || y === null ? null : x - y;
-  }
-  if (typeof a === "number" && typeof b === "number")
-    return a - b;
-  if (typeof a === "string" && typeof b === "string")
-    return a < b ? -1 : a > b ? 1 : 0;
-  if (typeof a === "number" && typeof b === "string" && b.trim() !== "" && !isNaN(+b))
-    return a - +b;
-  if (typeof b === "number" && typeof a === "string" && a.trim() !== "" && !isNaN(+a))
-    return +a - b;
-  return null;
-}
-var truthy = (v) => Array.isArray(v) ? v.length > 0 : isDate(v) || isFile(v) ? true : v !== null && v !== false && v !== "" && v !== 0;
-var contains = (hay, needle) => {
-  if (Array.isArray(hay))
-    return hay.some((x) => typeof x === "string" && typeof needle === "string" ? x.toLowerCase() === needle.toLowerCase() : eq(x, needle));
-  if (typeof hay === "string" && typeof needle === "string")
-    return hay.toLowerCase().includes(needle.toLowerCase());
-  return false;
-};
-function evaluate(e, file, ctx) {
-  const ev = (x) => evaluate(x, file, ctx);
-  switch (e.k) {
-    case "lit":
-      return e.v;
-    case "list":
-      return e.items.map(ev);
-    case "name": {
-      const [head, ...rest] = e.path;
-      let subject = file;
-      let path = rest;
-      if (head === "this") {
-        if (!ctx.this)
-          return null;
-        subject = ctx.this;
-        if (!rest.length)
-          return { file: subject };
-      } else if (head !== "file" && head !== "note")
-        path = e.path;
-      if (head === "file" || head === "this" && rest[0] === "file") {
-        const fields = head === "file" ? rest : rest.slice(1);
-        if (!fields.length)
-          return { file: subject };
-        return fileField(subject, fields[0]);
-      }
-      if (head === "note" || head === "this")
-        return path.length ? property(subject.facts, path.join(".")) : null;
-      return property(subject.facts, path.join("."));
-    }
-    case "call":
-      return call(e.fn, e.args.map(ev), ctx);
-    case "method":
-      return method(e, file, ctx);
-    case "not":
-      return !truthy(ev(e.e));
-    case "bin": {
-      if (e.op === "&&")
-        return truthy(ev(e.a)) && truthy(ev(e.b));
-      if (e.op === "||")
-        return truthy(ev(e.a)) || truthy(ev(e.b));
-      const a = ev(e.a);
-      const b = ev(e.b);
-      if (e.op === "==")
-        return eq(a, b);
-      if (e.op === "!=")
-        return !eq(a, b);
-      if (e.op === "+" || e.op === "-") {
-        const sign = e.op === "+" ? 1 : -1;
-        const da = asDate(a);
-        if (isDate(a) && typeof b === "string")
-          return { date: addDuration(a.date, b, sign) };
-        if (da !== null && isDate(b))
-          return e.op === "-" ? da - b.date : null;
-        if (typeof a === "number" && typeof b === "number")
-          return a + sign * b;
-        if (e.op === "+" && typeof a === "string")
-          return a + String(b ?? "");
-        return null;
-      }
-      const c = compare(a, b);
-      if (c === null)
-        return false;
-      return e.op === ">" ? c > 0 : e.op === "<" ? c < 0 : e.op === ">=" ? c >= 0 : c <= 0;
-    }
-  }
-}
-function call(fn, args, ctx) {
-  const now = (ctx.now ?? Date.now()) + (ctx.zoneOffset ?? 0) * 60000;
-  switch (fn) {
-    case "today":
-      return { date: Math.floor(now / DAY) * DAY };
-    case "now":
-      return { date: now };
-    case "date": {
-      const d = typeof args[0] === "string" ? parseDate(args[0]) : null;
-      return d === null ? null : { date: d };
-    }
-    case "if":
-      return truthy(args[0]) ? args[1] ?? null : args[2] ?? null;
-  }
-  throw new FilterEvalError(`unknown function "${fn}"`);
-}
-function method(e, file, ctx) {
-  const args = e.args.map((x) => evaluate(x, file, ctx));
-  if (e.target.k === "name" && (e.target.path[0] === "file" || e.target.path[0] === "this" && e.target.path[1] === "file")) {
-    const subject = e.target.path[0] === "this" ? ctx.this : file;
-    if (!subject)
-      return false;
-    switch (e.name) {
-      case "hasTag":
-        return args.some((t) => typeof t === "string" && subject.facts.tags.some((have) => tagMatches(have, t)));
-      case "inFolder":
-        return args.some((f) => typeof f === "string" && (f === "" || subject.path.toLowerCase().startsWith(f.toLowerCase().replace(/\/$/, "") + "/")));
-      case "hasProperty":
-        return args.some((p) => typeof p === "string" && Object.keys(subject.facts.properties).some((k) => k.toLowerCase() === p.toLowerCase()));
-      case "hasLink":
-        return args.some((t) => {
-          const path = isFile(t) ? t.file.path : typeof t === "string" ? t : null;
-          return !!path && [...subject.facts.links, ...subject.facts.embeds].some((l) => linkMatches(l, path) || linkMatches(path, l));
-        });
-    }
-  }
-  const target = evaluate(e.target, file, ctx);
-  switch (e.name) {
-    case "contains":
-      return contains(target, args[0] ?? null);
-    case "containsAny":
-      return args.some((a) => contains(target, a));
-    case "containsAll":
-      return args.every((a) => contains(target, a));
-    case "startsWith":
-      return typeof target === "string" && typeof args[0] === "string" && target.toLowerCase().startsWith(args[0].toLowerCase());
-    case "endsWith":
-      return typeof target === "string" && typeof args[0] === "string" && target.toLowerCase().endsWith(args[0].toLowerCase());
-    case "isEmpty":
-      return !truthy(target);
-    case "lower":
-      return typeof target === "string" ? target.toLowerCase() : target;
-    case "length":
-      return Array.isArray(target) || typeof target === "string" ? target.length : null;
-  }
-  throw new FilterEvalError(`unknown method "${e.name}"`);
-}
-
-// ../packages/filters/src/index.ts
-var FUNCTIONS = new Set(["today", "now", "date", "if"]);
-var METHODS = new Set([
-  "hasTag",
-  "inFolder",
-  "hasProperty",
-  "hasLink",
-  "contains",
-  "containsAny",
-  "containsAll",
-  "startsWith",
-  "endsWith",
-  "isEmpty",
-  "lower",
-  "length"
-]);
-function parseFilter(source, use) {
-  try {
-    return { ok: true, value: build(source, use) };
-  } catch (e) {
-    return { ok: false, error: { error: e instanceof Error ? e.message : String(e) } };
-  }
-}
-function build(source, use) {
-  if (typeof source === "string") {
-    const expr = parseExpr(source);
-    check2(expr, use);
-    return { expr, source };
-  }
-  if (source && typeof source === "object" && !Array.isArray(source)) {
-    const keys = Object.keys(source);
-    if (keys.length !== 1 || !["and", "or", "not"].includes(keys[0]))
-      throw new FilterSyntaxError("a group must be one of and, or, not");
-    const list = source[keys[0]];
-    if (!Array.isArray(list))
-      throw new FilterSyntaxError(`"${keys[0]}" must hold a list`);
-    const items = list.map((x) => build(x, use));
-    return keys[0] === "and" ? { and: items } : keys[0] === "or" ? { or: items } : { not: items };
-  }
-  throw new FilterSyntaxError("a filter is an expression or an and/or/not group");
-}
-function check2(expr, use) {
-  walk(expr, (e) => {
-    if (e.k === "call" && !FUNCTIONS.has(e.fn))
-      throw new FilterSyntaxError(`unknown function "${e.fn}"`);
-    if (e.k === "method" && !METHODS.has(e.name))
-      throw new FilterSyntaxError(`unknown method "${e.name}"`);
-    if (e.k === "name" && e.path[0] === "formula")
-      throw new FilterSyntaxError("formulas are not supported");
-    if (use !== "rule")
-      return;
-    if (e.k === "name" && e.path[0] === "this")
-      throw new FilterSyntaxError('a sharing rule can only look at the file itself, not "this"');
-    if (e.k === "call" && (e.fn === "today" || e.fn === "now"))
-      throw new FilterSyntaxError("a sharing rule cannot depend on the date");
-    if (e.k === "method" && e.name === "hasLink")
-      throw new FilterSyntaxError("a sharing rule cannot depend on links to other files");
-  });
-}
-function matchesOrError(ast, file, ctx = {}) {
-  try {
-    return { ok: true, value: run(ast, file, ctx) };
-  } catch (e) {
-    return { ok: false, error: { error: e instanceof Error ? e.message : String(e) } };
-  }
-}
-function run(ast, file, ctx) {
-  if ("and" in ast)
-    return ast.and.every((x) => run(x, file, ctx));
-  if ("or" in ast)
-    return ast.or.some((x) => run(x, file, ctx));
-  if ("not" in ast)
-    return !ast.not.some((x) => run(x, file, ctx));
-  return truthy(evaluate(ast.expr, file, ctx));
-}
-
 // ../packages/access/src/index.ts
 function compileRule(rule) {
   if (!(rule.level in LEVEL_ORDER))
@@ -9799,6 +10104,10 @@ class Sharing {
       const prev = this.row(fileId, person);
       const target = this.target(person, row, prev?.level ?? null);
       if (!prev) {
+        if (this.heldBack(fileId)) {
+          this.write(fileId, person, "hidden", null, null, 1);
+          continue;
+        }
         if (created)
           this.write(fileId, person, "hidden", target === "hidden" ? null : target, target === "hidden" ? null : this.now() + LIMITS.holdMs, 0);
         else if (target !== "hidden" && this.waiting(fileId)) {
@@ -9831,9 +10140,15 @@ class Sharing {
   }
   addPerson(person) {
     const now = this.now();
-    for (const row of this.sql.all("SELECT * FROM files WHERE deleted = 0 AND scope = 'vault' AND owner != ?", person)) {
+    const rows = this.sql.all("SELECT * FROM files WHERE deleted = 0 AND scope = 'vault' AND owner != ?", person);
+    rows.sort((a, b) => Number(!this.isNote(a)) - Number(!this.isNote(b)));
+    for (const row of rows) {
       if (this.row(row.file_id, person))
         continue;
+      if (this.heldBack(row.file_id)) {
+        this.write(row.file_id, person, "hidden", null, null, 1);
+        continue;
+      }
       const target = this.target(person, row, null);
       const holdEnds = row.created + LIMITS.holdMs;
       if ((holdEnds > now || row.wait_device) && target !== "hidden")
@@ -9889,6 +10204,9 @@ class Sharing {
       this.sql.run("UPDATE access SET loosen_at = ? WHERE file_id = ? AND pending IS NOT NULL AND loosen_at IS NULL", now + LIMITS.holdMs, file_id);
     }
   }
+  heldBack(fileId) {
+    return this.sql.all("SELECT COUNT(*) AS n FROM access WHERE file_id = ? AND held = 1", fileId)[0].n > 0;
+  }
   waiting(fileId) {
     return !!this.sql.all("SELECT wait_device AS w FROM files WHERE file_id = ?", fileId)[0]?.w;
   }
@@ -9918,7 +10236,7 @@ class Sharing {
     return row.kind === "note" || classifyPath(row.path, { configDir: this.configDir }) === "note";
   }
   levelBy(person, row, previous, noteLevel) {
-    const file = { path: row.path, owner: row.owner, scope: row.scope, facts: factsOf2(row) };
+    const file = { path: row.path, owner: row.owner, scope: row.scope, facts: factsOf3(row) };
     const rules = this.rulesFor(row);
     if (this.isNote(row))
       return accessFor(person, file, rules, previous);
@@ -9931,12 +10249,13 @@ class Sharing {
     const ghost = "\x00newcomer";
     const rows = this.sql.all("SELECT * FROM files WHERE deleted = 0 AND scope = 'vault'");
     const notes = new Map;
+    const held = (row) => this.heldBack(row.file_id);
     for (const row of rows)
       if (this.isNote(row))
-        notes.set(row.file_id, this.levelBy(ghost, row, null, () => "hidden"));
+        notes.set(row.file_id, held(row) ? "hidden" : this.levelBy(ghost, row, null, () => "hidden"));
     const counts = { files: rows.length, edit: 0, read: 0, hidden: 0 };
     for (const row of rows) {
-      const level = notes.get(row.file_id) ?? this.levelBy(ghost, row, null, (n) => notes.get(n.file_id) ?? "hidden");
+      const level = notes.get(row.file_id) ?? (held(row) ? "hidden" : this.levelBy(ghost, row, null, (n) => notes.get(n.file_id) ?? "hidden"));
       counts[level]++;
     }
     return counts;
@@ -9974,7 +10293,7 @@ class Sharing {
   }
 }
 var baseName2 = (path) => path.slice(path.lastIndexOf("/") + 1);
-function factsOf2(row) {
+function factsOf3(row) {
   if (!row.facts)
     return row.kind === "note" ? { error: "unread" } : EMPTY_FACTS;
   try {
@@ -10040,7 +10359,19 @@ var MIGRATIONS = [
     addColumn(sql, "devices", "applied_mark", "INTEGER NOT NULL DEFAULT 0");
     addColumn(sql, "files", "wait_device", "TEXT");
     addColumn(sql, "files", "wait_mark", "INTEGER");
-  }
+  },
+  `
+	CREATE TABLE IF NOT EXISTS subscriptions (
+		device_id TEXT NOT NULL, sub_id TEXT NOT NULL, person_id TEXT NOT NULL, spec TEXT NOT NULL,
+		recheck_at INTEGER, version INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (device_id, sub_id)
+	);
+	CREATE TABLE IF NOT EXISTS sub_items (
+		device_id TEXT NOT NULL, sub_id TEXT NOT NULL, file_id TEXT NOT NULL, sig TEXT NOT NULL, item TEXT NOT NULL,
+		PRIMARY KEY (device_id, sub_id, file_id)
+	);
+	CREATE INDEX IF NOT EXISTS sub_items_file ON sub_items (file_id)
+	`,
+  (sql) => addColumn(sql, "devices", "push_token", "TEXT")
 ];
 function addColumn(sql, table, column, type) {
   const has = sql.all(`PRAGMA table_info(${table})`).some((c) => c.name === column);
@@ -10072,6 +10403,7 @@ class VaultCore {
   files;
   notes;
   sharing;
+  subs;
   configDir;
   constructor(sql, options) {
     this.sql = sql;
@@ -10084,15 +10416,61 @@ class VaultCore {
     this.notes = new NoteHost(sql);
     this.sharing = new Sharing(sql, this.files, this.people, this.configDir, now);
     this.files.sharing = this.sharing;
+    this.subs = new Subscriptions(sql, {
+      level: (person, row) => {
+        const reader = this.people.readerFor(person);
+        return reader ? this.sharing.level(reader, row) : "hidden";
+      },
+      text: (fileId) => this.notes.text(fileId),
+      now
+    });
+    this.files.onLog = (fileId) => this.subs.touched(fileId);
   }
   tick() {
     if (this.sharing.tick() > 0) {
       this.enforceOpen();
       this.announceHead();
     }
+    this.subs.tick();
+    this.deliverSubs();
   }
   nextDue() {
-    return this.sharing.nextDue();
+    const due = [this.sharing.nextDue(), this.subs.nextDue()].filter((t) => t !== null);
+    return due.length ? Math.min(...due) : null;
+  }
+  subscribe(p, spec) {
+    return this.subs.register(this.people.authorize(p), p.device, spec);
+  }
+  subscription(p, subId) {
+    return this.subs.answer(this.people.authorize(p), p.device, subId);
+  }
+  unsubscribe(p, subId) {
+    this.people.authorize(p);
+    this.subs.unregister(p.device, subId);
+  }
+  setPushToken(p, token) {
+    this.people.authorize(p);
+    this.sql.run("UPDATE devices SET push_token = ? WHERE device_id = ?", token, p.device);
+  }
+  deliverSubs() {
+    const woken = new Set;
+    for (const { device, change } of this.subs.drain()) {
+      const msg = JSON.stringify({ t: "sub", ...change });
+      let sent = false;
+      for (const c of this.options.conns()) {
+        if (c.principal.device !== device)
+          continue;
+        c.send(msg);
+        sent = true;
+      }
+      if (sent || woken.has(device) || !this.options.push)
+        continue;
+      const token = this.sql.all("SELECT push_token AS t FROM devices WHERE device_id = ? AND revoked = 0", device)[0]?.t;
+      if (token) {
+        woken.add(device);
+        this.options.push(device, token);
+      }
+    }
   }
   setup(personName, deviceName, publicKey) {
     return this.people.setup(personName, deviceName, publicKey);
@@ -10135,12 +10513,14 @@ class VaultCore {
   }
   revokeDevice(p, deviceId) {
     this.people.revokeDevice(this.people.authorize(p), deviceId);
+    this.subs.dropDevices({ device: deviceId });
     this.kick((c) => c.principal.device === deviceId);
   }
   removePerson(p, personId) {
     const reader = this.people.authorize(p);
     this.sql.tx(() => {
       this.people.remove(reader, personId);
+      this.subs.dropDevices({ person: personId });
       const rows = this.sql.all("SELECT * FROM files WHERE owner = ? AND deleted = 0", personId);
       for (const row of rows) {
         if (row.scope === "person") {
@@ -10258,6 +10638,15 @@ class VaultCore {
     }
     if (msg.t === "mark") {
       this.applyMark(conn.principal.device, msg.n);
+      return;
+    }
+    if (msg.t === "subscribe") {
+      const answer = this.subs.register(reader, conn.principal.device, msg.sub);
+      conn.send(JSON.stringify({ t: "sub-answer", ...answer }));
+      return;
+    }
+    if (msg.t === "unsubscribe") {
+      this.subs.unregister(conn.principal.device, msg.id);
       return;
     }
     const level = this.readable(reader, msg.file);
@@ -10381,6 +10770,7 @@ class VaultCore {
     }
   }
   announceHead() {
+    this.deliverSubs();
     const msg = JSON.stringify({ t: "head", head: this.files.head() });
     for (const c of this.options.conns())
       c.send(msg);
