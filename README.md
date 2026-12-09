@@ -18,4 +18,4 @@ release from `Refzlund/project-oxidian-server`, keeps your Worker and bucket nam
 If GitHub asks, enable Actions for the repository first.
 
 This repository is generated from the Project Oxidian sources; changes here are overwritten by the next release.
-Server 0.1.3.
+Server 0.1.4.

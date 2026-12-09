@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.3. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.4. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   chunkMin: 512 * 1024,
@@ -949,7 +949,7 @@ async function verifyEd25519(publicKeyB64, message, signatureB64) {
 var PROTOCOL_VERSION = 1;
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.3";
+var SERVER_VERSION = "0.1.4";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 
@@ -2780,7 +2780,7 @@ function mayWritePath(reader, path, configDir) {
 }
 
 // src/core/rows.ts
-var handedFrom = (row) => row.handed_from ? JSON.parse(row.handed_from) : [];
+var handedFrom = (row) => !row.handed_from ? [] : row.handed_from.startsWith("[") ? JSON.parse(row.handed_from) : [row.handed_from];
 var pathKey = (path, scope, owner) => (scope === "person" ? `${owner}\x00${path}` : `\x00${path}`).toLowerCase();
 function getFile(sql, fileId) {
   return sql.all("SELECT * FROM files WHERE file_id = ?", fileId)[0] ?? null;
@@ -9942,8 +9942,7 @@ var MIGRATIONS = [
 		file_id TEXT PRIMARY KEY, path TEXT NOT NULL, scope TEXT NOT NULL, owner TEXT NOT NULL, kind TEXT NOT NULL,
 		version INTEGER NOT NULL, hash TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0,
 		mtime INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0,
-		facts TEXT, path_key TEXT NOT NULL, embedded_ever INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT 0,
-		handed_from TEXT
+		facts TEXT, path_key TEXT NOT NULL, embedded_ever INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT 0
 	);
 	CREATE UNIQUE INDEX files_live_path ON files (path_key) WHERE deleted = 0;
 	CREATE TABLE file_chunks (file_id TEXT NOT NULL, version INTEGER NOT NULL, ord INTEGER NOT NULL, hash TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY (file_id, version, ord));
@@ -9962,12 +9961,21 @@ var MIGRATIONS = [
 	CREATE INDEX access_loosen ON access (loosen_at) WHERE loosen_at IS NOT NULL;
 	CREATE TABLE rules (
 		rule_id TEXT NOT NULL, owner TEXT NOT NULL, filter TEXT NOT NULL, who TEXT NOT NULL, level TEXT NOT NULL,
-		ord INTEGER NOT NULL, scope TEXT, PRIMARY KEY (owner, rule_id)
+		ord INTEGER NOT NULL, PRIMARY KEY (owner, rule_id)
 	);
 	CREATE TABLE embeds (note_id TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY (note_id, target));
 	CREATE INDEX embeds_target ON embeds (target);
-	`
+	`,
+  (sql) => {
+    addColumn(sql, "files", "handed_from", "TEXT");
+    addColumn(sql, "rules", "scope", "TEXT");
+  }
 ];
+function addColumn(sql, table, column, type) {
+  const has = sql.all(`PRAGMA table_info(${table})`).some((c) => c.name === column);
+  if (!has)
+    sql.run(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+}
 function migrate(sql) {
   sql.run("CREATE TABLE IF NOT EXISTS _migrations (n INTEGER PRIMARY KEY)");
   const done = new Set(sql.all("SELECT n FROM _migrations").map((r) => r.n));
@@ -9975,8 +9983,11 @@ function migrate(sql) {
     if (done.has(n))
       return;
     sql.tx(() => {
-      for (const statement of script.split(";").map((s) => s.trim()).filter(Boolean))
-        sql.run(statement);
+      if (typeof script === "function")
+        script(sql);
+      else
+        for (const statement of script.split(";").map((s) => s.trim()).filter(Boolean))
+          sql.run(statement);
       sql.run("INSERT INTO _migrations (n) VALUES (?)", n);
     });
   });
