@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.8. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.9. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   chunkMin: 512 * 1024,
@@ -915,6 +915,7 @@ var CommitRequest = object({
 });
 var NoteUpdateRequest = object({ update: b64 });
 var MarkRequest = object({ n: count });
+var AutoUpdateRequest = object({ on: boolean() });
 var RemovePersonRequest = object({ personId: id });
 var RevokeDeviceRequest = object({ deviceId: id });
 var RuleSchema = object({
@@ -998,7 +999,7 @@ var relaySignature = (key, body) => hmac(key, body);
 var PROTOCOL_VERSION = 1;
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.8";
+var SERVER_VERSION = "0.1.9";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 
@@ -2464,6 +2465,26 @@ class ServerSetup {
     const by = (await this.freshState())?.claimedBy;
     return by && by.vault === vault && by.publicKey === publicKey ? { personId: by.personId, deviceId: by.deviceId } : null;
   }
+  async autoUpdate() {
+    return (await this.freshState())?.autoUpdate !== false;
+  }
+  async setAutoUpdate(on) {
+    for (let i = 0;i < 5; i++) {
+      const stored = await this.store.get();
+      if (!stored) {
+        await this.state();
+        continue;
+      }
+      const s = JSON.parse(stored.value);
+      const next = { ...s, autoUpdate: on };
+      if (await this.store.putIf(JSON.stringify(next), stored.etag)) {
+        if (this.cached)
+          this.cached = { ...this.cached, autoUpdate: on };
+        return;
+      }
+    }
+    throw new Error("bad-request");
+  }
   async freshState() {
     const stored = await this.store.get();
     return stored ? JSON.parse(stored.value) : null;
@@ -2524,8 +2545,9 @@ var CORS = {
 };
 async function route(request, platform) {
   const url = new URL(request.url);
-  if (url.pathname === "/api/health")
-    return json({ ok: true, protocol: PROTOCOL_VERSION, version: SERVER_VERSION });
+  if (url.pathname === "/api/health") {
+    return json({ ok: true, protocol: PROTOCOL_VERSION, version: SERVER_VERSION, autoUpdate: await platform.setup.autoUpdate() });
+  }
   if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/setup")) {
     const state = await platform.setup.pageOpened();
     return new Response(setupPage(url.origin, state, platform.setup.open(state)), {
@@ -2657,6 +2679,12 @@ async function route(request, platform) {
     return json(await call("snapshot", p));
   if (method === "GET" && rest === "invites/preview")
     return json(await call("invitePreview", p));
+  if (method === "POST" && rest === "server/auto-update") {
+    const req = await body(AutoUpdateRequest);
+    await call("requireAdmin", p);
+    await platform.setup.setAutoUpdate(req.on);
+    return json({ ok: true, autoUpdate: req.on });
+  }
   if (method === "POST" && rest === "subscriptions") {
     const req = await body(SubscribeRequest);
     return json(await call("subscribe", p, req.sub));
@@ -2804,6 +2832,7 @@ var RPC_METHODS = [
   "deviceKey",
   "invite",
   "invitePreview",
+  "requireAdmin",
   "listPeople",
   "revokeDevice",
   "removePerson",
@@ -10624,6 +10653,10 @@ class VaultCore {
   deviceKey(deviceId) {
     const d = this.people.device(deviceId);
     return d && !d.revoked ? { publicKey: d.public_key, personId: d.person_id } : null;
+  }
+  requireAdmin(p) {
+    if (!this.people.authorize(p).admin)
+      throw new SyncError("forbidden");
   }
   invitePreview(p) {
     if (!this.people.authorize(p).admin)

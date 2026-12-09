@@ -12,10 +12,15 @@ live notes with cursors, and sharing with the people you invite, on your own Clo
    opening; until then anyone who finds the address could claim it, so do this straight after deploying.
 3. Invite your other devices and people from **Settings → Oxidian → Sync**.
 
-**Updates:** when Oxidian says a server update is available, open *your* copy of this repository on GitHub
-(the one the Deploy button made), go to **Actions → Update Oxidian server → Run workflow**. It takes the newest
-release from `Refzlund/project-oxidian-server`, keeps your Worker and bucket names, and pushes; Cloudflare then redeploys by itself.
-If GitHub asks, enable Actions for the repository first.
+**Updates:** your copy updates itself. Its workflow **Update Oxidian server** (in *your* copy of this repository, the
+one the Deploy button made) runs every 6 hours: it takes the newest release from `Refzlund/project-oxidian-server`, keeps your Worker and
+bucket names, and pushes; Cloudflare then redeploys by itself. To update straight away, open **Actions → Update Oxidian
+server → Run workflow**. If GitHub asks, enable Actions for the repository first. (GitHub pauses scheduled workflows
+in repositories with no activity for 60 days; running it once by hand starts it again.)
+
+**Turning automatic updates off:** switch off "Update the server automatically" in Oxidian's settings, and add a
+repository variable `OXIDIAN_SERVER_URL` with your server's address (Settings → Secrets and variables → Actions →
+Variables), so the scheduled run can read that setting. Without the variable, scheduled runs always update.
 
 This repository is generated from the Project Oxidian sources; changes here are overwritten by the next release.
-Server 0.1.8.
+Server 0.1.9.

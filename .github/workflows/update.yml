@@ -1,22 +1,44 @@
 # Updates this copy of the Oxidian sync server to the newest release, then Cloudflare redeploys it.
-# Run it from this repository's Actions tab: "Update Oxidian server" → "Run workflow".
+# It runs by itself every 6 hours, and from this repository's Actions tab: "Update Oxidian server" → "Run workflow".
+# Turning "Update the server automatically" off in Oxidian's settings stops the scheduled runs from updating, once
+# the repository variable OXIDIAN_SERVER_URL holds your server's address (Settings → Secrets and variables →
+# Actions → Variables). Running it by hand always updates.
 name: Update Oxidian server
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "23 */6 * * *"
 permissions:
   contents: write
 jobs:
   update:
     runs-on: ubuntu-latest
     steps:
+      - name: Is automatic updating on?
+        id: allowed
+        env:
+          SERVER: ${{ vars.OXIDIAN_SERVER_URL }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" != "schedule" ] || [ -z "$SERVER" ]; then echo "go=yes" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if curl -fsS --max-time 20 "${SERVER%/}/api/health" | grep -q '"autoUpdate":false'; then
+            echo "Automatic updates are off in Oxidian's settings."
+            echo "go=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "go=yes" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v4
+        if: steps.allowed.outputs.go == 'yes'
       - name: Fetch the newest server
+        if: steps.allowed.outputs.go == 'yes'
         run: git fetch --depth 1 https://github.com/Refzlund/project-oxidian-server.git next
       - name: Apply it, keeping this copy's Worker and bucket names
+        if: steps.allowed.outputs.go == 'yes'
         run: |
           git show FETCH_HEAD:.github/oxidian-update.mjs > "$RUNNER_TEMP/oxidian-update.mjs"
           node "$RUNNER_TEMP/oxidian-update.mjs" FETCH_HEAD
       - name: Commit and push (Cloudflare redeploys on the push)
+        if: steps.allowed.outputs.go == 'yes'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
