@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.12. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.13. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   chunkMin: 512 * 1024,
@@ -1011,7 +1011,7 @@ var relaySignature = (key, body) => hmac(key, body);
 var PROTOCOL_VERSION = 1;
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.12";
+var SERVER_VERSION = "0.1.13";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 
@@ -10634,7 +10634,8 @@ var MIGRATIONS = [
     sql.run(`UPDATE files SET content_version = COALESCE(
 			(SELECT MAX(fc.version) FROM file_chunks fc WHERE fc.file_id = files.file_id AND fc.version <= files.version),
 			files.version) WHERE content_version IS NULL`);
-  }
+  },
+  `UPDATE files SET content_version = version WHERE kind = 'blob' AND size = 0 AND content_version IS NOT version`
 ];
 function addColumn(sql, table, column, type) {
   const has = sql.all(`PRAGMA table_info(${table})`).some((c) => c.name === column);
