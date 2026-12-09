@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.13. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.14. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   chunkMin: 512 * 1024,
@@ -884,7 +884,8 @@ var ClaimRequest = object({
 });
 var InviteRequest = object({
   kind: picklist(["person", "device", "widget"]),
-  admin: optional(boolean())
+  admin: optional(boolean()),
+  folders: optional(pipe(array(pipe(string(), minLength(1), maxLength(500))), minLength(1), maxLength(20)))
 });
 var SessionRequest = object({
   deviceId: id,
@@ -1011,7 +1012,7 @@ var relaySignature = (key, body) => hmac(key, body);
 var PROTOCOL_VERSION = 1;
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.13";
+var SERVER_VERSION = "0.1.14";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 
@@ -2644,7 +2645,7 @@ async function route(request, platform) {
   }
   if (method === "POST" && rest === "invites") {
     const req = await body(InviteRequest);
-    return json({ code: await call("invite", p, req.kind, req.admin) });
+    return json({ code: await call("invite", p, req.kind, req.admin, req.folders) });
   }
   if (method === "GET" && rest === "people")
     return json(await call("listPeople", p));
@@ -2693,6 +2694,9 @@ async function route(request, platform) {
     return json(await call("invitePreview", p));
   if (method === "GET" && rest === "held")
     return json({ files: await call("heldFiles", p) });
+  const versions = /^files\/([A-Za-z0-9_-]{1,64})\/versions$/.exec(rest);
+  if (versions && method === "GET")
+    return json({ versions: await call("versions", p, versions[1]) });
   if (method === "POST" && rest === "widget") {
     const req = await body(WidgetRequest);
     return json(await call("widgetCommand", p, req.cmd));
@@ -2872,7 +2876,8 @@ var RPC_METHODS = [
   "subscription",
   "unsubscribe",
   "setPushToken",
-  "widgetCommand"
+  "widgetCommand",
+  "versions"
 ];
 var OPEN = new Set(["setup", "claim", "deviceKey"]);
 var WIDGET = new Set(["subscribe", "subscription", "unsubscribe", "setPushToken", "widgetCommand"]);
@@ -2883,6 +2888,9 @@ function callCore(core, method, args) {
     core.tick();
     if (!OPEN.has(method) && !WIDGET.has(method))
       core.requireFull(args[0]);
+    const vault = args[0]?.vault;
+    if (typeof vault === "string")
+      core.rememberVault(vault);
     const fn = core[method];
     return { ok: true, value: fn.apply(core, args) ?? null };
   } catch (e) {
@@ -3660,7 +3668,7 @@ class Subscriptions {
   evaluate(sub, row) {
     if (row.deleted)
       return null;
-    if (this.ports.level(sub.row.person_id, row) === "hidden")
+    if (this.ports.level(sub.row.person_id, row, sub.row.device_id) === "hidden")
       return null;
     const facts = factsOf(row);
     if (!facts)
@@ -9774,20 +9782,66 @@ class Files {
   }
   missing(hashes) {
     const present = new Set;
+    const now = this.now();
     for (let i = 0;i < hashes.length; i += 90) {
       const batch = hashes.slice(i, i + 90);
-      for (const r of this.sql.all(`SELECT hash FROM chunks WHERE hash IN (${batch.map(() => "?").join(",")})`, ...batch))
+      const marks = batch.map(() => "?").join(",");
+      for (const r of this.sql.all(`SELECT hash FROM chunks WHERE hash IN (${marks}) AND hash NOT IN (SELECT hash FROM gc_pending)`, ...batch))
         present.add(r.hash);
+      this.sql.run(`UPDATE chunks SET offered = ? WHERE hash IN (${marks})`, now, ...batch);
     }
     return [...new Set(hashes)].filter((h) => !present.has(h));
   }
   chunkPresent(hash, size) {
-    this.sql.run("INSERT OR IGNORE INTO chunks (hash, size, created) VALUES (?, ?, ?)", hash, size, this.now());
+    const now = this.now();
+    this.sql.run("INSERT OR IGNORE INTO chunks (hash, size, created) VALUES (?, ?, ?)", hash, size, now);
+    this.sql.run("UPDATE chunks SET offered = ?, unused_since = NULL WHERE hash = ?", now, hash);
+  }
+  recordVersion(fileId, version, op, person) {
+    const now = this.now();
+    this.sql.run("UPDATE blob_versions SET replaced = ? WHERE file_id = ? AND replaced IS NULL", now, fileId);
+    this.sql.run("INSERT OR REPLACE INTO blob_versions (file_id, version, hash, size, mtime, created, replaced, by_person) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)", fileId, version, op.hash, op.size, op.mtime, now, person);
+  }
+  versions(reader, fileId) {
+    const row = getFile(this.sql, fileId);
+    if (!row || this.sharing.level(reader, row) === "hidden")
+      throw new SyncError("not-found");
+    if (row.owner !== reader.person)
+      throw new SyncError("forbidden");
+    const current = row.content_version ?? row.version;
+    return this.sql.all("SELECT version, hash, size, mtime, created, replaced FROM blob_versions WHERE file_id = ? AND hash != ? ORDER BY version DESC", fileId, "").map((v) => ({ ...v, current: v.version === current && !row.deleted, chunks: chunksOf(this.sql, fileId, v.version) }));
+  }
+  collect(keepMs, graceMs, max = 1000) {
+    const now = this.now();
+    return this.sql.tx(() => {
+      for (const v of this.sql.all("SELECT file_id, version FROM blob_versions WHERE replaced IS NOT NULL AND replaced < ?", now - keepMs)) {
+        this.sql.run("DELETE FROM file_chunks WHERE file_id = ? AND version = ?", v.file_id, v.version);
+        this.sql.run("DELETE FROM blob_versions WHERE file_id = ? AND version = ?", v.file_id, v.version);
+      }
+      this.sql.run("UPDATE chunks SET unused_since = ? WHERE unused_since IS NULL AND NOT EXISTS (SELECT 1 FROM file_chunks fc WHERE fc.hash = chunks.hash)", now);
+      this.sql.run("UPDATE chunks SET unused_since = NULL WHERE unused_since IS NOT NULL AND EXISTS (SELECT 1 FROM file_chunks fc WHERE fc.hash = chunks.hash)");
+      const due = this.sql.all(`SELECT hash FROM chunks WHERE unused_since IS NOT NULL AND unused_since < ? AND COALESCE(offered, created) < ?
+					 AND hash NOT IN (SELECT hash FROM gc_pending) LIMIT ?`, now - graceMs, now - graceMs, max).map((r) => r.hash);
+      for (const h of due)
+        this.sql.run("INSERT OR IGNORE INTO gc_pending (hash) VALUES (?)", h);
+      return this.sql.all("SELECT hash FROM gc_pending LIMIT ?", max).map((r) => r.hash);
+    });
+  }
+  chunksDeleted(hashes) {
+    this.sql.tx(() => {
+      for (const h of hashes) {
+        this.sql.run("DELETE FROM chunks WHERE hash = ?", h);
+        this.sql.run("DELETE FROM gc_pending WHERE hash = ?", h);
+      }
+    });
   }
   canReadChunk(reader, hash) {
     const rows = this.sql.all(`SELECT f.* FROM file_chunks fc JOIN files f ON f.file_id = fc.file_id AND fc.version = COALESCE(f.content_version, f.version)
 			 WHERE fc.hash = ? AND f.deleted = 0 LIMIT 50`, hash);
-    return rows.some((row) => this.sharing.level(reader, row) !== "hidden");
+    if (rows.some((row) => this.sharing.level(reader, row) !== "hidden"))
+      return true;
+    return this.sql.all(`SELECT COUNT(*) AS n FROM file_chunks fc JOIN blob_versions bv ON bv.file_id = fc.file_id AND bv.version = fc.version
+				 JOIN files f ON f.file_id = fc.file_id WHERE fc.hash = ? AND f.owner = ?`, hash, reader.person)[0].n > 0;
   }
   file(reader, fileId) {
     const row = getFile(this.sql, fileId);
@@ -9909,6 +9963,7 @@ class Files {
       this.sql.run("INSERT INTO files (file_id, path, scope, owner, kind, version, hash, size, mtime, path_key, content_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)", fileId, op.path, scope, reader.person, "blob", version, op.hash, op.size, op.mtime, key);
       if (facts)
         this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", facts.facts, fileId);
+      this.recordVersion(fileId, version, op, reader.person);
       this.holdNew(fileId, scope);
       this.sharing.recompute(fileId, reader.person, true);
       if (facts)
@@ -9922,6 +9977,7 @@ class Files {
       fileId = row.file_id;
       version = row.version + 1;
       this.sql.run("UPDATE files SET version = ?, content_version = ?, hash = ?, size = ?, mtime = ? WHERE file_id = ?", version, version, op.hash, op.size, op.mtime, fileId);
+      this.recordVersion(fileId, version, op, reader.person);
       if (facts) {
         this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", facts.facts, fileId);
         this.sharing.recompute(fileId, reader.person);
@@ -9952,6 +10008,7 @@ class Files {
   remove(reader, op) {
     const row = this.editable(reader, op.fileId, op.base);
     this.sql.run("UPDATE files SET deleted = 1, version = version + 1 WHERE file_id = ?", row.file_id);
+    this.sql.run("UPDATE blob_versions SET replaced = ? WHERE file_id = ? AND replaced IS NULL", this.now(), row.file_id);
     this.log(row.file_id, "delete", row.path);
     if (row.kind === "note" || row.path.toLowerCase().endsWith(".md"))
       this.sharing.setEmbeds(row.file_id, [], reader.person);
@@ -10150,16 +10207,21 @@ class People {
       return { personId, deviceId: this.addDevice(personId, deviceName, publicKey) };
     });
   }
-  invite(reader, kind, admin = false) {
+  invite(reader, kind, admin = false, folders) {
     if (kind === "person" && !reader.admin)
       throw new SyncError("forbidden");
+    const scope = kind === "widget" ? widgetFolders(folders) : null;
+    if (kind === "widget" && !scope)
+      throw new SyncError("bad-request");
     const code = randomId(18);
     this.sql.run("INSERT INTO invites (code, kind, person_id, admin, created_by, expires) VALUES (?, ?, ?, ?, ?, ?)", code, kind, kind === "person" ? null : reader.person, admin && reader.admin ? 1 : 0, reader.person, this.now() + LIMITS.inviteMs);
+    if (scope)
+      this.sql.run("UPDATE invites SET folders = ? WHERE code = ?", JSON.stringify(scope), code);
     return code;
   }
   claim(code, personName, deviceName, publicKey) {
     return this.sql.tx(() => {
-      const invite = this.sql.all("SELECT kind, person_id, admin, expires, used FROM invites WHERE code = ?", code)[0];
+      const invite = this.sql.all("SELECT kind, person_id, admin, expires, used, folders FROM invites WHERE code = ?", code)[0];
       if (!invite || invite.used || invite.expires < this.now())
         throw new SyncError("invite-used");
       this.sql.run("UPDATE invites SET used = 1 WHERE code = ?", code);
@@ -10172,9 +10234,15 @@ class People {
         throw new SyncError("invite-used");
       const deviceId = this.addDevice(personId, deviceName, publicKey);
       if (invite.kind === "widget")
-        this.sql.run("UPDATE devices SET kind = 'widget' WHERE device_id = ?", deviceId);
+        this.sql.run("UPDATE devices SET kind = 'widget', folders = ? WHERE device_id = ?", invite.folders, deviceId);
       return { personId, deviceId };
     });
+  }
+  folders(deviceId) {
+    const raw = this.sql.all("SELECT kind, folders FROM devices WHERE device_id = ?", deviceId)[0];
+    if (!raw || raw.kind !== "widget")
+      return null;
+    return raw.folders ? JSON.parse(raw.folders) : [];
   }
   limited(deviceId) {
     return this.sql.all("SELECT kind FROM devices WHERE device_id = ?", deviceId)[0]?.kind === "widget";
@@ -10236,6 +10304,15 @@ class People {
     return id;
   }
 }
+function widgetFolders(folders) {
+  if (!folders?.length)
+    return null;
+  const clean = folders.map((f) => f.trim().replace(/^\/+|\/+$/g, ""));
+  if (clean.some((f) => !f || f.split("/").some((p) => !p || p.startsWith("."))))
+    return null;
+  return [...new Set(clean)];
+}
+var inFolders = (path, folders) => folders.some((f) => path.toLowerCase().startsWith(f.toLowerCase() + "/"));
 
 // ../packages/access/src/index.ts
 function compileRule(rule) {
@@ -10635,7 +10712,27 @@ var MIGRATIONS = [
 			(SELECT MAX(fc.version) FROM file_chunks fc WHERE fc.file_id = files.file_id AND fc.version <= files.version),
 			files.version) WHERE content_version IS NULL`);
   },
-  `UPDATE files SET content_version = version WHERE kind = 'blob' AND size = 0 AND content_version IS NOT version`
+  `UPDATE files SET content_version = version WHERE kind = 'blob' AND size = 0 AND content_version IS NOT version`,
+  (sql) => {
+    addColumn(sql, "invites", "folders", "TEXT");
+    addColumn(sql, "devices", "folders", "TEXT");
+  },
+  (sql) => {
+    sql.run(`CREATE TABLE IF NOT EXISTS blob_versions (
+			file_id TEXT NOT NULL, version INTEGER NOT NULL, hash TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
+			created INTEGER NOT NULL, replaced INTEGER, by_person TEXT, PRIMARY KEY (file_id, version)
+		)`);
+    sql.run("CREATE INDEX IF NOT EXISTS blob_versions_replaced ON blob_versions (replaced) WHERE replaced IS NOT NULL");
+    sql.run("CREATE TABLE IF NOT EXISTS gc_pending (hash TEXT PRIMARY KEY)");
+    addColumn(sql, "chunks", "unused_since", "INTEGER");
+    addColumn(sql, "chunks", "offered", "INTEGER");
+    const now = Date.now();
+    sql.run(`INSERT OR IGNORE INTO blob_versions (file_id, version, hash, size, mtime, created, replaced)
+			SELECT file_id, COALESCE(content_version, version), hash, size, mtime, 0, CASE WHEN deleted = 1 THEN ? END
+			FROM files WHERE kind = 'blob'`, now);
+    sql.run(`INSERT OR IGNORE INTO blob_versions (file_id, version, hash, size, mtime, created, replaced)
+			SELECT DISTINCT fc.file_id, fc.version, '', 0, 0, 0, ? FROM file_chunks fc`, now);
+  }
 ];
 function addColumn(sql, table, column, type) {
   const has = sql.all(`PRAGMA table_info(${table})`).some((c) => c.name === column);
@@ -10660,6 +10757,9 @@ function migrate(sql) {
 }
 
 // src/core/vault.ts
+var VERSION_KEEP_MS = 30 * 86400000;
+var CHUNK_GRACE_MS = 86400000;
+var GC_EVERY_MS = 86400000;
 var WAKE_GAP_MS = 15000;
 
 class VaultCore {
@@ -10685,9 +10785,14 @@ class VaultCore {
     this.sharing = new Sharing(sql, this.files, this.people, this.configDir, now);
     this.files.sharing = this.sharing;
     this.subs = new Subscriptions(sql, {
-      level: (person, row) => {
+      level: (person, row, device) => {
         const reader = this.people.readerFor(person);
-        return reader ? this.sharing.level(reader, row) : "hidden";
+        if (!reader)
+          return "hidden";
+        const folders = this.people.folders(device);
+        if (folders && !inFolders(row.path, folders))
+          return "hidden";
+        return this.sharing.level(reader, row);
       },
       text: (fileId) => this.notes.text(fileId),
       now
@@ -10705,8 +10810,38 @@ class VaultCore {
   }
   nextDue() {
     const wake = this.sql.all("SELECT MIN(wake_due) AS t FROM devices WHERE wake_due IS NOT NULL")[0]?.t ?? null;
-    const due = [this.sharing.nextDue(), this.subs.nextDue(), wake].filter((t) => t !== null);
+    const due = [this.sharing.nextDue(), this.subs.nextDue(), wake, this.gcAt()].filter((t) => t !== null);
     return due.length ? Math.min(...due) : null;
+  }
+  versions(p, fileId) {
+    return this.files.versions(this.people.authorize(p), fileId);
+  }
+  gcAt() {
+    if (!this.people.isSetUp())
+      return null;
+    const at = this.sql.all("SELECT value FROM meta WHERE key = 'gc_at'")[0]?.value;
+    if (at)
+      return Number(at);
+    const first = this.now() + GC_EVERY_MS;
+    this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('gc_at', ?)", String(first));
+    return first;
+  }
+  gcDue() {
+    const at = this.gcAt();
+    return at !== null && at <= this.now();
+  }
+  collectGarbage() {
+    this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('gc_at', ?)", String(this.now() + GC_EVERY_MS));
+    return this.files.collect(VERSION_KEEP_MS, CHUNK_GRACE_MS);
+  }
+  chunksDeleted(hashes) {
+    this.files.chunksDeleted(hashes);
+  }
+  rememberVault(vault) {
+    this.sql.run("INSERT OR IGNORE INTO meta (key, value) VALUES ('vault', ?)", vault);
+  }
+  vaultId() {
+    return this.sql.all("SELECT value FROM meta WHERE key = 'vault'")[0]?.value ?? null;
   }
   subscribe(p, spec) {
     return this.subs.register(this.people.authorize(p), p.device, spec);
@@ -10795,10 +10930,13 @@ class VaultCore {
   }
   widgetCommand(p, cmd) {
     const reader = this.people.authorize(p);
+    const folders = this.people.folders(p.device);
     if (cmd.t === "add-note") {
       const path = widgetNotePath(cmd.folder, cmd.name);
       if (!path)
         throw new SyncError("bad-request");
+      if (folders && !inFolders(path, folders))
+        throw new SyncError("forbidden");
       const doc = new Doc;
       textOf(doc).insert(0, noteText(cmd.properties ?? {}, cmd.body ?? ""));
       const [result] = this.commit(p, [{ op: "note", path, update: toBase64(encodeStateAsUpdate(doc)), mtime: this.now() }]);
@@ -10808,6 +10946,8 @@ class VaultCore {
     }
     if (this.readable(reader, cmd.fileId) !== "edit")
       throw new SyncError("forbidden");
+    if (folders && !inFolders(getFile(this.sql, cmd.fileId).path, folders))
+      throw new SyncError("not-found");
     const doc = new Doc;
     applyUpdate(doc, this.notes.state(cmd.fileId, encodeStateVector(new Doc)).update);
     const text = textOf(doc);
@@ -10838,8 +10978,8 @@ class VaultCore {
       throw new SyncError("forbidden");
     return this.sharing.previewNewcomer();
   }
-  invite(p, kind, admin) {
-    return this.people.invite(this.people.authorize(p), kind, admin);
+  invite(p, kind, admin, folders) {
+    return this.people.invite(this.people.authorize(p), kind, admin, folders);
   }
   listPeople(p) {
     this.people.authorize(p);
@@ -11163,6 +11303,15 @@ class VaultRoom extends DurableObject {
   }
   async alarm() {
     this.core.tick();
+    const vault = this.core.gcDue() ? this.core.vaultId() : null;
+    if (vault) {
+      const hashes = this.core.collectGarbage();
+      for (let i = 0;i < hashes.length; i += 1000) {
+        const batch = hashes.slice(i, i + 1000);
+        await this.env.CHUNKS.delete(batch.map((h) => `${vault}/${h}`));
+        this.core.chunksDeleted(batch);
+      }
+    }
     await this.schedule();
   }
   async schedule() {
