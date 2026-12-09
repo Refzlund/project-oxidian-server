@@ -1,0 +1,10336 @@
+// Oxidian sync server 0.1.0. Built from Project Oxidian; don't edit by hand.
+// ../packages/protocol/src/limits.ts
+var LIMITS = {
+  chunkMin: 512 * 1024,
+  chunkAvg: 2 * 1024 * 1024,
+  chunkMax: 16 * 1024 * 1024,
+  missingBatch: 1000,
+  commitBatch: 200,
+  changesPage: 500,
+  ticketMs: 60000,
+  sessionMs: 10 * 60000,
+  clockSkewMs: 5 * 60000,
+  holdMs: 30000,
+  loosenQuietMs: 30000,
+  conflictsPerFileDay: 3,
+  conflictsPerPass: 20,
+  messageMax: 1024 * 1024,
+  updatePartMax: 512 * 1024,
+  segmentTarget: 256 * 1024,
+  segmentSplitAt: 512 * 1024,
+  segmentHardCap: 1024 * 1024,
+  noteLiveMax: 4 * 1024 * 1024,
+  noteMemoryBudget: 32 * 1024 * 1024,
+  compactEvery: 200,
+  inviteMs: 24 * 3600000,
+  batchMs: 1000,
+  deleteBrakeShare: 0.5,
+  deleteBrakeMin: 20
+};
+// ../packages/protocol/src/errors.ts
+var ERROR_MESSAGES = {
+  "bad-request": "The request was malformed.",
+  unauthorized: "This device is not signed in.",
+  revoked: "This device was removed from the vault.",
+  "outdated-client": "Update Oxidian to keep syncing.",
+  conflict: "Someone changed this file first.",
+  forbidden: "You are not allowed to do that.",
+  "not-found": "That file or vault does not exist.",
+  "old-epoch": "This note was rebuilt; reloading it.",
+  "too-large": "That is larger than the server accepts in one piece.",
+  "missing-chunks": "Some parts of the file were not uploaded yet.",
+  "bad-hash": "The uploaded data did not match its hash.",
+  "invite-used": "That invite has already been used or has expired.",
+  "already-set-up": "This vault has already been set up.",
+  "path-taken": "Another file already has that path."
+};
+
+class SyncError extends Error {
+  code;
+  status;
+  detail;
+  constructor(code, status = statusFor(code), detail) {
+    super(ERROR_MESSAGES[code]);
+    this.code = code;
+    this.status = status;
+    this.detail = detail;
+  }
+}
+function statusFor(code) {
+  switch (code) {
+    case "unauthorized":
+      return 401;
+    case "revoked":
+    case "forbidden":
+      return 403;
+    case "not-found":
+      return 404;
+    case "conflict":
+    case "path-taken":
+    case "already-set-up":
+    case "invite-used":
+      return 409;
+    case "too-large":
+      return 413;
+    case "outdated-client":
+      return 426;
+    default:
+      return 400;
+  }
+}
+function isErrorCode(value) {
+  return typeof value === "string" && value in ERROR_MESSAGES;
+}
+// ../packages/protocol/src/types.ts
+var LEVEL_ORDER = { hidden: 0, read: 1, edit: 2 };
+var stricter = (a, b) => LEVEL_ORDER[a] <= LEVEL_ORDER[b] ? a : b;
+var EMPTY_FACTS = { properties: {}, tags: [], links: [], embeds: [], hasCode: false };
+// ../packages/protocol/src/encoding.ts
+var B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+function toBase64(bytes) {
+  let out = "";
+  let i = 0;
+  for (;i + 2 < bytes.length; i += 3) {
+    const n = bytes[i] << 16 | bytes[i + 1] << 8 | bytes[i + 2];
+    out += B64[n >> 18] + B64[n >> 12 & 63] + B64[n >> 6 & 63] + B64[n & 63];
+  }
+  const rest = bytes.length - i;
+  if (rest === 1) {
+    const n = bytes[i] << 16;
+    out += B64[n >> 18] + B64[n >> 12 & 63] + "==";
+  } else if (rest === 2) {
+    const n = bytes[i] << 16 | bytes[i + 1] << 8;
+    out += B64[n >> 18] + B64[n >> 12 & 63] + B64[n >> 6 & 63] + "=";
+  }
+  return out;
+}
+var LOOKUP = new Int16Array(128).fill(-1);
+for (let i = 0;i < B64.length; i++)
+  LOOKUP[B64.charCodeAt(i)] = i;
+LOOKUP[45] = 62;
+LOOKUP[95] = 63;
+function fromBase64(text) {
+  const clean = text.replace(/[=\s]/g, "");
+  const out = new Uint8Array(Math.floor(clean.length * 3 / 4));
+  let bits = 0;
+  let value = 0;
+  let o = 0;
+  for (let i = 0;i < clean.length; i++) {
+    const v = LOOKUP[clean.charCodeAt(i)] ?? -1;
+    if (v < 0)
+      throw new Error("bad base64");
+    value = value << 6 | v;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out[o++] = value >> bits & 255;
+    }
+  }
+  return out.subarray(0, o);
+}
+var toBase64Url = (bytes) => toBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+var utf8 = {
+  encode: (text) => new TextEncoder().encode(text),
+  decode: (bytes) => new TextDecoder().decode(bytes)
+};
+function toHex(bytes) {
+  let out = "";
+  for (const b of bytes)
+    out += b.toString(16).padStart(2, "0");
+  return out;
+}
+function randomId(bytes = 16) {
+  return toBase64Url(crypto.getRandomValues(new Uint8Array(bytes)));
+}
+// ../node_modules/.bun/valibot@1.6.0+7524df1edfed9f02/node_modules/valibot/dist/index.mjs
+var store$4;
+var DEFAULT_CONFIG = {
+  lang: undefined,
+  message: undefined,
+  abortEarly: undefined,
+  abortPipeEarly: undefined
+};
+function getGlobalConfig(config$1) {
+  if (!config$1 && !store$4)
+    return DEFAULT_CONFIG;
+  return {
+    lang: config$1?.lang ?? store$4?.lang,
+    message: config$1?.message,
+    abortEarly: config$1?.abortEarly ?? store$4?.abortEarly,
+    abortPipeEarly: config$1?.abortPipeEarly ?? store$4?.abortPipeEarly
+  };
+}
+var store$3;
+function getGlobalMessage(lang) {
+  return store$3?.get(lang);
+}
+var store$2;
+function getSchemaMessage(lang) {
+  return store$2?.get(lang);
+}
+var store$1;
+function getSpecificMessage(reference, lang) {
+  return store$1?.get(reference)?.get(lang);
+}
+function _stringify(input) {
+  const type = typeof input;
+  if (type === "string")
+    return `"${input}"`;
+  if (type === "number" || type === "bigint" || type === "boolean")
+    return `${input}`;
+  if (type === "object" || type === "function")
+    return (input && Object.getPrototypeOf(input)?.constructor?.name) ?? "null";
+  return type;
+}
+function _addIssue(context, label, dataset, config$1, other) {
+  const input = other && "input" in other ? other.input : dataset.value;
+  const expected = other?.expected ?? context.expects ?? null;
+  const received = other?.received ?? /* @__PURE__ */ _stringify(input);
+  const issue = {
+    kind: context.kind,
+    type: context.type,
+    input,
+    expected,
+    received,
+    message: `Invalid ${label}: ${expected ? `Expected ${expected} but r` : "R"}eceived ${received}`,
+    requirement: context.requirement,
+    path: other?.path,
+    issues: other?.issues,
+    lang: config$1.lang,
+    abortEarly: config$1.abortEarly,
+    abortPipeEarly: config$1.abortPipeEarly
+  };
+  const isSchema = context.kind === "schema";
+  const message$1 = other?.message ?? context.message ?? /* @__PURE__ */ getSpecificMessage(context.reference, issue.lang) ?? (isSchema ? /* @__PURE__ */ getSchemaMessage(issue.lang) : null) ?? config$1.message ?? /* @__PURE__ */ getGlobalMessage(issue.lang);
+  if (message$1 !== undefined)
+    issue.message = typeof message$1 === "function" ? message$1(issue) : message$1;
+  if (isSchema)
+    dataset.typed = false;
+  if (dataset.issues)
+    dataset.issues.push(issue);
+  else
+    dataset.issues = [issue];
+}
+function _isSameValueZero(value1, value2) {
+  return value1 === value2 || Number.isNaN(value1) && Number.isNaN(value2);
+}
+function _isValidObjectKey(object$1, key) {
+  return Object.prototype.hasOwnProperty.call(object$1, key) && key !== "__proto__" && key !== "prototype" && key !== "constructor";
+}
+function _joinExpects(values$1, separator) {
+  const list = [...new Set(values$1)];
+  if (list.length > 1)
+    return `(${list.join(` ${separator} `)})`;
+  return list[0] ?? "never";
+}
+function _standardSchema(schema) {
+  schema["~standard"] = {
+    version: 1,
+    vendor: "valibot",
+    validate: (value$1) => schema["~run"]({ value: value$1 }, /* @__PURE__ */ getGlobalConfig())
+  };
+  return schema;
+}
+function check(requirement, message$1) {
+  return {
+    kind: "validation",
+    type: "check",
+    reference: check,
+    async: false,
+    expects: null,
+    requirement,
+    message: message$1,
+    "~run"(dataset, config$1) {
+      if (dataset.typed && !this.requirement(dataset.value))
+        _addIssue(this, "input", dataset, config$1);
+      return dataset;
+    }
+  };
+}
+function integer(message$1) {
+  return {
+    kind: "validation",
+    type: "integer",
+    reference: integer,
+    async: false,
+    expects: null,
+    requirement: Number.isInteger,
+    message: message$1,
+    "~run"(dataset, config$1) {
+      if (dataset.typed && !this.requirement(dataset.value))
+        _addIssue(this, "integer", dataset, config$1);
+      return dataset;
+    }
+  };
+}
+function maxLength(requirement, message$1) {
+  return {
+    kind: "validation",
+    type: "max_length",
+    reference: maxLength,
+    async: false,
+    expects: `<=${requirement}`,
+    requirement,
+    message: message$1,
+    "~run"(dataset, config$1) {
+      if (dataset.typed && dataset.value.length > this.requirement)
+        _addIssue(this, "length", dataset, config$1, { received: `${dataset.value.length}` });
+      return dataset;
+    }
+  };
+}
+function minLength(requirement, message$1) {
+  return {
+    kind: "validation",
+    type: "min_length",
+    reference: minLength,
+    async: false,
+    expects: `>=${requirement}`,
+    requirement,
+    message: message$1,
+    "~run"(dataset, config$1) {
+      if (dataset.typed && dataset.value.length < this.requirement)
+        _addIssue(this, "length", dataset, config$1, { received: `${dataset.value.length}` });
+      return dataset;
+    }
+  };
+}
+function minValue(requirement, message$1) {
+  return {
+    kind: "validation",
+    type: "min_value",
+    reference: minValue,
+    async: false,
+    expects: `>=${requirement instanceof Date ? requirement.toJSON() : /* @__PURE__ */ _stringify(requirement)}`,
+    requirement,
+    message: message$1,
+    "~run"(dataset, config$1) {
+      if (dataset.typed && !(dataset.value >= this.requirement))
+        _addIssue(this, "value", dataset, config$1, { received: dataset.value instanceof Date ? dataset.value.toJSON() : /* @__PURE__ */ _stringify(dataset.value) });
+      return dataset;
+    }
+  };
+}
+function regex(requirement, message$1) {
+  return {
+    kind: "validation",
+    type: "regex",
+    reference: regex,
+    async: false,
+    expects: `${requirement}`,
+    requirement,
+    message: message$1,
+    "~run"(dataset, config$1) {
+      if (dataset.typed && !this.requirement.test(dataset.value))
+        _addIssue(this, "format", dataset, config$1);
+      return dataset;
+    }
+  };
+}
+function trim() {
+  return {
+    kind: "transformation",
+    type: "trim",
+    reference: trim,
+    async: false,
+    "~run"(dataset) {
+      dataset.value = dataset.value.trim();
+      return dataset;
+    }
+  };
+}
+var ABORT_EARLY_CONFIG = { abortEarly: true };
+function getFallback(schema, dataset, config$1) {
+  return typeof schema.fallback === "function" ? schema.fallback(dataset, config$1) : schema.fallback;
+}
+function getDefault(schema, dataset, config$1) {
+  return typeof schema.default === "function" ? schema.default(dataset, config$1) : schema.default;
+}
+function array(item, message$1) {
+  return _standardSchema({
+    kind: "schema",
+    type: "array",
+    reference: array,
+    expects: "Array",
+    async: false,
+    item,
+    message: message$1,
+    "~run"(dataset, config$1) {
+      const input = dataset.value;
+      if (Array.isArray(input)) {
+        dataset.typed = true;
+        dataset.value = [];
+        for (let key = 0;key < input.length; key++) {
+          const value$1 = input[key];
+          const itemDataset = this.item["~run"]({ value: value$1 }, config$1);
+          if (itemDataset.issues) {
+            const pathItem = {
+              type: "array",
+              origin: "value",
+              input,
+              key,
+              value: value$1
+            };
+            for (const issue of itemDataset.issues) {
+              if (issue.path)
+                issue.path.unshift(pathItem);
+              else
+                issue.path = [pathItem];
+              dataset.issues?.push(issue);
+            }
+            if (!dataset.issues)
+              dataset.issues = itemDataset.issues;
+            if (config$1.abortEarly) {
+              dataset.typed = false;
+              break;
+            }
+          }
+          if (!itemDataset.typed)
+            dataset.typed = false;
+          dataset.value.push(itemDataset.value);
+        }
+      } else
+        _addIssue(this, "type", dataset, config$1);
+      return dataset;
+    }
+  });
+}
+function boolean(message$1) {
+  return _standardSchema({
+    kind: "schema",
+    type: "boolean",
+    reference: boolean,
+    expects: "boolean",
+    async: false,
+    message: message$1,
+    "~run"(dataset, config$1) {
+      if (typeof dataset.value === "boolean")
+        dataset.typed = true;
+      else
+        _addIssue(this, "type", dataset, config$1);
+      return dataset;
+    }
+  });
+}
+function literal(literal_, message$1) {
+  return _standardSchema({
+    kind: "schema",
+    type: "literal",
+    reference: literal,
+    expects: /* @__PURE__ */ _stringify(literal_),
+    async: false,
+    literal: literal_,
+    message: message$1,
+    "~run"(dataset, config$1) {
+      if (/* @__PURE__ */ _isSameValueZero(dataset.value, this.literal))
+        dataset.typed = true;
+      else
+        _addIssue(this, "type", dataset, config$1);
+      return dataset;
+    }
+  });
+}
+function nullable(wrapped, default_) {
+  return _standardSchema({
+    kind: "schema",
+    type: "nullable",
+    reference: nullable,
+    expects: `(${wrapped.expects} | null)`,
+    async: false,
+    wrapped,
+    default: default_,
+    "~run"(dataset, config$1) {
+      if (dataset.value === null) {
+        if (this.default !== undefined)
+          dataset.value = /* @__PURE__ */ getDefault(this, dataset, config$1);
+        if (dataset.value === null) {
+          dataset.typed = true;
+          return dataset;
+        }
+      }
+      return this.wrapped["~run"](dataset, config$1);
+    }
+  });
+}
+function number(message$1) {
+  return _standardSchema({
+    kind: "schema",
+    type: "number",
+    reference: number,
+    expects: "number",
+    async: false,
+    message: message$1,
+    "~run"(dataset, config$1) {
+      if (typeof dataset.value === "number" && !isNaN(dataset.value))
+        dataset.typed = true;
+      else
+        _addIssue(this, "type", dataset, config$1);
+      return dataset;
+    }
+  });
+}
+function object(entries$1, message$1) {
+  return _standardSchema({
+    kind: "schema",
+    type: "object",
+    reference: object,
+    expects: "Object",
+    async: false,
+    entries: entries$1,
+    message: message$1,
+    "~run"(dataset, config$1) {
+      const input = dataset.value;
+      if (input && typeof input === "object") {
+        dataset.typed = true;
+        dataset.value = {};
+        for (const key in this.entries) {
+          const valueSchema = this.entries[key];
+          const isKeyPresent = key in input;
+          if (isKeyPresent || (valueSchema.type === "exact_optional" || valueSchema.type === "optional" || valueSchema.type === "nullish") && valueSchema.default !== undefined) {
+            const value$1 = isKeyPresent ? input[key] : /* @__PURE__ */ getDefault(valueSchema);
+            const valueDataset = valueSchema["~run"]({ value: value$1 }, config$1);
+            if (valueDataset.issues) {
+              const pathItem = {
+                type: "object",
+                origin: "value",
+                input,
+                key,
+                value: value$1
+              };
+              for (const issue of valueDataset.issues) {
+                if (issue.path)
+                  issue.path.unshift(pathItem);
+                else
+                  issue.path = [pathItem];
+                dataset.issues?.push(issue);
+              }
+              if (!dataset.issues)
+                dataset.issues = valueDataset.issues;
+              if (config$1.abortEarly) {
+                dataset.typed = false;
+                break;
+              }
+            }
+            if (!valueDataset.typed)
+              dataset.typed = false;
+            dataset.value[key] = valueDataset.value;
+          } else if (valueSchema.fallback !== undefined)
+            dataset.value[key] = /* @__PURE__ */ getFallback(valueSchema);
+          else if (valueSchema.type !== "exact_optional" && valueSchema.type !== "optional" && valueSchema.type !== "nullish") {
+            _addIssue(this, "key", dataset, config$1, {
+              input: undefined,
+              expected: `"${key}"`,
+              path: [{
+                type: "object",
+                origin: "key",
+                input,
+                key,
+                value: input[key]
+              }]
+            });
+            if (config$1.abortEarly)
+              break;
+          }
+        }
+      } else
+        _addIssue(this, "type", dataset, config$1);
+      return dataset;
+    }
+  });
+}
+function optional(wrapped, default_) {
+  return _standardSchema({
+    kind: "schema",
+    type: "optional",
+    reference: optional,
+    expects: `(${wrapped.expects} | undefined)`,
+    async: false,
+    wrapped,
+    default: default_,
+    "~run"(dataset, config$1) {
+      if (dataset.value === undefined) {
+        if (this.default !== undefined)
+          dataset.value = /* @__PURE__ */ getDefault(this, dataset, config$1);
+        if (dataset.value === undefined) {
+          dataset.typed = true;
+          return dataset;
+        }
+      }
+      return this.wrapped["~run"](dataset, config$1);
+    }
+  });
+}
+function picklist(options, message$1) {
+  return _standardSchema({
+    kind: "schema",
+    type: "picklist",
+    reference: picklist,
+    expects: /* @__PURE__ */ _joinExpects(options.map(_stringify), "|"),
+    async: false,
+    options,
+    message: message$1,
+    "~run"(dataset, config$1) {
+      if (this.options.includes(dataset.value))
+        dataset.typed = true;
+      else
+        _addIssue(this, "type", dataset, config$1);
+      return dataset;
+    }
+  });
+}
+function record(key, value$1, message$1) {
+  return _standardSchema({
+    kind: "schema",
+    type: "record",
+    reference: record,
+    expects: "Object",
+    async: false,
+    key,
+    value: value$1,
+    message: message$1,
+    "~run"(dataset, config$1) {
+      const input = dataset.value;
+      if (input && typeof input === "object") {
+        dataset.typed = true;
+        dataset.value = {};
+        for (const entryKey in input)
+          if (/* @__PURE__ */ _isValidObjectKey(input, entryKey)) {
+            const entryValue = input[entryKey];
+            const keyDataset = this.key["~run"]({ value: entryKey }, config$1);
+            if (keyDataset.issues) {
+              const pathItem = {
+                type: "object",
+                origin: "key",
+                input,
+                key: entryKey,
+                value: entryValue
+              };
+              for (const issue of keyDataset.issues) {
+                issue.path = [pathItem];
+                dataset.issues?.push(issue);
+              }
+              if (!dataset.issues)
+                dataset.issues = keyDataset.issues;
+              if (config$1.abortEarly) {
+                dataset.typed = false;
+                break;
+              }
+            }
+            const valueDataset = this.value["~run"]({ value: entryValue }, config$1);
+            if (valueDataset.issues) {
+              const pathItem = {
+                type: "object",
+                origin: "value",
+                input,
+                key: entryKey,
+                value: entryValue
+              };
+              for (const issue of valueDataset.issues) {
+                if (issue.path)
+                  issue.path.unshift(pathItem);
+                else
+                  issue.path = [pathItem];
+                dataset.issues?.push(issue);
+              }
+              if (!dataset.issues)
+                dataset.issues = valueDataset.issues;
+              if (config$1.abortEarly) {
+                dataset.typed = false;
+                break;
+              }
+            }
+            if (!keyDataset.typed || !valueDataset.typed)
+              dataset.typed = false;
+            if (keyDataset.typed)
+              dataset.value[keyDataset.value] = valueDataset.value;
+          }
+      } else
+        _addIssue(this, "type", dataset, config$1);
+      return dataset;
+    }
+  });
+}
+function string(message$1) {
+  return _standardSchema({
+    kind: "schema",
+    type: "string",
+    reference: string,
+    expects: "string",
+    async: false,
+    message: message$1,
+    "~run"(dataset, config$1) {
+      if (typeof dataset.value === "string")
+        dataset.typed = true;
+      else
+        _addIssue(this, "type", dataset, config$1);
+      return dataset;
+    }
+  });
+}
+function _subIssues(datasets) {
+  let issues;
+  if (datasets)
+    for (const dataset of datasets)
+      if (issues)
+        for (const issue of dataset.issues)
+          issues.push(issue);
+      else
+        issues = dataset.issues;
+  return issues;
+}
+function union(options, message$1) {
+  return _standardSchema({
+    kind: "schema",
+    type: "union",
+    reference: union,
+    expects: /* @__PURE__ */ _joinExpects(options.map((option) => option.expects), "|"),
+    async: false,
+    options,
+    message: message$1,
+    "~run"(dataset, config$1) {
+      let validDataset;
+      let typedDatasets;
+      let untypedDatasets;
+      for (const schema of this.options) {
+        const optionDataset = schema["~run"]({ value: dataset.value }, config$1);
+        if (optionDataset.typed)
+          if (optionDataset.issues)
+            if (typedDatasets)
+              typedDatasets.push(optionDataset);
+            else
+              typedDatasets = [optionDataset];
+          else {
+            validDataset = optionDataset;
+            break;
+          }
+        else if (untypedDatasets)
+          untypedDatasets.push(optionDataset);
+        else
+          untypedDatasets = [optionDataset];
+      }
+      if (validDataset)
+        return validDataset;
+      if (typedDatasets) {
+        if (typedDatasets.length === 1)
+          return typedDatasets[0];
+        _addIssue(this, "type", dataset, config$1, { issues: /* @__PURE__ */ _subIssues(typedDatasets) });
+        dataset.typed = true;
+      } else if (untypedDatasets?.length === 1)
+        return untypedDatasets[0];
+      else
+        _addIssue(this, "type", dataset, config$1, { issues: /* @__PURE__ */ _subIssues(untypedDatasets) });
+      return dataset;
+    }
+  });
+}
+function unknown() {
+  return _standardSchema({
+    kind: "schema",
+    type: "unknown",
+    reference: unknown,
+    expects: "unknown",
+    async: false,
+    "~run"(dataset) {
+      dataset.typed = true;
+      return dataset;
+    }
+  });
+}
+function variant(key, options, message$1) {
+  return _standardSchema({
+    kind: "schema",
+    type: "variant",
+    reference: variant,
+    expects: "Object",
+    async: false,
+    key,
+    options,
+    message: message$1,
+    "~run"(dataset, config$1) {
+      const input = dataset.value;
+      if (input && typeof input === "object") {
+        let outputDataset;
+        let maxDiscriminatorPriority = 0;
+        let invalidDiscriminatorKey = this.key;
+        let expectedDiscriminators = [];
+        const parseOptions = (variant$1, allKeys) => {
+          for (const schema of variant$1.options) {
+            if (schema.type === "variant")
+              parseOptions(schema, new Set(allKeys).add(schema.key));
+            else {
+              let keysAreValid = true;
+              let currentPriority = 0;
+              for (const currentKey of allKeys) {
+                const discriminatorSchema = schema.entries[currentKey];
+                if (currentKey in input ? discriminatorSchema["~run"]({
+                  typed: false,
+                  value: input[currentKey]
+                }, ABORT_EARLY_CONFIG).issues : discriminatorSchema.type !== "exact_optional" && discriminatorSchema.type !== "optional" && discriminatorSchema.type !== "nullish") {
+                  keysAreValid = false;
+                  if (invalidDiscriminatorKey !== currentKey && (maxDiscriminatorPriority < currentPriority || maxDiscriminatorPriority === currentPriority && (currentKey in input) && !(invalidDiscriminatorKey in input))) {
+                    maxDiscriminatorPriority = currentPriority;
+                    invalidDiscriminatorKey = currentKey;
+                    expectedDiscriminators = [];
+                  }
+                  if (invalidDiscriminatorKey === currentKey)
+                    expectedDiscriminators.push(schema.entries[currentKey].expects);
+                  break;
+                }
+                currentPriority++;
+              }
+              if (keysAreValid) {
+                const optionDataset = schema["~run"]({ value: input }, config$1);
+                if (!outputDataset || !outputDataset.typed && optionDataset.typed)
+                  outputDataset = optionDataset;
+              }
+            }
+            if (outputDataset && !outputDataset.issues)
+              break;
+          }
+        };
+        parseOptions(this, new Set([this.key]));
+        if (outputDataset)
+          return outputDataset;
+        _addIssue(this, "type", dataset, config$1, {
+          input: input[invalidDiscriminatorKey],
+          expected: /* @__PURE__ */ _joinExpects(expectedDiscriminators, "|"),
+          path: [{
+            type: "object",
+            origin: "value",
+            input,
+            key: invalidDiscriminatorKey,
+            value: input[invalidDiscriminatorKey]
+          }]
+        });
+      } else
+        _addIssue(this, "type", dataset, config$1);
+      return dataset;
+    }
+  });
+}
+function pipe(...pipe$1) {
+  return _standardSchema({
+    ...pipe$1[0],
+    pipe: pipe$1,
+    "~run"(dataset, config$1) {
+      for (const item of pipe$1)
+        if (item.kind !== "metadata") {
+          if (dataset.issues && (item.kind === "schema" || item.kind === "transformation")) {
+            dataset.typed = false;
+            break;
+          }
+          if (!dataset.issues || !config$1.abortEarly && !config$1.abortPipeEarly)
+            dataset = item["~run"](dataset, config$1);
+        }
+      return dataset;
+    }
+  });
+}
+function safeParse(schema, input, config$1) {
+  const dataset = schema["~run"]({ value: input }, /* @__PURE__ */ getGlobalConfig(config$1));
+  return {
+    typed: dataset.typed,
+    success: !dataset.issues,
+    output: dataset.value,
+    issues: dataset.issues
+  };
+}
+
+// ../packages/protocol/src/schemas.ts
+var id = pipe(string(), regex(/^[A-Za-z0-9_-]{1,64}$/));
+var hash = pipe(string(), regex(/^[0-9a-f]{64}$/));
+var b64 = pipe(string(), regex(/^[A-Za-z0-9+/=]*$/));
+var path = pipe(string(), minLength(1), maxLength(1024), check((p) => !p.startsWith("/") && !p.split("/").some((s) => s === "" || s === "." || s === ".."), "bad path"));
+var name = pipe(string(), trim(), minLength(1), maxLength(80));
+var count = pipe(number(), integer(), minValue(0));
+var ChunkRefSchema = object({ hash, size: count });
+var SetupRequest = object({
+  setupKey: optional(string()),
+  claimCode: optional(string()),
+  personName: name,
+  deviceName: name,
+  publicKey: b64
+});
+var ClaimRequest = object({
+  code: string(),
+  personName: optional(name),
+  deviceName: name,
+  publicKey: b64
+});
+var InviteRequest = object({
+  kind: picklist(["person", "device"]),
+  admin: optional(boolean())
+});
+var SessionRequest = object({
+  deviceId: id,
+  at: count,
+  signature: b64
+});
+var MissingRequest = object({
+  hashes: pipe(array(hash), maxLength(LIMITS.missingBatch))
+});
+var CommitOpSchema = variant("op", [
+  object({
+    op: literal("put"),
+    path,
+    fileId: optional(id),
+    base: nullable(count),
+    hash,
+    size: count,
+    mtime: count,
+    chunks: array(ChunkRefSchema)
+  }),
+  object({ op: literal("note"), path, update: b64, mtime: count }),
+  object({ op: literal("delete"), fileId: id, base: count }),
+  object({ op: literal("rename"), fileId: id, to: path, base: count })
+]);
+var CommitRequest = object({
+  ops: pipe(array(CommitOpSchema), minLength(1), maxLength(LIMITS.commitBatch))
+});
+var NoteUpdateRequest = object({ update: b64 });
+var RemovePersonRequest = object({ personId: id });
+var RevokeDeviceRequest = object({ deviceId: id });
+var RuleSchema = object({
+  id: optional(pipe(string(), maxLength(64)), ""),
+  filter: union([pipe(string(), maxLength(4000)), record(string(), unknown())]),
+  who: union([literal("everyone"), pipe(array(id), maxLength(500))]),
+  level: picklist(["hidden", "read", "edit"])
+});
+var RulesRequest = object({ rules: pipe(array(RuleSchema), maxLength(200)) });
+var ClientMessage = variant("t", [
+  object({ t: literal("hello"), v: number() }),
+  object({ t: literal("open"), file: id, sv: b64 }),
+  object({ t: literal("close"), file: id })
+]);
+function parse(schema, value) {
+  const result = safeParse(schema, value);
+  return result.success ? result.output : null;
+}
+// ../packages/protocol/src/frames.ts
+var FRAME = { update: 1, awareness: 2 };
+function encodeFrame(frame) {
+  const id = new TextEncoder().encode(frame.file);
+  if (id.length > 255)
+    throw new Error("file id too long");
+  const out = new Uint8Array(2 + id.length + frame.payload.length);
+  out[0] = frame.type;
+  out[1] = id.length;
+  out.set(id, 2);
+  out.set(frame.payload, 2 + id.length);
+  return out;
+}
+function decodeFrame(data) {
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  if (bytes.length < 2)
+    return null;
+  const type = bytes[0];
+  if (type !== FRAME.update && type !== FRAME.awareness)
+    return null;
+  const len = bytes[1];
+  if (bytes.length < 2 + len)
+    return null;
+  const file = new TextDecoder().decode(bytes.subarray(2, 2 + len));
+  return { type, file, payload: bytes.slice(2 + len) };
+}
+// ../packages/protocol/src/auth.ts
+function sessionChallenge(vault, device, at) {
+  return new TextEncoder().encode(`oxidian/session/v1/${vault}/${device}/${at}`);
+}
+async function verifyEd25519(publicKeyB64, message, signatureB64) {
+  try {
+    const key = await crypto.subtle.importKey("raw", fromBase64(publicKeyB64), { name: "Ed25519" }, false, ["verify"]);
+    return await crypto.subtle.verify({ name: "Ed25519" }, key, fromBase64(signatureB64), message);
+  } catch {
+    return false;
+  }
+}
+
+// ../packages/protocol/src/index.ts
+var PROTOCOL_VERSION = 1;
+var PING = "ping";
+var PONG = "pong";
+var SERVER_REPO = "Refzlund/project-oxidian-server";
+var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
+
+// ../packages/content/src/chunker.ts
+var DEFAULT_CHUNKING = { min: LIMITS.chunkMin, avg: LIMITS.chunkAvg, max: LIMITS.chunkMax };
+var GEAR = (() => {
+  const table = new Uint32Array(256);
+  let s = 2654435769;
+  for (let i = 0;i < 256; i++) {
+    s ^= s << 13;
+    s >>>= 0;
+    s ^= s >>> 17;
+    s ^= s << 5;
+    s >>>= 0;
+    table[i] = s;
+  }
+  return table;
+})();
+// ../packages/content/src/hash.ts
+async function sha256(bytes) {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return toHex(new Uint8Array(digest));
+}
+async function contentHash(chunks) {
+  return sha256(new TextEncoder().encode(chunks.map((c) => c.hash).join(`
+`)));
+}
+// ../packages/metadata/src/state.ts
+var LIMIT = 4096;
+var FM_LINE_MAX = 65536;
+var FM_SIZE_MAX = 1 << 20;
+var CANVAS_MAX = 64 << 20;
+var newInline = () => ({
+  m: "text",
+  ws: true,
+  esc: false,
+  ticks: 0,
+  codeLen: 0,
+  pct: false,
+  lt: 0,
+  bang: false,
+  br: 0,
+  md: 0,
+  rb: false,
+  dollar: false,
+  mws: false,
+  embed: false,
+  buf: "",
+  part: 0,
+  ext: false,
+  depth: 0,
+  noAlt: false,
+  noMath: false
+});
+var newLine = () => ({ ls: true, lead: 0, fch: "", run: 0, blank: true });
+var newState = () => ({
+  v: 1,
+  start: true,
+  failed: null,
+  hi: "",
+  cr: false,
+  probe: null,
+  fm: null,
+  line: newLine(),
+  fence: null,
+  inl: newInline(),
+  alt: null,
+  canvas: null
+});
+function deepFreeze(o) {
+  if (o && typeof o === "object") {
+    for (const v of Object.values(o))
+      deepFreeze(v);
+    Object.freeze(o);
+  }
+  return o;
+}
+var START = deepFreeze(newState());
+function isWs(c) {
+  if (c === " " || c === "\t" || c === `
+`)
+    return true;
+  return c > "" ? /^\s$/u.test(c) : c === "\f" || c === "\v" || c === "\r";
+}
+var TAG_RE = /^[\p{L}\p{N}\p{M}_\-/]+$/u;
+function isTagChar(c) {
+  if (c.length === 1 && c < "") {
+    return c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9" || c === "_" || c === "-" || c === "/";
+  }
+  return TAG_RE.test(c);
+}
+var validTag = (t) => t.length > 0 && /[^0-9]/.test(t);
+var SCHEME_PREFIX = /^([A-Za-z][A-Za-z0-9+.-]+):/;
+function safeDecode(s) {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+function resolveTarget(raw, markdown) {
+  const m = SCHEME_PREFIX.exec(raw);
+  if (m) {
+    if (m[1].toLowerCase() !== "obsidian")
+      return null;
+    const q = raw.indexOf("?");
+    if (q < 0)
+      return null;
+    for (const pair of raw.slice(q + 1).split("&")) {
+      const eq = pair.indexOf("=");
+      if (eq > 0 && pair.slice(0, eq) === "file") {
+        const file = safeDecode(pair.slice(eq + 1));
+        const h = file.indexOf("#");
+        const t = (h >= 0 ? file.slice(0, h) : file).trim();
+        return t || null;
+      }
+    }
+    return null;
+  }
+  let t = raw;
+  if (markdown) {
+    const h = t.indexOf("#");
+    if (h >= 0)
+      t = t.slice(0, h);
+    t = safeDecode(t);
+  }
+  t = t.trim();
+  return t || null;
+}
+function externalScheme(buf) {
+  const b = buf.replace(/^\s*<?/, "");
+  return /^[A-Za-z][A-Za-z0-9+.-]+$/.test(b) && b.toLowerCase() !== "obsidian";
+}
+// ../packages/metadata/src/frontmatter.ts
+var FM_CLOSE = /^(?:---|\.\.\.)[ \t]*$/;
+var newFm = () => ({
+  props: {},
+  line: "",
+  size: 0,
+  key: null,
+  mode: "none",
+  style: "",
+  indent: -1,
+  lines: []
+});
+var BAD = Symbol("bad");
+var WIKI_VALUE = /^\[\[[^[\]]*\]\]$/;
+var NUMBER = /^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?$/;
+var REST_OK = /^[ \t]*(?:#.*)?$/;
+function plain(p) {
+  if (p === "true" || p === "True" || p === "TRUE")
+    return true;
+  if (p === "false" || p === "False" || p === "FALSE")
+    return false;
+  if (p === "null" || p === "Null" || p === "NULL" || p === "~")
+    return null;
+  if (NUMBER.test(p)) {
+    const n = Number(p);
+    if (Number.isFinite(n))
+      return n;
+  }
+  return p;
+}
+function parseQuoted(s, i) {
+  const q = s[i];
+  let out = "";
+  for (let j = i + 1;j < s.length; j++) {
+    const c = s[j];
+    if (q === "'") {
+      if (c === "'") {
+        if (s[j + 1] === "'") {
+          out += "'";
+          j++;
+          continue;
+        }
+        return { value: out, end: j + 1 };
+      }
+      out += c;
+      continue;
+    }
+    if (c === '"')
+      return { value: out, end: j + 1 };
+    if (c === "\\") {
+      const e = s[++j];
+      if (e === undefined)
+        return null;
+      if (e === "n")
+        out += `
+`;
+      else if (e === "t")
+        out += "\t";
+      else if (e === "r")
+        out += "\r";
+      else if (e === "0")
+        out += "\x00";
+      else if (e === "u" || e === "x") {
+        const len = e === "u" ? 4 : 2;
+        const hex = s.slice(j + 1, j + 1 + len);
+        if (!/^[0-9a-fA-F]+$/.test(hex) || hex.length !== len)
+          return null;
+        out += String.fromCharCode(parseInt(hex, 16));
+        j += len;
+      } else
+        out += e;
+      continue;
+    }
+    out += c;
+  }
+  return null;
+}
+function parseFlow(s, i, depth) {
+  if (depth > 32)
+    return null;
+  const out = [];
+  let j = i + 1;
+  const skip = () => {
+    while (j < s.length && (s[j] === " " || s[j] === "\t"))
+      j++;
+  };
+  skip();
+  if (s[j] === "]")
+    return { value: out, end: j + 1 };
+  for (;; ) {
+    skip();
+    const c = s[j];
+    if (c === undefined)
+      return null;
+    if (c === "]")
+      return { value: out, end: j + 1 };
+    if (c === ",")
+      return null;
+    if (c === "[") {
+      const w = /^\[\[[^[\]]*\]\]/.exec(s.slice(j));
+      if (w) {
+        out.push(w[0]);
+        j += w[0].length;
+      } else {
+        const r = parseFlow(s, j, depth + 1);
+        if (!r)
+          return null;
+        out.push(r.value);
+        j = r.end;
+      }
+    } else if (c === '"' || c === "'") {
+      const r = parseQuoted(s, j);
+      if (!r)
+        return null;
+      out.push(r.value);
+      j = r.end;
+    } else {
+      let k = j;
+      while (k < s.length && s[k] !== "," && s[k] !== "]" && s[k] !== "[")
+        k++;
+      const p = s.slice(j, k).trim();
+      if (p === "" || p.startsWith("{") || /:\s|:$/.test(p))
+        return null;
+      out.push(plain(p));
+      j = k;
+    }
+    skip();
+    if (s[j] === ",") {
+      j++;
+      continue;
+    }
+    if (s[j] === "]")
+      return { value: out, end: j + 1 };
+    return null;
+  }
+}
+function parseValue(v) {
+  if (v.startsWith("#"))
+    return null;
+  if (v[0] === '"' || v[0] === "'") {
+    const q = parseQuoted(v, 0);
+    if (!q || !REST_OK.test(v.slice(q.end)))
+      return BAD;
+    return q.value;
+  }
+  const p = v.replace(/[ \t]+#.*$/, "");
+  if (p[0] === "[") {
+    if (WIKI_VALUE.test(p))
+      return p;
+    const r = parseFlow(p, 0, 0);
+    if (!r || !REST_OK.test(p.slice(r.end)))
+      return BAD;
+    return r.value;
+  }
+  if (/:[ \t]/.test(p) || p.endsWith(":"))
+    return BAD;
+  return plain(p);
+}
+function endBlock(fm) {
+  const key = fm.key;
+  if (key !== null) {
+    const lines = fm.lines;
+    let end = lines.length;
+    while (end > 0 && lines[end - 1] === "")
+      end--;
+    const content = lines.slice(0, end);
+    let text = "";
+    if (fm.style[0] === "|")
+      text = content.join(`
+`);
+    else
+      for (const l of content) {
+        if (l === "")
+          text += `
+`;
+        else if (text === "" || text.endsWith(`
+`))
+          text += l;
+        else
+          text += " " + l;
+      }
+    if (content.length > 0) {
+      if (fm.style.includes("+"))
+        text += `
+`.repeat(lines.length - end + 1);
+      else if (!fm.style.includes("-"))
+        text += `
+`;
+    }
+    fm.props[key] = text;
+  }
+  fm.key = null;
+  fm.mode = "none";
+  fm.style = "";
+  fm.indent = -1;
+  fm.lines = [];
+}
+function fmLine(fm, line) {
+  if (fm.mode === "block") {
+    if (line.trim() === "") {
+      fm.lines.push("");
+      return true;
+    }
+    const ind = line.length - line.trimStart().length;
+    if (fm.indent < 0 && ind > 0)
+      fm.indent = ind;
+    if (ind > 0 && ind >= fm.indent) {
+      fm.lines.push(line.slice(fm.indent));
+      return true;
+    }
+    endBlock(fm);
+  }
+  const t = line.trim();
+  if (t === "" || t.startsWith("#"))
+    return true;
+  const item = /^[ \t]*-(?:[ \t]+(.*))?$/.exec(line);
+  if (item) {
+    if (fm.key === null)
+      return false;
+    const raw = (item[1] ?? "").trim();
+    const v = raw === "" ? null : parseValue(raw);
+    if (v === BAD)
+      return false;
+    if (fm.mode === "none") {
+      fm.props[fm.key] = [];
+      fm.mode = "list";
+    }
+    fm.props[fm.key].push(v);
+    return true;
+  }
+  if (/^\s/.test(line))
+    return false;
+  fm.key = null;
+  fm.mode = "none";
+  let key;
+  let value;
+  if (line[0] === '"' || line[0] === "'") {
+    const q = parseQuoted(line, 0);
+    if (!q)
+      return false;
+    const m = /^[ \t]*:(?:[ \t]+(.*))?$/.exec(line.slice(q.end));
+    if (!m)
+      return false;
+    key = q.value;
+    value = (m[1] ?? "").trim();
+  } else {
+    const m = /^(.*?)[ \t]*:(?:[ \t]+(.*))?$/.exec(line);
+    if (!m)
+      return false;
+    key = m[1];
+    value = (m[2] ?? "").trim();
+    if (key === "" || /^[[\]{},&*!|>%@`]/.test(key))
+      return false;
+  }
+  if (Object.prototype.hasOwnProperty.call(fm.props, key))
+    return false;
+  if (value === "" || value.startsWith("#")) {
+    fm.props[key] = null;
+    fm.key = key;
+    return true;
+  }
+  const block = /^([|>][+-]?[1-9]?|[|>][1-9]?[+-]?)(?:[ \t]+#.*)?$/.exec(value);
+  if (block) {
+    fm.props[key] = "";
+    fm.key = key;
+    fm.mode = "block";
+    fm.style = block[1];
+    fm.indent = -1;
+    fm.lines = [];
+    return true;
+  }
+  const v = parseValue(value);
+  if (v === BAD)
+    return false;
+  fm.props[key] = v;
+  return true;
+}
+function fmFinish(fm) {
+  if (fm.mode === "block")
+    endBlock(fm);
+  fm.key = null;
+  fm.mode = "none";
+}
+function strings(v, out, depth = 0) {
+  if (typeof v === "string")
+    out.push(v);
+  else if (Array.isArray(v) && depth < 32)
+    for (const x of v)
+      strings(x, out, depth + 1);
+}
+function fmFacts(props, tag, link) {
+  for (const [k, v] of Object.entries(props)) {
+    const lk = k.toLowerCase();
+    if (lk === "tags" || lk === "tag") {
+      const items = Array.isArray(v) ? v : [v];
+      for (const item of items) {
+        if (typeof item !== "string" && typeof item !== "number")
+          continue;
+        for (const part of String(item).split(/[\s,]+/)) {
+          const t = part.replace(/^#+/, "");
+          if (validTag(t))
+            tag(t);
+        }
+      }
+    }
+    const all = [];
+    strings(v, all);
+    for (const s of all) {
+      for (const m of s.matchAll(/\[\[([^[\]]*?)\]\]/g)) {
+        const raw = m[1].split(/[|#]/)[0].trim();
+        const t = resolveTarget(raw, false);
+        if (t)
+          link(t);
+      }
+    }
+  }
+}
+
+// ../packages/metadata/src/inline.ts
+function step(s, c, o) {
+  switch (s.m) {
+    case "text":
+      return text(s, c, o);
+    case "tag":
+      return tag(s, c, o);
+    case "wiki":
+      return wiki(s, c, o);
+    case "dest":
+      return dest(s, c, o);
+    case "code":
+      return code(s, c, o);
+    case "math":
+      return math(s, c, o);
+    case "mathBlock":
+      if (s.dollar) {
+        s.dollar = false;
+        if (c === "$") {
+          s.m = "text";
+          s.ws = false;
+          return;
+        }
+      }
+      if (c === "$")
+        s.dollar = true;
+      return;
+    case "comment":
+      if (s.pct) {
+        s.pct = false;
+        if (c === "%") {
+          s.m = "text";
+          s.ws = false;
+          return;
+        }
+      }
+      if (c === "%")
+        s.pct = true;
+      return;
+    case "html":
+      if (c === "-") {
+        s.lt = Math.min(s.lt + 1, 2);
+        return;
+      }
+      if (c === ">" && s.lt >= 2) {
+        s.lt = 0;
+        s.m = "text";
+        s.ws = false;
+        return;
+      }
+      s.lt = 0;
+      return;
+  }
+}
+function text(s, c, o) {
+  if (s.esc) {
+    s.esc = false;
+    if (c !== `
+`) {
+      s.ws = false;
+      return;
+    }
+  }
+  if (s.ticks > 0) {
+    if (c === "`") {
+      s.ticks++;
+      return;
+    }
+    const n = s.ticks;
+    s.ticks = 0;
+    openCode(s, n, c, o);
+    return;
+  }
+  if (s.pct) {
+    s.pct = false;
+    if (c === "%") {
+      s.m = "comment";
+      return;
+    }
+    s.ws = false;
+  }
+  if (s.dollar) {
+    s.dollar = false;
+    if (c === "$") {
+      s.m = "mathBlock";
+      return;
+    }
+    if (!isWs(c)) {
+      openMath(s, c, o);
+      return;
+    }
+    s.ws = false;
+  }
+  if (s.lt > 0) {
+    const was = s.lt;
+    s.lt = 0;
+    if (c === "!--"[was - 1]) {
+      if (was === 3)
+        s.m = "html";
+      else
+        s.lt = was + 1;
+      return;
+    }
+    s.ws = false;
+    if (was === 2)
+      s.bang = true;
+  }
+  if (s.bang) {
+    s.bang = false;
+    if (c === "[") {
+      s.br = 2;
+      return;
+    }
+    s.ws = false;
+  }
+  if (s.br > 0) {
+    const kind = s.br;
+    s.br = 0;
+    if (c === "[") {
+      resetLink(s);
+      s.m = "wiki";
+      s.embed = kind === 2;
+      return;
+    }
+    s.md = kind;
+    s.ws = false;
+  }
+  if (s.rb) {
+    s.rb = false;
+    if (c === "(" && s.md > 0) {
+      resetLink(s);
+      s.m = "dest";
+      s.embed = s.md === 2;
+      s.md = 0;
+      return;
+    }
+    s.md = 0;
+    s.ws = false;
+  }
+  switch (c) {
+    case `
+`:
+      s.md = 0;
+      s.ws = true;
+      return;
+    case "\\":
+      s.esc = true;
+      s.ws = false;
+      return;
+    case "`":
+      s.ticks = 1;
+      return;
+    case "%":
+      s.pct = true;
+      return;
+    case "$":
+      if (s.noMath)
+        break;
+      s.dollar = true;
+      return;
+    case "<":
+      s.lt = 1;
+      return;
+    case "!":
+      s.bang = true;
+      return;
+    case "[":
+      s.br = 1;
+      return;
+    case "]":
+      s.rb = true;
+      return;
+    case "#":
+      if (s.ws) {
+        s.m = "tag";
+        s.buf = "";
+        return;
+      }
+      break;
+  }
+  s.ws = isWs(c);
+}
+function openCode(s, n, c, o) {
+  const alt = s.noAlt ? null : { ...s, ws: false, noAlt: true, noMath: true };
+  s.m = "code";
+  s.codeLen = n;
+  s.ticks = 0;
+  if (alt)
+    o.fork(alt, c);
+  code(s, c, o);
+}
+function code(s, c, o) {
+  if (c === "`") {
+    s.ticks++;
+    return;
+  }
+  if (s.ticks > 0) {
+    const n = s.ticks;
+    s.ticks = 0;
+    if (n === s.codeLen) {
+      s.m = "text";
+      s.codeLen = 0;
+      s.ws = false;
+      o.close();
+      text(s, c, o);
+    }
+  }
+}
+function openMath(s, c, o) {
+  const alt = { ...s, ws: false, noAlt: true, noMath: true };
+  s.m = "math";
+  s.mws = false;
+  o.fork(alt, c);
+  math(s, c, o);
+}
+function math(s, c, o) {
+  if (s.dollar) {
+    s.dollar = false;
+    if (!(c >= "0" && c <= "9")) {
+      s.m = "text";
+      s.ws = false;
+      o.close();
+      text(s, c, o);
+      return;
+    }
+  }
+  if (c === `
+`) {
+    o.adopt();
+    return;
+  }
+  if (c === "$" && !s.mws) {
+    s.dollar = true;
+    return;
+  }
+  s.mws = isWs(c);
+}
+function tag(s, c, o) {
+  if (isTagChar(c)) {
+    if (s.buf.length >= LIMIT) {
+      o.overflow();
+      s.buf = "";
+      s.m = "text";
+      s.ws = false;
+      return;
+    }
+    s.buf += c;
+    return;
+  }
+  if (validTag(s.buf))
+    o.tag(s.buf);
+  s.buf = "";
+  s.m = "text";
+  s.ws = false;
+  text(s, c, o);
+}
+function resetLink(s) {
+  s.buf = "";
+  s.ext = false;
+  s.part = 0;
+  s.embed = false;
+  s.depth = 0;
+  s.rb = false;
+}
+function addBuf(s, c, o) {
+  if (c === ":" && externalScheme(s.buf)) {
+    s.ext = true;
+    s.buf = "";
+    return;
+  }
+  if (s.buf.length >= LIMIT) {
+    o.overflow();
+    s.ext = true;
+    s.buf = "";
+    return;
+  }
+  s.buf += c;
+}
+function emit(s, t, o) {
+  if (t === null)
+    return;
+  if (s.embed)
+    o.embed(t);
+  else
+    o.link(t);
+}
+function wikiChar(s, c, o) {
+  if (s.part > 0 || s.ext)
+    return;
+  if (c === "|" || c === "#") {
+    s.part = 1;
+    return;
+  }
+  addBuf(s, c, o);
+}
+function wiki(s, c, o) {
+  if (s.rb) {
+    s.rb = false;
+    if (c === "]") {
+      if (!s.ext)
+        emit(s, resolveTarget(s.buf.trim(), false), o);
+      resetLink(s);
+      s.m = "text";
+      s.ws = false;
+      return;
+    }
+    wikiChar(s, "]", o);
+  }
+  if (c === `
+`) {
+    resetLink(s);
+    s.m = "text";
+    text(s, c, o);
+    return;
+  }
+  if (c === "]") {
+    s.rb = true;
+    return;
+  }
+  wikiChar(s, c, o);
+}
+function dest(s, c, o) {
+  if (c === `
+`) {
+    resetLink(s);
+    s.m = "text";
+    text(s, c, o);
+    return;
+  }
+  if (c === "(")
+    s.depth++;
+  else if (c === ")") {
+    if (s.depth === 0) {
+      if (!s.ext) {
+        let t = s.buf.trim().replace(/\s+("[^"]*"|'[^']*')$/, "");
+        if (t.startsWith("<") && t.endsWith(">"))
+          t = t.slice(1, -1);
+        emit(s, resolveTarget(t, true), o);
+      }
+      resetLink(s);
+      s.m = "text";
+      s.ws = false;
+      return;
+    }
+    s.depth--;
+  }
+  if (s.ext)
+    return;
+  if (s.buf === "" && isWs(c))
+    return;
+  addBuf(s, c, o);
+}
+
+// ../packages/metadata/src/markdown.ts
+var CODE_INFOS = new Set(["dataviewjs", "js-engine", "templater"]);
+
+class Acc {
+  tags = new Map;
+  links = new Set;
+  embeds = new Set;
+  hasCode = false;
+  properties = {};
+  tag(t) {
+    const k = t.toLowerCase();
+    if (!this.tags.has(k))
+      this.tags.set(k, t);
+  }
+  facts() {
+    return {
+      properties: this.properties,
+      tags: [...this.tags.values()],
+      links: [...this.links],
+      embeds: [...this.embeds],
+      hasCode: this.hasCode
+    };
+  }
+}
+function result(st, acc) {
+  if (st.failed === "frontmatter")
+    return { ok: false, error: { error: "frontmatter", message: "malformed or unterminated frontmatter" } };
+  if (st.failed === "unknown")
+    return { ok: false, error: { error: "unknown", message: "a link or tag is too long to read" } };
+  return { ok: true, value: acc.facts() };
+}
+
+class MdRun {
+  st;
+  acc;
+  out;
+  altOut;
+  constructor(st, acc) {
+    this.st = st;
+    this.acc = acc;
+    this.out = {
+      tag: (t) => acc.tag(t),
+      link: (t) => acc.links.add(t),
+      embed: (t) => acc.embeds.add(t),
+      overflow: () => {
+        st.failed = "unknown";
+      },
+      fork: (s, c) => {
+        const alt = { s, tags: [], links: [], embeds: [], unknown: false };
+        st.alt = alt;
+        step(s, c, this.altOut);
+      },
+      close: () => {
+        st.alt = null;
+      },
+      adopt: () => this.adopt()
+    };
+    const add = (list) => (t) => {
+      const a = st.alt;
+      if (a && !list(a).includes(t))
+        list(a).push(t);
+    };
+    this.altOut = {
+      tag: add((a) => a.tags),
+      link: add((a) => a.links),
+      embed: add((a) => a.embeds),
+      overflow: () => {
+        if (st.alt)
+          st.alt.unknown = true;
+      },
+      fork: () => {},
+      close: () => {},
+      adopt: () => {}
+    };
+  }
+  push(text) {
+    const st = this.st;
+    let i = 0;
+    if (st.hi && text.length > 0) {
+      const h = st.hi;
+      st.hi = "";
+      const n = text.charCodeAt(0);
+      if (n >= 56320 && n <= 57343) {
+        this.char(h + text[0]);
+        i = 1;
+      } else
+        this.char(h);
+    }
+    for (;i < text.length; i++) {
+      if (st.failed)
+        return;
+      const code = text.charCodeAt(i);
+      if (code >= 55296 && code <= 56319) {
+        if (i + 1 >= text.length) {
+          st.hi = text[i];
+          return;
+        }
+        const n = text.charCodeAt(i + 1);
+        if (n >= 56320 && n <= 57343) {
+          this.char(text.slice(i, i + 2));
+          i++;
+          continue;
+        }
+      }
+      this.char(text[i]);
+    }
+  }
+  finish(final) {
+    const st = this.st;
+    if (!final)
+      return;
+    if (st.hi) {
+      const h = st.hi;
+      st.hi = "";
+      this.char(h);
+    }
+    if (st.failed || st.start)
+      return;
+    if (st.probe) {
+      const p = st.probe;
+      st.probe = null;
+      this.replay("-", p.n);
+      this.replay(" ", p.sp);
+      if (st.failed)
+        return;
+    }
+    if (st.fm) {
+      if (FM_CLOSE.test(st.fm.line))
+        this.closeFm();
+      else
+        st.failed = "frontmatter";
+      return;
+    }
+    this.body(`
+`);
+    if (!st.fence)
+      this.paragraphBreak();
+  }
+  char(c) {
+    const st = this.st;
+    if (st.failed)
+      return;
+    if (c === `
+` && st.cr) {
+      st.cr = false;
+      return;
+    }
+    if (c === "\r") {
+      st.cr = true;
+      c = `
+`;
+    } else
+      st.cr = false;
+    if (st.start) {
+      if (c === "\uFEFF")
+        return;
+      st.start = false;
+      if (c === "-") {
+        st.probe = { n: 1, sp: 0 };
+        return;
+      }
+    }
+    if (st.probe)
+      return this.probeChar(c);
+    if (st.fm)
+      return this.fmChar(c);
+    this.body(c);
+  }
+  replay(c, n) {
+    for (let i = 0;i < n; i++)
+      this.body(c);
+  }
+  probeChar(c) {
+    const st = this.st;
+    const p = st.probe;
+    if (c === "-" && p.n < 3 && p.sp === 0) {
+      p.n++;
+      return;
+    }
+    if (p.n === 3 && (c === " " || c === "\t")) {
+      p.sp++;
+      return;
+    }
+    st.probe = null;
+    if (p.n === 3 && c === `
+`) {
+      st.fm = newFm();
+      return;
+    }
+    this.replay("-", p.n);
+    this.replay(" ", p.sp);
+    this.body(c);
+  }
+  fmChar(c) {
+    const st = this.st;
+    const fm = st.fm;
+    if (c === `
+`) {
+      const line = fm.line;
+      fm.line = "";
+      if (FM_CLOSE.test(line))
+        this.closeFm();
+      else if (!fmLine(fm, line))
+        st.failed = "frontmatter";
+      return;
+    }
+    fm.size += c.length;
+    if (fm.line.length >= FM_LINE_MAX || fm.size > FM_SIZE_MAX) {
+      st.failed = "frontmatter";
+      return;
+    }
+    fm.line += c;
+  }
+  closeFm() {
+    const st = this.st;
+    const fm = st.fm;
+    fmFinish(fm);
+    st.fm = null;
+    st.line = newLine();
+    this.acc.properties = fm.props;
+    fmFacts(fm.props, (t) => this.acc.tag(t), (t) => this.acc.links.add(t));
+  }
+  body(c) {
+    const st = this.st;
+    if (st.fence)
+      return this.fenceChar(c);
+    const L = st.line;
+    if (L.ls) {
+      const m = st.inl.m;
+      if (m !== "text" && m !== "code")
+        L.ls = false;
+      else if (L.run === 0 && (c === " " || c === "\t")) {
+        L.lead++;
+        return;
+      } else if ((c === "`" || c === "~") && (L.run === 0 || c === L.fch)) {
+        L.fch = c;
+        L.run++;
+        return;
+      } else {
+        L.ls = false;
+        if (L.run >= 3 && this.openFence())
+          return this.fenceChar(c);
+        for (let i = 0;i < L.lead; i++)
+          this.inline(" ");
+        for (let i = 0;i < L.run; i++)
+          this.inline(L.fch);
+        if (st.failed)
+          return;
+      }
+    }
+    this.inline(c);
+  }
+  openFence() {
+    const st = this.st;
+    if (st.inl.m === "code") {
+      if (st.alt)
+        this.adopt();
+      else
+        st.inl.m = "text";
+    }
+    const inl = st.inl;
+    if (inl.m !== "text")
+      return false;
+    st.fence = { ch: st.line.fch, len: st.line.run, opening: true, info: "", phase: 0, run: 0 };
+    inl.ws = true;
+    inl.md = 0;
+    return true;
+  }
+  fenceChar(c) {
+    const st = this.st;
+    const f = st.fence;
+    if (f.opening) {
+      if (c === `
+`) {
+        f.opening = false;
+        const word = f.info.trim().split(/\s/)[0].toLowerCase();
+        if (CODE_INFOS.has(word))
+          this.acc.hasCode = true;
+      } else if (f.info.length < 64)
+        f.info += c;
+      return;
+    }
+    if (c === `
+`) {
+      if ((f.phase === 1 || f.phase === 2) && f.run >= f.len) {
+        st.fence = null;
+        st.line = newLine();
+        return;
+      }
+      f.phase = 0;
+      f.run = 0;
+      return;
+    }
+    const ws = c === " " || c === "\t";
+    if (f.phase === 0) {
+      if (ws)
+        return;
+      if (c === f.ch) {
+        f.phase = 1;
+        f.run = 1;
+      } else
+        f.phase = 3;
+    } else if (f.phase === 1) {
+      if (c === f.ch)
+        f.run++;
+      else
+        f.phase = ws ? 2 : 3;
+    } else if (f.phase === 2 && !ws)
+      f.phase = 3;
+  }
+  inline(c) {
+    const st = this.st;
+    const L = st.line;
+    if (c !== `
+` && !isWs(c))
+      L.blank = false;
+    const alt = st.alt;
+    if (alt)
+      step(alt.s, c, this.altOut);
+    step(st.inl, c, this.out);
+    if (c === `
+`) {
+      if (L.blank)
+        this.paragraphBreak();
+      st.line = newLine();
+    }
+  }
+  paragraphBreak() {
+    const st = this.st;
+    const alt = st.alt;
+    if (alt && alt.s.m === "code")
+      resetCode(alt.s);
+    if (st.inl.m === "code") {
+      if (alt)
+        this.adopt();
+      else
+        resetCode(st.inl);
+    }
+  }
+  adopt() {
+    const st = this.st;
+    const a = st.alt;
+    st.alt = null;
+    if (!a)
+      return;
+    a.s.noAlt = false;
+    a.s.noMath = false;
+    st.inl = a.s;
+    for (const t of a.tags)
+      this.acc.tag(t);
+    for (const t of a.links)
+      this.acc.links.add(t);
+    for (const t of a.embeds)
+      this.acc.embeds.add(t);
+    if (a.unknown)
+      st.failed = "unknown";
+  }
+}
+function resetCode(s) {
+  s.m = "text";
+  s.ticks = 0;
+  s.codeLen = 0;
+  s.ws = true;
+}
+
+// ../packages/metadata/src/canvas.ts
+var UNKNOWN = { ok: false, error: { error: "unknown", message: "canvas is not valid JSON" } };
+function canvasFacts(text) {
+  let doc;
+  try {
+    doc = JSON.parse(text);
+  } catch {
+    return UNKNOWN;
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc))
+    return UNKNOWN;
+  const acc = new Acc;
+  const nodes = doc.nodes;
+  if (nodes !== undefined && !Array.isArray(nodes))
+    return UNKNOWN;
+  for (const node of nodes ?? []) {
+    if (!node || typeof node !== "object")
+      continue;
+    const n = node;
+    if (n.type === "file" && typeof n.file === "string" && n.file.trim())
+      acc.embeds.add(n.file.trim());
+    else if (n.type === "text" && typeof n.text === "string") {
+      const st = newState();
+      st.start = false;
+      const run = new MdRun(st, acc);
+      run.push(n.text);
+      run.finish(true);
+      const r = result(st, acc);
+      if (!r.ok)
+        return r;
+    }
+  }
+  return result(newState(), acc);
+}
+
+// ../packages/metadata/src/reader.ts
+function kindOf(path) {
+  const m = /\.([^./\\]+)$/.exec(path.toLowerCase());
+  const ext = m ? m[1] : "";
+  if (ext === "md")
+    return "md";
+  if (ext === "canvas")
+    return "canvas";
+  if (ext === "js")
+    return "js";
+  return "other";
+}
+var EMPTY = (hasCode) => ({
+  ok: true,
+  value: { properties: {}, tags: [], links: [], embeds: [], hasCode }
+});
+function createFactsReader(path, start = START) {
+  const st = structuredClone(start);
+  const kind = kindOf(path);
+  if (kind === "md") {
+    const acc = new Acc;
+    const run = new MdRun(st, acc);
+    return {
+      push: (text) => run.push(text),
+      end: (final = false) => {
+        run.finish(final);
+        return { facts: result(st, acc), endState: structuredClone(st) };
+      }
+    };
+  }
+  if (kind === "canvas") {
+    let parts = st.canvas ? [st.canvas] : [];
+    let size = st.canvas?.length ?? 0;
+    return {
+      push: (text) => {
+        if (st.failed)
+          return;
+        size += text.length;
+        if (size > CANVAS_MAX) {
+          st.failed = "unknown";
+          parts = [];
+          return;
+        }
+        parts.push(text);
+      },
+      end: (final = false) => {
+        if (st.failed) {
+          st.canvas = null;
+          return { facts: result(st, new Acc), endState: structuredClone(st) };
+        }
+        const text = parts.join("");
+        st.canvas = text;
+        st.start = st.start && text === "";
+        let facts = canvasFacts(text);
+        if (!facts.ok && !final)
+          facts = EMPTY(false);
+        return { facts, endState: structuredClone(st) };
+      }
+    };
+  }
+  return {
+    push: () => {},
+    end: () => ({ facts: st.failed ? result(st, new Acc) : EMPTY(kind === "js"), endState: structuredClone(st) })
+  };
+}
+function readFacts(path, text) {
+  const r = createFactsReader(path);
+  r.push(text);
+  return r.end(true).facts;
+}
+
+// ../packages/metadata/src/index.ts
+var TRUE_STRINGS = new Set(["true", "yes", "1"]);
+function isPrivate(properties) {
+  for (const [k, v] of Object.entries(properties)) {
+    if (k.toLowerCase() !== "private")
+      continue;
+    if (v === true || v === 1)
+      return true;
+    if (typeof v === "string" && TRUE_STRINGS.has(v.trim().toLowerCase()))
+      return true;
+  }
+  return false;
+}
+
+// ../packages/paths/src/index.ts
+var TEXT_EXTENSIONS = new Set([
+  "txt",
+  "json",
+  "canvas",
+  "base",
+  "css",
+  "js",
+  "mjs",
+  "cjs",
+  "ts",
+  "yaml",
+  "yml",
+  "csv",
+  "tsv",
+  "xml",
+  "html",
+  "htm",
+  "svg",
+  "toml",
+  "ini",
+  "sh",
+  "py",
+  "tex",
+  "bib",
+  "org",
+  "rst",
+  "log"
+]);
+var DEVICE_FILES = new Set(["workspace.json", "workspace-mobile.json", "workspaces.json"]);
+var PLUGIN_CODE = new Set(["main.js", "manifest.json", "styles.css"]);
+function extensionOf2(path) {
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  const dot = name.lastIndexOf(".");
+  return dot <= 0 ? "" : name.slice(dot + 1).toLowerCase();
+}
+var within = (path, dir) => path === dir || path.startsWith(dir.endsWith("/") ? dir : dir + "/");
+function classifyPath(path, ctx) {
+  const parts = path.split("/");
+  if (parts[0] === ".oxidian")
+    return "device-local";
+  if (parts.some((p) => p === ".git" || p === "node_modules"))
+    return "skipped";
+  if (ctx.gitRepos?.some((dir) => within(path, dir)))
+    return "skipped";
+  if (ctx.exclusions?.some((dir) => within(path, dir)))
+    return "skipped";
+  if (parts[0] === ctx.configDir) {
+    const rest = parts.slice(1);
+    if (rest.length === 1 && DEVICE_FILES.has(rest[0]))
+      return "device";
+    if (rest.length === 1 && rest[0] === "community-plugins.json")
+      return "shared-plugin-code";
+    if (rest.length === 1 && rest[0] === "types.json")
+      return "shared-config";
+    if (rest[0] === "plugins" && rest.length === 3 && PLUGIN_CODE.has(rest[2]))
+      return "shared-plugin-code";
+    if (rest[0] === "themes" || rest[0] === "snippets" && rest.length > 1)
+      return "shared-config";
+    return "personal";
+  }
+  if (parts[0] === ".trash" || parts[0].startsWith(".") && parts.length > 1)
+    return "personal";
+  const ext = extensionOf2(path);
+  if (ext === "md")
+    return "note";
+  if (TEXT_EXTENSIONS.has(ext))
+    return "text";
+  return "binary";
+}
+var syncs = (cls) => cls !== "skipped" && cls !== "device-local" && cls !== "device";
+var adminOnly = (cls) => cls === "shared-plugin-code" || cls === "shared-config";
+var scopeOf = (cls) => cls === "personal" ? "person" : "vault";
+
+// src/http/tokens.ts
+var keys = new Map;
+function hmacKey(secret) {
+  let key = keys.get(secret);
+  if (!key) {
+    key = crypto.subtle.importKey("raw", utf8.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, [
+      "sign",
+      "verify"
+    ]);
+    keys.set(secret, key);
+  }
+  return key;
+}
+var fromB64Url = (s) => fromBase64(s.replace(/-/g, "+").replace(/_/g, "/"));
+async function issueToken(secret, who, kind, ttlMs, now = Date.now()) {
+  const payload = { v: who.vault, p: who.person, d: who.device, k: kind, exp: now + ttlMs };
+  const body = toBase64Url(utf8.encode(JSON.stringify(payload)));
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", await hmacKey(secret), utf8.encode(body)));
+  return `${body}.${toBase64Url(sig)}`;
+}
+async function verifyToken(secret, token, kind, vault, now = Date.now()) {
+  const [body, sig] = token.split(".");
+  if (!body || !sig)
+    return null;
+  try {
+    const ok = await crypto.subtle.verify("HMAC", await hmacKey(secret), fromB64Url(sig), utf8.encode(body));
+    if (!ok)
+      return null;
+    const payload = JSON.parse(utf8.decode(fromB64Url(body)));
+    if (payload.k !== kind || payload.v !== vault || payload.exp < now)
+      return null;
+    return { vault: payload.v, person: payload.p, device: payload.d };
+  } catch {
+    return null;
+  }
+}
+
+// src/http/claim.ts
+var CLAIM_WINDOW_MS = 60 * 60000;
+
+class ServerSetup {
+  store;
+  now;
+  cached = null;
+  constructor(store, now = Date.now) {
+    this.store = store;
+    this.now = now;
+  }
+  async state() {
+    if (this.cached?.claimed)
+      return this.cached;
+    const stored = await this.store.get();
+    if (stored)
+      return this.cached = JSON.parse(stored.value);
+    const fresh = { firstSeen: this.now(), secret: randomId(32), claimCode: randomId(18), claimed: false };
+    await this.store.putIf(JSON.stringify(fresh), null);
+    const again = await this.store.get();
+    return this.cached = again ? JSON.parse(again.value) : fresh;
+  }
+  async secret() {
+    return (await this.state()).secret;
+  }
+  async claimOpen() {
+    const s = await this.state();
+    return !s.claimed && this.now() - s.firstSeen < CLAIM_WINDOW_MS;
+  }
+  async claim(code) {
+    const stored = await this.store.get();
+    if (!stored)
+      return false;
+    const s = JSON.parse(stored.value);
+    if (s.claimed || this.now() - s.firstSeen >= CLAIM_WINDOW_MS || !code || !timingSafeEqual(code, s.claimCode))
+      return false;
+    const next = { ...s, claimed: true, claimCode: "" };
+    if (!await this.store.putIf(JSON.stringify(next), stored.etag))
+      return false;
+    this.cached = next;
+    return true;
+  }
+}
+function timingSafeEqual(a, b) {
+  if (a.length !== b.length)
+    return false;
+  let diff = 0;
+  for (let i = 0;i < a.length; i++)
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+var escape2 = (s) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+function setupPage(origin, state, open) {
+  const link = `obsidian://oxidian-setup?${new URLSearchParams({ server: origin, code: state.claimCode })}`;
+  const body = state.claimed ? `<p>This server is set up. To add a device or a person, use an invite from <b>Oxidian → Settings → Sync</b>.</p>` : open ? `<p>Your Oxidian sync server is running. Finish in Obsidian on the device you'll use most:</p>
+			<p><a class="button" href="${escape2(link)}">Open in Obsidian</a></p>
+			<p class="small">Nothing happens? In Obsidian, open <b>Settings → Oxidian → Sync → Set up a new vault</b> and paste:<br><code>${escape2(link)}</code></p>
+			<p class="small">Whoever uses this first becomes the server's first admin. It works once, within an hour of the server first starting.</p>` : `<p>The hour for setting this server up has passed, and nobody claimed it.</p>
+			<p class="small">Delete the Worker and deploy again, or add a <code>SETUP_KEY</code> secret in Cloudflare and use it in Oxidian's settings.</p>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Oxidian sync</title><style>
+body{font:16px/1.5 system-ui,sans-serif;max-width:34rem;margin:4rem auto;padding:0 1rem;color:#222}
+h1{font-size:1.6rem}.button{display:inline-block;background:#7c3aed;color:#fff;padding:.8rem 1.4rem;border-radius:.6rem;text-decoration:none;font-weight:600}
+.small{font-size:.9rem;color:#555}code{word-break:break-all;background:#f3f0ff;padding:.1rem .3rem;border-radius:.3rem}
+@media (prefers-color-scheme:dark){body{background:#1e1e1e;color:#ddd}.small{color:#aaa}code{background:#2d2640}}
+</style></head><body><h1>Oxidian sync</h1>${body}</body></html>`;
+}
+
+// src/version.ts
+var SERVER_VERSION = "0.1.0";
+
+// src/http/router.ts
+var json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json", "x-oxidian-protocol": String(PROTOCOL_VERSION) } });
+var fail = (code) => json({ error: code }, statusFor(code));
+var ROUTE = /^\/api\/vaults\/([A-Za-z0-9-][A-Za-z0-9_-]{0,63})\/(.+)$/;
+async function handle(request, platform) {
+  if (request.method === "OPTIONS")
+    return new Response(null, { status: 204, headers: CORS });
+  let response;
+  try {
+    response = await route(request, platform);
+  } catch (e) {
+    if (e instanceof SyncError)
+      response = fail(e.code);
+    else {
+      console.error(e);
+      response = fail("bad-request");
+    }
+  }
+  if (!response || response.status === 101)
+    return response;
+  for (const [k, v] of Object.entries(CORS))
+    response.headers.set(k, v);
+  return response;
+}
+var CORS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET,POST,PUT,OPTIONS",
+  "access-control-allow-headers": "authorization,content-type,x-oxidian-protocol"
+};
+async function route(request, platform) {
+  const url = new URL(request.url);
+  if (url.pathname === "/api/health")
+    return json({ ok: true, protocol: PROTOCOL_VERSION, version: SERVER_VERSION });
+  if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/setup")) {
+    const state = await platform.setup.state();
+    return new Response(setupPage(url.origin, state, await platform.setup.claimOpen()), {
+      headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }
+    });
+  }
+  const secret = platform.secret || await platform.setup.secret();
+  const m = ROUTE.exec(url.pathname);
+  if (!m)
+    return fail("not-found");
+  const [, vaultId, rest] = m;
+  const vault = platform.vault(vaultId);
+  const client = request.headers.get("x-oxidian-protocol");
+  if (client && Number(client) !== PROTOCOL_VERSION)
+    return fail("outdated-client");
+  const method = request.method;
+  const call = async (name, ...args) => {
+    const reply = await vault.call(name, args);
+    if (!reply.ok)
+      throw new SyncError(reply.code);
+    return reply.value;
+  };
+  const body = async (schema) => {
+    const value = parse(schema, await request.json().catch(() => null));
+    if (!value)
+      throw new SyncError("bad-request");
+    return value;
+  };
+  if (method === "POST" && rest === "setup") {
+    const req = await body(SetupRequest);
+    const byKey = !!platform.setupKey && !!req.setupKey && timingSafeEqual(req.setupKey, platform.setupKey);
+    if (!byKey && !(req.claimCode && await platform.setup.claim(req.claimCode)))
+      return fail("forbidden");
+    const joined = await call("setup", req.personName, req.deviceName, req.publicKey);
+    await platform.vaults.add(vaultId);
+    return json(joined);
+  }
+  if (!await platform.vaults.has(vaultId))
+    return fail("not-found");
+  if (method === "POST" && rest === "claim") {
+    const req = await body(ClaimRequest);
+    return json(await call("claim", req.code, req.personName, req.deviceName, req.publicKey));
+  }
+  if (method === "POST" && rest === "session") {
+    const req = await body(SessionRequest);
+    if (Math.abs(Date.now() - req.at) > LIMITS.clockSkewMs)
+      return fail("unauthorized");
+    const key = await call("deviceKey", req.deviceId);
+    if (!key)
+      return fail("unauthorized");
+    const ok = await verifyEd25519(key.publicKey, sessionChallenge(vaultId, req.deviceId, req.at), req.signature);
+    if (!ok)
+      return fail("unauthorized");
+    const who = { vault: vaultId, person: key.personId, device: req.deviceId };
+    return json({ token: await issueToken(secret, who, "s", LIMITS.sessionMs), expires: Date.now() + LIMITS.sessionMs, ...who });
+  }
+  if (method === "GET" && rest === "socket") {
+    const who = await verifyToken(secret, url.searchParams.get("ticket") ?? "", "t", vaultId);
+    if (!who)
+      return fail("unauthorized");
+    if (request.headers.get("upgrade")?.toLowerCase() !== "websocket")
+      return fail("bad-request");
+    return platform.upgrade(request, vaultId, who);
+  }
+  const auth = request.headers.get("authorization") ?? "";
+  const p = auth.startsWith("Bearer ") ? await verifyToken(secret, auth.slice(7), "s", vaultId) : null;
+  if (!p)
+    return fail("unauthorized");
+  if (method === "POST" && rest === "ticket") {
+    await call("listPeople", p);
+    return json({ ticket: await issueToken(secret, p, "t", LIMITS.ticketMs) });
+  }
+  if (method === "POST" && rest === "invites") {
+    const req = await body(InviteRequest);
+    return json({ code: await call("invite", p, req.kind, req.admin) });
+  }
+  if (method === "GET" && rest === "people")
+    return json(await call("listPeople", p));
+  if (method === "POST" && rest === "people/remove") {
+    const req = await body(RemovePersonRequest);
+    await call("removePerson", p, req.personId);
+    return json({ ok: true });
+  }
+  if (method === "POST" && rest === "devices/revoke") {
+    const req = await body(RevokeDeviceRequest);
+    await call("revokeDevice", p, req.deviceId);
+    return json({ ok: true });
+  }
+  if (method === "POST" && rest === "chunks/missing") {
+    const req = await body(MissingRequest);
+    return json({ missing: await call("missing", p, req.hashes) });
+  }
+  const chunk = /^chunks\/([0-9a-f]{64})$/.exec(rest);
+  if (chunk && method === "PUT")
+    return putChunk(request, platform, vaultId, chunk[1], p, call);
+  if (chunk && method === "GET") {
+    if (!await call("canReadChunk", p, chunk[1]))
+      return fail("not-found");
+    const data = await platform.blobs.get(`${vaultId}/${chunk[1]}`);
+    if (!data)
+      return fail("not-found");
+    return new Response(data, { headers: { "content-type": "application/octet-stream" } });
+  }
+  if (method === "POST" && rest === "commit") {
+    const req = await body(CommitRequest);
+    for (const op of req.ops)
+      if (op.op === "put" && await contentHash(op.chunks) !== op.hash)
+        return fail("bad-hash");
+    const facts = await Promise.all(req.ops.map((op) => wholeFileFacts(platform, vaultId, op)));
+    return json({ results: await call("commit", p, req.ops, facts) });
+  }
+  if (method === "GET" && rest === "changes") {
+    const since = Number(url.searchParams.get("since") ?? 0);
+    if (!Number.isInteger(since) || since < 0)
+      return fail("bad-request");
+    return json(await call("changes", p, since));
+  }
+  if (method === "GET" && rest === "snapshot")
+    return json(await call("snapshot", p));
+  if (method === "GET" && rest === "rules")
+    return json({ rules: await call("rules", p) });
+  if (method === "POST" && rest === "rules") {
+    const req = await body(RulesRequest);
+    await call("setRules", p, req.rules);
+    return json({ ok: true });
+  }
+  const release = /^files\/([A-Za-z0-9_-]+)\/release$/.exec(rest);
+  if (release && method === "POST") {
+    await call("release", p, release[1]);
+    return json({ ok: true });
+  }
+  const file = /^files\/([A-Za-z0-9_-]+)$/.exec(rest);
+  if (file && method === "GET")
+    return json(await call("file", p, file[1]));
+  const note = /^notes\/([A-Za-z0-9_-]+)$/.exec(rest);
+  if (note && method === "GET")
+    return json(await call("noteState", p, note[1], url.searchParams.get("sv") ?? ""));
+  if (note && method === "POST") {
+    const req = await body(NoteUpdateRequest);
+    await call("noteUpdate", p, note[1], req.update);
+    return json({ ok: true });
+  }
+  return fail("not-found");
+}
+async function putChunk(request, platform, vaultId, hash, p, call) {
+  const length = Number(request.headers.get("content-length") ?? NaN);
+  if (length > LIMITS.chunkMax)
+    return fail("too-large");
+  const bytes = new Uint8Array(await request.arrayBuffer());
+  if (bytes.length > LIMITS.chunkMax)
+    return fail("too-large");
+  if (await sha256(bytes) !== hash)
+    return fail("bad-hash");
+  const missing = await call("missing", p, [hash]);
+  if (missing.length) {
+    await platform.blobs.put(`${vaultId}/${hash}`, bytes);
+    await call("chunkPresent", p, hash, bytes.length);
+  }
+  return json({ ok: true });
+}
+async function wholeFileFacts(platform, vaultId, op) {
+  if (op.op !== "put" || classifyPath(op.path, { configDir: ".obsidian" }) !== "note")
+    return null;
+  const reader = createFactsReader(op.path);
+  const decoder = new TextDecoder;
+  for (const chunk of op.chunks) {
+    const data = await platform.blobs.get(`${vaultId}/${chunk.hash}`);
+    if (!data)
+      return { private: true, facts: JSON.stringify({ error: "missing" }) };
+    if (data instanceof Uint8Array)
+      reader.push(decoder.decode(data, { stream: true }));
+    else
+      for await (const piece of data)
+        reader.push(decoder.decode(piece, { stream: true }));
+  }
+  reader.push(decoder.decode());
+  const { facts } = reader.end(true);
+  if (!facts.ok)
+    return { private: true, facts: JSON.stringify({ error: facts.error.error }) };
+  return { private: isPrivate(facts.value.properties), facts: JSON.stringify(facts.value) };
+}
+
+// src/worker/fetch.ts
+var setupCache = null;
+function serverSetup(env) {
+  setupCache ??= new ServerSetup({
+    async get() {
+      const obj = await env.CHUNKS.get("_server/state.json");
+      return obj ? { value: await obj.text(), etag: obj.etag } : null;
+    },
+    async putIf(value, etag) {
+      if (etag === null) {
+        if (await env.CHUNKS.head("_server/state.json"))
+          return false;
+        await env.CHUNKS.put("_server/state.json", value);
+        return true;
+      }
+      return await env.CHUNKS.put("_server/state.json", value, { onlyIf: { etagMatches: etag } }) !== null;
+    }
+  });
+  return setupCache;
+}
+function platform(env) {
+  return {
+    vault: (id) => {
+      const stub = env.VAULT.getByName(id);
+      return { call: (method, args) => stub.call(method, args) };
+    },
+    blobs: {
+      async put(key, bytes) {
+        await env.CHUNKS.put(key, bytes);
+      },
+      async get(key) {
+        const obj = await env.CHUNKS.get(key);
+        return obj ? new Uint8Array(await obj.arrayBuffer()) : null;
+      }
+    },
+    vaults: {
+      has: async (id) => await env.CHUNKS.head(`_vaults/${id}`) !== null,
+      add: async (id) => void await env.CHUNKS.put(`_vaults/${id}`, "1")
+    },
+    setup: serverSetup(env),
+    secret: env.SESSION_SECRET || undefined,
+    setupKey: env.SETUP_KEY,
+    upgrade(request, vaultId, principal) {
+      const url = new URL("https://vault.internal/socket");
+      url.searchParams.set("principal", JSON.stringify(principal));
+      return env.VAULT.getByName(vaultId).fetch(new Request(url, { headers: { upgrade: "websocket" } }));
+    }
+  };
+}
+async function fetch(event) {
+  return handle(event.request, platform(event.env));
+}
+
+// src/worker/do.vault.ts
+import { DurableObject } from "cloudflare:workers";
+
+// src/core/rpc.ts
+var RPC_METHODS = [
+  "setup",
+  "claim",
+  "deviceKey",
+  "invite",
+  "listPeople",
+  "revokeDevice",
+  "removePerson",
+  "missing",
+  "chunkPresent",
+  "canReadChunk",
+  "commit",
+  "changes",
+  "snapshot",
+  "file",
+  "noteState",
+  "noteUpdate",
+  "rules",
+  "setRules",
+  "release"
+];
+function callCore(core, method, args) {
+  if (!RPC_METHODS.includes(method))
+    return { ok: false, code: "bad-request" };
+  try {
+    core.tick();
+    const fn = core[method];
+    return { ok: true, value: fn.apply(core, args) ?? null };
+  } catch (e) {
+    if (e instanceof SyncError)
+      return { ok: false, code: e.code };
+    if (e instanceof Error && isErrorCode(e.message))
+      return { ok: false, code: e.message };
+    console.error("vault call failed", method, e);
+    return { ok: false, code: "bad-request" };
+  }
+}
+
+// src/core/access.ts
+function levelFor(reader, file, configDir, stored) {
+  if (file.scope === "person")
+    return file.owner === reader.person ? "edit" : "hidden";
+  if (file.owner === reader.person)
+    return "edit";
+  const level = stored ?? "hidden";
+  if (level === "edit" && adminOnly(classifyPath(file.path, { configDir })) && !reader.admin)
+    return "read";
+  return level;
+}
+function mayWritePath(reader, path, configDir) {
+  return reader.admin || !adminOnly(classifyPath(path, { configDir }));
+}
+
+// src/core/rows.ts
+var pathKey = (path, scope, owner) => (scope === "person" ? `${owner}\x00${path}` : `\x00${path}`).toLowerCase();
+function getFile(sql, fileId) {
+  return sql.all("SELECT * FROM files WHERE file_id = ?", fileId)[0] ?? null;
+}
+function chunksOf(sql, fileId, version) {
+  return sql.all("SELECT hash, size FROM file_chunks WHERE file_id = ? AND version = ? ORDER BY ord", fileId, version);
+}
+function toMeta(sql, row, level) {
+  const meta = {
+    fileId: row.file_id,
+    path: row.path,
+    kind: row.kind,
+    scope: row.scope,
+    owner: row.owner,
+    version: row.version,
+    hash: row.hash,
+    size: row.size,
+    mtime: row.mtime,
+    deleted: !!row.deleted,
+    level
+  };
+  if (row.kind === "blob" && !row.deleted)
+    meta.chunks = chunksOf(sql, row.file_id, row.version);
+  return meta;
+}
+
+// src/core/files.ts
+class Files {
+  sql;
+  configDir;
+  now;
+  sharing;
+  constructor(sql, configDir, now) {
+    this.sql = sql;
+    this.configDir = configDir;
+    this.now = now;
+  }
+  head() {
+    return this.sql.all("SELECT MAX(seq) AS seq FROM log")[0]?.seq ?? 0;
+  }
+  missing(hashes) {
+    const present = new Set;
+    for (let i = 0;i < hashes.length; i += 90) {
+      const batch = hashes.slice(i, i + 90);
+      for (const r of this.sql.all(`SELECT hash FROM chunks WHERE hash IN (${batch.map(() => "?").join(",")})`, ...batch))
+        present.add(r.hash);
+    }
+    return [...new Set(hashes)].filter((h) => !present.has(h));
+  }
+  chunkPresent(hash, size) {
+    this.sql.run("INSERT OR IGNORE INTO chunks (hash, size, created) VALUES (?, ?, ?)", hash, size, this.now());
+  }
+  canReadChunk(reader, hash) {
+    const rows = this.sql.all(`SELECT f.* FROM file_chunks fc JOIN files f ON f.file_id = fc.file_id AND f.version = fc.version
+			 WHERE fc.hash = ? AND f.deleted = 0 LIMIT 50`, hash);
+    return rows.some((row) => this.sharing.level(reader, row) !== "hidden");
+  }
+  file(reader, fileId) {
+    const row = getFile(this.sql, fileId);
+    const level = row ? this.sharing.level(reader, row) : "hidden";
+    if (!row || level === "hidden")
+      throw new SyncError("not-found");
+    return toMeta(this.sql, row, level);
+  }
+  commit(reader, ops, notes, facts = []) {
+    return ops.map((op, i) => {
+      try {
+        return this.sql.tx(() => this.apply(reader, op, notes, facts[i] ?? null));
+      } catch (e) {
+        if (e instanceof SyncError)
+          return { ok: false, code: e.code, current: e.detail };
+        throw e;
+      }
+    });
+  }
+  changes(reader, since) {
+    const rows = this.sql.all("SELECT seq, file_id, action, path, from_path, person FROM log WHERE seq > ? AND (person IS NULL OR person = ?) ORDER BY seq LIMIT ?", since, reader.person, LIMITS.changesPage);
+    const entries = [];
+    for (const r of rows) {
+      if (r.action === "hidden") {
+        entries.push({ seq: r.seq, action: "hidden", fileId: r.file_id, path: r.path });
+        continue;
+      }
+      const row = getFile(this.sql, r.file_id);
+      if (!row)
+        continue;
+      const level = this.sharing.level(reader, row);
+      if (level === "hidden")
+        continue;
+      const file = toMeta(this.sql, row, level);
+      if (r.action === "rename")
+        entries.push({ seq: r.seq, action: "rename", file, from: r.from_path ?? "" });
+      else
+        entries.push({ seq: r.seq, action: r.action, file });
+    }
+    const more = rows.length === LIMITS.changesPage;
+    return { entries, next: more ? rows[rows.length - 1].seq : Math.max(since, this.head()), more };
+  }
+  snapshot(reader) {
+    const head = this.head();
+    const files = this.sql.all("SELECT * FROM files WHERE deleted = 0").map((row) => ({ row, level: this.sharing.level(reader, row) })).filter((x) => x.level !== "hidden").map((x) => toMeta(this.sql, x.row, x.level));
+    return { files, head };
+  }
+  log(fileId, action, path, from = null, person = null) {
+    if (action === "note")
+      this.sql.run("DELETE FROM log WHERE file_id = ? AND action = 'note'", fileId);
+    this.sql.run("INSERT INTO log (file_id, action, path, from_path, person, at) VALUES (?, ?, ?, ?, ?, ?)", fileId, action, path, from, person, this.now());
+  }
+  apply(reader, op, notes, facts) {
+    switch (op.op) {
+      case "put":
+        return this.put(reader, op, facts);
+      case "note":
+        return this.createNote(reader, op, notes);
+      case "delete":
+        return this.remove(reader, op);
+      case "rename":
+        return this.rename(reader, op);
+    }
+  }
+  classify(reader, path) {
+    const cls = classifyPath(path, { configDir: this.configDir });
+    if (!syncs(cls))
+      throw new SyncError("bad-request");
+    if (!mayWritePath(reader, path, this.configDir))
+      throw new SyncError("forbidden");
+    return cls;
+  }
+  taken(reader, key) {
+    const row = this.sql.all("SELECT * FROM files WHERE path_key = ? AND deleted = 0", key)[0];
+    if (!row)
+      return;
+    const level = this.sharing.level(reader, row);
+    throw new SyncError("path-taken", undefined, level === "hidden" ? undefined : toMeta(this.sql, row, level));
+  }
+  editable(reader, fileId, base) {
+    const row = getFile(this.sql, fileId);
+    if (!row)
+      throw new SyncError("not-found");
+    const level = this.sharing.level(reader, row);
+    if (level === "hidden")
+      throw new SyncError("not-found");
+    if (level !== "edit")
+      throw new SyncError("forbidden");
+    if (row.deleted || row.version !== base)
+      throw new SyncError("conflict", undefined, toMeta(this.sql, row, level));
+    return row;
+  }
+  put(reader, op, facts) {
+    const cls = this.classify(reader, op.path);
+    if (cls === "note" && !facts)
+      throw new SyncError("bad-request");
+    if (this.missing(op.chunks.map((c) => c.hash)).length)
+      throw new SyncError("missing-chunks");
+    if (op.chunks.reduce((n, c) => n + c.size, 0) !== op.size)
+      throw new SyncError("bad-request");
+    const scope = scopeOf(cls);
+    let fileId;
+    let version;
+    if (!op.fileId) {
+      if (op.base !== null)
+        throw new SyncError("bad-request");
+      const key = pathKey(op.path, scope, reader.person);
+      this.taken(reader, key);
+      fileId = randomId(12);
+      version = 1;
+      this.sql.run("INSERT INTO files (file_id, path, scope, owner, kind, version, hash, size, mtime, path_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", fileId, op.path, scope, reader.person, "blob", version, op.hash, op.size, op.mtime, key);
+      if (facts)
+        this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", facts.facts, fileId);
+      this.sharing.recompute(fileId, reader.person, true);
+      if (facts)
+        this.sharing.setEmbeds(fileId, embedsOf(facts.facts));
+      else
+        this.sharing.recompute(fileId, reader.person);
+    } else {
+      const row = this.editable(reader, op.fileId, op.base ?? -1);
+      if (row.kind !== "blob" || row.path !== op.path)
+        throw new SyncError("bad-request");
+      fileId = row.file_id;
+      version = row.version + 1;
+      this.sql.run("UPDATE files SET version = ?, hash = ?, size = ?, mtime = ? WHERE file_id = ?", version, op.hash, op.size, op.mtime, fileId);
+      if (facts) {
+        this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", facts.facts, fileId);
+        this.sharing.recompute(fileId, reader.person);
+        this.sharing.setEmbeds(fileId, embedsOf(facts.facts));
+      }
+    }
+    op.chunks.forEach((c, ord) => this.sql.run("INSERT INTO file_chunks (file_id, version, ord, hash, size) VALUES (?, ?, ?, ?, ?)", fileId, version, ord, c.hash, c.size));
+    this.log(fileId, "put", op.path);
+    return { ok: true, fileId, version };
+  }
+  createNote(reader, op, notes) {
+    const cls = this.classify(reader, op.path);
+    if (cls !== "note")
+      throw new SyncError("bad-request");
+    const scope = scopeOf(cls);
+    const key = pathKey(op.path, scope, reader.person);
+    this.taken(reader, key);
+    const fileId = randomId(12);
+    this.sql.run("INSERT INTO files (file_id, path, scope, owner, kind, version, mtime, path_key) VALUES (?, ?, ?, ?, ?, 1, ?, ?)", fileId, op.path, scope, reader.person, "note", op.mtime, key);
+    const facts = notes.create(fileId, fromBase64(op.update), op.path);
+    this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", facts.facts, fileId);
+    this.log(fileId, "note", op.path);
+    this.sharing.recompute(fileId, reader.person, true);
+    this.sharing.setEmbeds(fileId, embedsOf(facts.facts));
+    return { ok: true, fileId, version: 1 };
+  }
+  remove(reader, op) {
+    const row = this.editable(reader, op.fileId, op.base);
+    this.sql.run("UPDATE files SET deleted = 1, version = version + 1 WHERE file_id = ?", row.file_id);
+    this.log(row.file_id, "delete", row.path);
+    if (row.kind === "note" || row.path.toLowerCase().endsWith(".md"))
+      this.sharing.setEmbeds(row.file_id, []);
+    return { ok: true, fileId: row.file_id, version: row.version + 1 };
+  }
+  rename(reader, op) {
+    const row = this.editable(reader, op.fileId, op.base);
+    const cls = this.classify(reader, op.to);
+    if (scopeOf(cls) !== row.scope || row.kind === "note" && cls !== "note")
+      throw new SyncError("bad-request");
+    if (!mayWritePath(reader, row.path, this.configDir))
+      throw new SyncError("forbidden");
+    const key = pathKey(op.to, row.scope, row.owner);
+    if (key !== row.path_key)
+      this.taken(reader, key);
+    this.sql.run("UPDATE files SET path = ?, path_key = ?, version = version + 1 WHERE file_id = ?", op.to, key, row.file_id);
+    this.log(row.file_id, "rename", op.to, row.path);
+    this.sharing.recompute(row.file_id, reader.person);
+    return { ok: true, fileId: row.file_id, version: row.version + 1 };
+  }
+}
+function embedsOf(facts) {
+  try {
+    const parsed = JSON.parse(facts);
+    return Array.isArray(parsed.embeds) ? parsed.embeds.filter((e) => typeof e === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/map.js
+var create = () => new Map;
+var copy = (m) => {
+  const r = create();
+  m.forEach((v, k) => {
+    r.set(k, v);
+  });
+  return r;
+};
+var setIfUndefined = (map, key, createT) => {
+  let set = map.get(key);
+  if (set === undefined) {
+    map.set(key, set = createT());
+  }
+  return set;
+};
+var map = (m, f) => {
+  const res = [];
+  for (const [key, value] of m) {
+    res.push(f(value, key));
+  }
+  return res;
+};
+var any = (m, f) => {
+  for (const [key, value] of m) {
+    if (f(value, key)) {
+      return true;
+    }
+  }
+  return false;
+};
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/set.js
+var create2 = () => new Set;
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/array.js
+var last = (arr) => arr[arr.length - 1];
+var appendTo = (dest, src) => {
+  for (let i = 0;i < src.length; i++) {
+    dest.push(src[i]);
+  }
+};
+var from = Array.from;
+var every = (arr, f) => {
+  for (let i = 0;i < arr.length; i++) {
+    if (!f(arr[i], i, arr)) {
+      return false;
+    }
+  }
+  return true;
+};
+var some = (arr, f) => {
+  for (let i = 0;i < arr.length; i++) {
+    if (f(arr[i], i, arr)) {
+      return true;
+    }
+  }
+  return false;
+};
+var unfold = (len, f) => {
+  const array = new Array(len);
+  for (let i = 0;i < len; i++) {
+    array[i] = f(i, array);
+  }
+  return array;
+};
+var isArray = Array.isArray;
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/observable.js
+class ObservableV2 {
+  constructor() {
+    this._observers = create();
+  }
+  on(name, f) {
+    setIfUndefined(this._observers, name, create2).add(f);
+    return f;
+  }
+  once(name, f) {
+    const _f = (...args) => {
+      this.off(name, _f);
+      f(...args);
+    };
+    this.on(name, _f);
+  }
+  off(name, f) {
+    const observers = this._observers.get(name);
+    if (observers !== undefined) {
+      observers.delete(f);
+      if (observers.size === 0) {
+        this._observers.delete(name);
+      }
+    }
+  }
+  emit(name, args) {
+    return from((this._observers.get(name) || create()).values()).forEach((f) => f(...args));
+  }
+  destroy() {
+    this._observers = create();
+  }
+}
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/math.js
+var floor = Math.floor;
+var abs = Math.abs;
+var min = (a, b) => a < b ? a : b;
+var max = (a, b) => a > b ? a : b;
+var isNegativeZero = (n) => n !== 0 ? n < 0 : 1 / n < 0;
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/binary.js
+var BIT1 = 1;
+var BIT2 = 2;
+var BIT3 = 4;
+var BIT4 = 8;
+var BIT6 = 32;
+var BIT7 = 64;
+var BIT8 = 128;
+var BIT18 = 1 << 17;
+var BIT19 = 1 << 18;
+var BIT20 = 1 << 19;
+var BIT21 = 1 << 20;
+var BIT22 = 1 << 21;
+var BIT23 = 1 << 22;
+var BIT24 = 1 << 23;
+var BIT25 = 1 << 24;
+var BIT26 = 1 << 25;
+var BIT27 = 1 << 26;
+var BIT28 = 1 << 27;
+var BIT29 = 1 << 28;
+var BIT30 = 1 << 29;
+var BIT31 = 1 << 30;
+var BIT32 = 1 << 31;
+var BITS5 = 31;
+var BITS6 = 63;
+var BITS7 = 127;
+var BITS17 = BIT18 - 1;
+var BITS18 = BIT19 - 1;
+var BITS19 = BIT20 - 1;
+var BITS20 = BIT21 - 1;
+var BITS21 = BIT22 - 1;
+var BITS22 = BIT23 - 1;
+var BITS23 = BIT24 - 1;
+var BITS24 = BIT25 - 1;
+var BITS25 = BIT26 - 1;
+var BITS26 = BIT27 - 1;
+var BITS27 = BIT28 - 1;
+var BITS28 = BIT29 - 1;
+var BITS29 = BIT30 - 1;
+var BITS30 = BIT31 - 1;
+var BITS31 = 2147483647;
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/number.js
+var MAX_SAFE_INTEGER = Number.MAX_SAFE_INTEGER;
+var MIN_SAFE_INTEGER = Number.MIN_SAFE_INTEGER;
+var LOWEST_INT32 = 1 << 31;
+var isInteger = Number.isInteger || ((num) => typeof num === "number" && isFinite(num) && floor(num) === num);
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/string.js
+var fromCharCode = String.fromCharCode;
+var fromCodePoint = String.fromCodePoint;
+var MAX_UTF16_CHARACTER = fromCharCode(65535);
+var toLowerCase = (s) => s.toLowerCase();
+var trimLeftRegex = /^\s*/g;
+var trimLeft = (s) => s.replace(trimLeftRegex, "");
+var fromCamelCaseRegex = /([A-Z])/g;
+var fromCamelCase = (s, separator) => trimLeft(s.replace(fromCamelCaseRegex, (match) => `${separator}${toLowerCase(match)}`));
+var _encodeUtf8Polyfill = (str) => {
+  const encodedString = unescape(encodeURIComponent(str));
+  const len = encodedString.length;
+  const buf = new Uint8Array(len);
+  for (let i = 0;i < len; i++) {
+    buf[i] = encodedString.codePointAt(i);
+  }
+  return buf;
+};
+var utf8TextEncoder = typeof TextEncoder !== "undefined" ? new TextEncoder : null;
+var _encodeUtf8Native = (str) => utf8TextEncoder.encode(str);
+var encodeUtf8 = utf8TextEncoder ? _encodeUtf8Native : _encodeUtf8Polyfill;
+var utf8TextDecoder = typeof TextDecoder === "undefined" ? null : new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+if (utf8TextDecoder && utf8TextDecoder.decode(new Uint8Array).length === 1) {
+  utf8TextDecoder = null;
+}
+var repeat = (source, n) => unfold(n, () => source).join("");
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/encoding.js
+class Encoder {
+  constructor() {
+    this.cpos = 0;
+    this.cbuf = new Uint8Array(100);
+    this.bufs = [];
+  }
+}
+var createEncoder = () => new Encoder;
+var length = (encoder) => {
+  let len = encoder.cpos;
+  for (let i = 0;i < encoder.bufs.length; i++) {
+    len += encoder.bufs[i].length;
+  }
+  return len;
+};
+var toUint8Array = (encoder) => {
+  const uint8arr = new Uint8Array(length(encoder));
+  let curPos = 0;
+  for (let i = 0;i < encoder.bufs.length; i++) {
+    const d = encoder.bufs[i];
+    uint8arr.set(d, curPos);
+    curPos += d.length;
+  }
+  uint8arr.set(new Uint8Array(encoder.cbuf.buffer, 0, encoder.cpos), curPos);
+  return uint8arr;
+};
+var verifyLen = (encoder, len) => {
+  const bufferLen = encoder.cbuf.length;
+  if (bufferLen - encoder.cpos < len) {
+    encoder.bufs.push(new Uint8Array(encoder.cbuf.buffer, 0, encoder.cpos));
+    encoder.cbuf = new Uint8Array(max(bufferLen, len) * 2);
+    encoder.cpos = 0;
+  }
+};
+var write = (encoder, num) => {
+  const bufferLen = encoder.cbuf.length;
+  if (encoder.cpos === bufferLen) {
+    encoder.bufs.push(encoder.cbuf);
+    encoder.cbuf = new Uint8Array(bufferLen * 2);
+    encoder.cpos = 0;
+  }
+  encoder.cbuf[encoder.cpos++] = num;
+};
+var writeUint8 = write;
+var writeVarUint = (encoder, num) => {
+  while (num > BITS7) {
+    write(encoder, BIT8 | BITS7 & num);
+    num = floor(num / 128);
+  }
+  write(encoder, BITS7 & num);
+};
+var writeVarInt = (encoder, num) => {
+  const isNegative = isNegativeZero(num);
+  if (isNegative) {
+    num = -num;
+  }
+  write(encoder, (num > BITS6 ? BIT8 : 0) | (isNegative ? BIT7 : 0) | BITS6 & num);
+  num = floor(num / 64);
+  while (num > 0) {
+    write(encoder, (num > BITS7 ? BIT8 : 0) | BITS7 & num);
+    num = floor(num / 128);
+  }
+};
+var _strBuffer = new Uint8Array(30000);
+var _maxStrBSize = _strBuffer.length / 3;
+var _writeVarStringNative = (encoder, str) => {
+  if (str.length < _maxStrBSize) {
+    const written = utf8TextEncoder.encodeInto(str, _strBuffer).written || 0;
+    writeVarUint(encoder, written);
+    for (let i = 0;i < written; i++) {
+      write(encoder, _strBuffer[i]);
+    }
+  } else {
+    writeVarUint8Array(encoder, encodeUtf8(str));
+  }
+};
+var _writeVarStringPolyfill = (encoder, str) => {
+  const encodedString = unescape(encodeURIComponent(str));
+  const len = encodedString.length;
+  writeVarUint(encoder, len);
+  for (let i = 0;i < len; i++) {
+    write(encoder, encodedString.codePointAt(i));
+  }
+};
+var writeVarString = utf8TextEncoder && utf8TextEncoder.encodeInto ? _writeVarStringNative : _writeVarStringPolyfill;
+var writeUint8Array = (encoder, uint8Array) => {
+  const bufferLen = encoder.cbuf.length;
+  const cpos = encoder.cpos;
+  const leftCopyLen = min(bufferLen - cpos, uint8Array.length);
+  const rightCopyLen = uint8Array.length - leftCopyLen;
+  encoder.cbuf.set(uint8Array.subarray(0, leftCopyLen), cpos);
+  encoder.cpos += leftCopyLen;
+  if (rightCopyLen > 0) {
+    encoder.bufs.push(encoder.cbuf);
+    encoder.cbuf = new Uint8Array(max(bufferLen * 2, rightCopyLen));
+    encoder.cbuf.set(uint8Array.subarray(leftCopyLen));
+    encoder.cpos = rightCopyLen;
+  }
+};
+var writeVarUint8Array = (encoder, uint8Array) => {
+  writeVarUint(encoder, uint8Array.byteLength);
+  writeUint8Array(encoder, uint8Array);
+};
+var writeOnDataView = (encoder, len) => {
+  verifyLen(encoder, len);
+  const dview = new DataView(encoder.cbuf.buffer, encoder.cpos, len);
+  encoder.cpos += len;
+  return dview;
+};
+var writeFloat32 = (encoder, num) => writeOnDataView(encoder, 4).setFloat32(0, num, false);
+var writeFloat64 = (encoder, num) => writeOnDataView(encoder, 8).setFloat64(0, num, false);
+var writeBigInt64 = (encoder, num) => writeOnDataView(encoder, 8).setBigInt64(0, num, false);
+var floatTestBed = new DataView(new ArrayBuffer(4));
+var isFloat32 = (num) => {
+  floatTestBed.setFloat32(0, num);
+  return floatTestBed.getFloat32(0) === num;
+};
+var writeAny = (encoder, data) => {
+  switch (typeof data) {
+    case "string":
+      write(encoder, 119);
+      writeVarString(encoder, data);
+      break;
+    case "number":
+      if (isInteger(data) && abs(data) <= BITS31) {
+        write(encoder, 125);
+        writeVarInt(encoder, data);
+      } else if (isFloat32(data)) {
+        write(encoder, 124);
+        writeFloat32(encoder, data);
+      } else {
+        write(encoder, 123);
+        writeFloat64(encoder, data);
+      }
+      break;
+    case "bigint":
+      write(encoder, 122);
+      writeBigInt64(encoder, data);
+      break;
+    case "object":
+      if (data === null) {
+        write(encoder, 126);
+      } else if (isArray(data)) {
+        write(encoder, 117);
+        writeVarUint(encoder, data.length);
+        for (let i = 0;i < data.length; i++) {
+          writeAny(encoder, data[i]);
+        }
+      } else if (data instanceof Uint8Array) {
+        write(encoder, 116);
+        writeVarUint8Array(encoder, data);
+      } else {
+        write(encoder, 118);
+        const keys = Object.keys(data);
+        writeVarUint(encoder, keys.length);
+        for (let i = 0;i < keys.length; i++) {
+          const key = keys[i];
+          writeVarString(encoder, key);
+          writeAny(encoder, data[key]);
+        }
+      }
+      break;
+    case "boolean":
+      write(encoder, data ? 120 : 121);
+      break;
+    default:
+      write(encoder, 127);
+  }
+};
+
+class RleEncoder extends Encoder {
+  constructor(writer) {
+    super();
+    this.w = writer;
+    this.s = null;
+    this.count = 0;
+  }
+  write(v) {
+    if (this.s === v) {
+      this.count++;
+    } else {
+      if (this.count > 0) {
+        writeVarUint(this, this.count - 1);
+      }
+      this.count = 1;
+      this.w(this, v);
+      this.s = v;
+    }
+  }
+}
+var flushUintOptRleEncoder = (encoder) => {
+  if (encoder.count > 0) {
+    writeVarInt(encoder.encoder, encoder.count === 1 ? encoder.s : -encoder.s);
+    if (encoder.count > 1) {
+      writeVarUint(encoder.encoder, encoder.count - 2);
+    }
+  }
+};
+
+class UintOptRleEncoder {
+  constructor() {
+    this.encoder = new Encoder;
+    this.s = 0;
+    this.count = 0;
+  }
+  write(v) {
+    if (this.s === v) {
+      this.count++;
+    } else {
+      flushUintOptRleEncoder(this);
+      this.count = 1;
+      this.s = v;
+    }
+  }
+  toUint8Array() {
+    flushUintOptRleEncoder(this);
+    return toUint8Array(this.encoder);
+  }
+}
+var flushIntDiffOptRleEncoder = (encoder) => {
+  if (encoder.count > 0) {
+    const encodedDiff = encoder.diff * 2 + (encoder.count === 1 ? 0 : 1);
+    writeVarInt(encoder.encoder, encodedDiff);
+    if (encoder.count > 1) {
+      writeVarUint(encoder.encoder, encoder.count - 2);
+    }
+  }
+};
+
+class IntDiffOptRleEncoder {
+  constructor() {
+    this.encoder = new Encoder;
+    this.s = 0;
+    this.count = 0;
+    this.diff = 0;
+  }
+  write(v) {
+    if (this.diff === v - this.s) {
+      this.s = v;
+      this.count++;
+    } else {
+      flushIntDiffOptRleEncoder(this);
+      this.count = 1;
+      this.diff = v - this.s;
+      this.s = v;
+    }
+  }
+  toUint8Array() {
+    flushIntDiffOptRleEncoder(this);
+    return toUint8Array(this.encoder);
+  }
+}
+
+class StringEncoder {
+  constructor() {
+    this.sarr = [];
+    this.s = "";
+    this.lensE = new UintOptRleEncoder;
+  }
+  write(string) {
+    this.s += string;
+    if (this.s.length > 19) {
+      this.sarr.push(this.s);
+      this.s = "";
+    }
+    this.lensE.write(string.length);
+  }
+  toUint8Array() {
+    const encoder = new Encoder;
+    this.sarr.push(this.s);
+    this.s = "";
+    writeVarString(encoder, this.sarr.join(""));
+    writeUint8Array(encoder, this.lensE.toUint8Array());
+    return toUint8Array(encoder);
+  }
+}
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/error.js
+var create3 = (s) => new Error(s);
+var methodUnimplemented = () => {
+  throw create3("Method unimplemented");
+};
+var unexpectedCase = () => {
+  throw create3("Unexpected case");
+};
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/decoding.js
+var errorUnexpectedEndOfArray = create3("Unexpected end of array");
+var errorIntegerOutOfRange = create3("Integer out of Range");
+var subarray = (arr, begin, len) => {
+  if (begin < 0 || len < 0 || begin + len > arr.length) {
+    throw errorUnexpectedEndOfArray;
+  }
+  return new Uint8Array(arr.buffer, arr.byteOffset + begin, len);
+};
+var subdataview = (arr, begin, len) => {
+  if (begin < 0 || len < 0 || begin + len > arr.length) {
+    throw errorUnexpectedEndOfArray;
+  }
+  return new DataView(arr.buffer, arr.byteOffset + begin, len);
+};
+
+class Decoder {
+  constructor(uint8Array) {
+    this.arr = uint8Array;
+    this.pos = 0;
+  }
+}
+var createDecoder = (uint8Array) => new Decoder(uint8Array);
+var hasContent = (decoder) => decoder.pos !== decoder.arr.length;
+var readUint8Array = (decoder, len) => {
+  const view = subarray(decoder.arr, decoder.pos, len);
+  decoder.pos += len;
+  return view;
+};
+var readVarUint8Array = (decoder) => readUint8Array(decoder, readVarUint(decoder));
+var readUint8 = (decoder) => decoder.arr[decoder.pos++];
+var readVarUint = (decoder) => {
+  let num = 0;
+  let mult = 1;
+  const len = decoder.arr.length;
+  while (decoder.pos < len) {
+    const r = decoder.arr[decoder.pos++];
+    num = num + (r & BITS7) * mult;
+    mult *= 128;
+    if (r < BIT8) {
+      return num;
+    }
+    if (num > MAX_SAFE_INTEGER) {
+      throw errorIntegerOutOfRange;
+    }
+  }
+  throw errorUnexpectedEndOfArray;
+};
+var readVarInt = (decoder) => {
+  let r = decoder.arr[decoder.pos++];
+  let num = r & BITS6;
+  let mult = 64;
+  const sign = (r & BIT7) > 0 ? -1 : 1;
+  if ((r & BIT8) === 0) {
+    return sign * num;
+  }
+  const len = decoder.arr.length;
+  while (decoder.pos < len) {
+    r = decoder.arr[decoder.pos++];
+    num = num + (r & BITS7) * mult;
+    mult *= 128;
+    if (r < BIT8) {
+      return sign * num;
+    }
+    if (num > MAX_SAFE_INTEGER) {
+      throw errorIntegerOutOfRange;
+    }
+  }
+  throw errorUnexpectedEndOfArray;
+};
+var _readVarStringPolyfill = (decoder) => {
+  let remainingLen = readVarUint(decoder);
+  if (remainingLen === 0) {
+    return "";
+  } else {
+    let encodedString = String.fromCodePoint(readUint8(decoder));
+    if (--remainingLen < 100) {
+      while (remainingLen--) {
+        encodedString += String.fromCodePoint(readUint8(decoder));
+      }
+    } else {
+      while (remainingLen > 0) {
+        const nextLen = remainingLen < 1e4 ? remainingLen : 1e4;
+        const bytes = decoder.arr.subarray(decoder.pos, decoder.pos + nextLen);
+        decoder.pos += nextLen;
+        encodedString += String.fromCodePoint.apply(null, bytes);
+        remainingLen -= nextLen;
+      }
+    }
+    return decodeURIComponent(escape(encodedString));
+  }
+};
+var _readVarStringNative = (decoder) => utf8TextDecoder.decode(readVarUint8Array(decoder));
+var readVarString = utf8TextDecoder ? _readVarStringNative : _readVarStringPolyfill;
+var readFromDataView = (decoder, len) => {
+  const dv = subdataview(decoder.arr, decoder.pos, len);
+  decoder.pos += len;
+  return dv;
+};
+var readFloat32 = (decoder) => readFromDataView(decoder, 4).getFloat32(0, false);
+var readFloat64 = (decoder) => readFromDataView(decoder, 8).getFloat64(0, false);
+var readBigInt64 = (decoder) => readFromDataView(decoder, 8).getBigInt64(0, false);
+var readAnyLookupTable = [
+  (decoder) => {
+    return;
+  },
+  (decoder) => null,
+  readVarInt,
+  readFloat32,
+  readFloat64,
+  readBigInt64,
+  (decoder) => false,
+  (decoder) => true,
+  readVarString,
+  (decoder) => {
+    const len = readVarUint(decoder);
+    const obj = {};
+    for (let i = 0;i < len; i++) {
+      const key = readVarString(decoder);
+      obj[key] = readAny(decoder);
+    }
+    return obj;
+  },
+  (decoder) => {
+    const len = readVarUint(decoder);
+    const arr = [];
+    for (let i = 0;i < len; i++) {
+      arr.push(readAny(decoder));
+    }
+    return arr;
+  },
+  readVarUint8Array
+];
+var readAny = (decoder) => readAnyLookupTable[127 - readUint8(decoder)](decoder);
+
+class RleDecoder extends Decoder {
+  constructor(uint8Array, reader) {
+    super(uint8Array);
+    this.reader = reader;
+    this.s = null;
+    this.count = 0;
+  }
+  read() {
+    if (this.count === 0) {
+      this.s = this.reader(this);
+      if (hasContent(this)) {
+        this.count = readVarUint(this) + 1;
+      } else {
+        this.count = -1;
+      }
+    }
+    this.count--;
+    return this.s;
+  }
+}
+class UintOptRleDecoder extends Decoder {
+  constructor(uint8Array) {
+    super(uint8Array);
+    this.s = 0;
+    this.count = 0;
+  }
+  read() {
+    if (this.count === 0) {
+      this.s = readVarInt(this);
+      const isNegative = isNegativeZero(this.s);
+      this.count = 1;
+      if (isNegative) {
+        this.s = -this.s;
+        this.count = readVarUint(this) + 2;
+      }
+    }
+    this.count--;
+    return this.s;
+  }
+}
+class IntDiffOptRleDecoder extends Decoder {
+  constructor(uint8Array) {
+    super(uint8Array);
+    this.s = 0;
+    this.count = 0;
+    this.diff = 0;
+  }
+  read() {
+    if (this.count === 0) {
+      const diff = readVarInt(this);
+      const hasCount = diff & 1;
+      this.diff = floor(diff / 2);
+      this.count = 1;
+      if (hasCount) {
+        this.count = readVarUint(this) + 2;
+      }
+    }
+    this.s += this.diff;
+    this.count--;
+    return this.s;
+  }
+}
+
+class StringDecoder {
+  constructor(uint8Array) {
+    this.decoder = new UintOptRleDecoder(uint8Array);
+    this.str = readVarString(this.decoder);
+    this.spos = 0;
+  }
+  read() {
+    const end = this.spos + this.decoder.read();
+    const res = this.str.slice(this.spos, end);
+    this.spos = end;
+    return res;
+  }
+}
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/webcrypto.js
+var subtle = crypto.subtle;
+var getRandomValues = crypto.getRandomValues.bind(crypto);
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/random.js
+var uint32 = () => getRandomValues(new Uint32Array(1))[0];
+var uuidv4Template = [1e7] + -1000 + -4000 + -8000 + -100000000000;
+var uuidv4 = () => uuidv4Template.replace(/[018]/g, (c) => (c ^ uint32() & 15 >> c / 4).toString(16));
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/time.js
+var getUnixTime = Date.now;
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/promise.js
+var create4 = (f) => new Promise(f);
+var all = Promise.all.bind(Promise);
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/conditions.js
+var undefinedToNull = (v) => v === undefined ? null : v;
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/storage.js
+class VarStoragePolyfill {
+  constructor() {
+    this.map = new Map;
+  }
+  setItem(key, newValue) {
+    this.map.set(key, newValue);
+  }
+  getItem(key) {
+    return this.map.get(key);
+  }
+}
+var _localStorage = new VarStoragePolyfill;
+var usePolyfill = true;
+try {
+  if (typeof window !== "undefined" && typeof localStorage !== "undefined" && localStorage) {
+    _localStorage = localStorage;
+    usePolyfill = false;
+  }
+} catch (e) {}
+var varStorage = _localStorage;
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/trait/equality.js
+var EqualityTraitSymbol = Symbol("Equality");
+var equals = (a, b) => a === b || !!a?.[EqualityTraitSymbol]?.(b) || false;
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/object.js
+var isObject = (o) => typeof o === "object";
+var assign = Object.assign;
+var keys2 = Object.keys;
+var forEach = (obj, f) => {
+  for (const key in obj) {
+    f(obj[key], key);
+  }
+};
+var size = (obj) => keys2(obj).length;
+var isEmpty = (obj) => {
+  for (const _k in obj) {
+    return false;
+  }
+  return true;
+};
+var every2 = (obj, f) => {
+  for (const key in obj) {
+    if (!f(obj[key], key)) {
+      return false;
+    }
+  }
+  return true;
+};
+var hasProperty = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+var equalFlat = (a, b) => a === b || size(a) === size(b) && every2(a, (val, key) => (val !== undefined || hasProperty(b, key)) && equals(b[key], val));
+var freeze = Object.freeze;
+var deepFreeze2 = (o) => {
+  for (const key in o) {
+    const c = o[key];
+    if (typeof c === "object" || typeof c === "function") {
+      deepFreeze2(o[key]);
+    }
+  }
+  return freeze(o);
+};
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/function.js
+var callAll = (fs, args, i = 0) => {
+  try {
+    for (;i < fs.length; i++) {
+      fs[i](...args);
+    }
+  } finally {
+    if (i < fs.length) {
+      callAll(fs, args, i + 1);
+    }
+  }
+};
+var id2 = (a) => a;
+var equalityDeep = (a, b) => {
+  if (a === b) {
+    return true;
+  }
+  if (a == null || b == null || a.constructor !== b.constructor && (a.constructor || Object) !== (b.constructor || Object)) {
+    return false;
+  }
+  if (a[EqualityTraitSymbol] != null) {
+    return a[EqualityTraitSymbol](b);
+  }
+  switch (a.constructor) {
+    case ArrayBuffer:
+      a = new Uint8Array(a);
+      b = new Uint8Array(b);
+    case Uint8Array: {
+      if (a.byteLength !== b.byteLength) {
+        return false;
+      }
+      for (let i = 0;i < a.length; i++) {
+        if (a[i] !== b[i]) {
+          return false;
+        }
+      }
+      break;
+    }
+    case Set: {
+      if (a.size !== b.size) {
+        return false;
+      }
+      for (const value of a) {
+        if (!b.has(value)) {
+          return false;
+        }
+      }
+      break;
+    }
+    case Map: {
+      if (a.size !== b.size) {
+        return false;
+      }
+      for (const key of a.keys()) {
+        if (!b.has(key) || !equalityDeep(a.get(key), b.get(key))) {
+          return false;
+        }
+      }
+      break;
+    }
+    case undefined:
+    case Object:
+      if (size(a) !== size(b)) {
+        return false;
+      }
+      for (const key in a) {
+        if (!hasProperty(a, key) || !equalityDeep(a[key], b[key])) {
+          return false;
+        }
+      }
+      break;
+    case Array:
+      if (a.length !== b.length) {
+        return false;
+      }
+      for (let i = 0;i < a.length; i++) {
+        if (!equalityDeep(a[i], b[i])) {
+          return false;
+        }
+      }
+      break;
+    default:
+      return false;
+  }
+  return true;
+};
+var isOneOf = (value, options) => options.includes(value);
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/environment.js
+var isNode = typeof process !== "undefined" && process.release && /node|io\.js/.test(process.release.name) && Object.prototype.toString.call(typeof process !== "undefined" ? process : 0) === "[object process]";
+var isMac = typeof navigator !== "undefined" ? /Mac/.test(navigator.platform) : false;
+var params;
+var args = [];
+var computeParams = () => {
+  if (params === undefined) {
+    if (isNode) {
+      params = create();
+      const pargs = process.argv;
+      let currParamName = null;
+      for (let i = 0;i < pargs.length; i++) {
+        const parg = pargs[i];
+        if (parg[0] === "-") {
+          if (currParamName !== null) {
+            params.set(currParamName, "");
+          }
+          currParamName = parg;
+        } else {
+          if (currParamName !== null) {
+            params.set(currParamName, parg);
+            currParamName = null;
+          } else {
+            args.push(parg);
+          }
+        }
+      }
+      if (currParamName !== null) {
+        params.set(currParamName, "");
+      }
+    } else if (typeof location === "object") {
+      params = create();
+      (location.search || "?").slice(1).split("&").forEach((kv) => {
+        if (kv.length !== 0) {
+          const [key, value] = kv.split("=");
+          params.set(`--${fromCamelCase(key, "-")}`, value);
+          params.set(`-${fromCamelCase(key, "-")}`, value);
+        }
+      });
+    } else {
+      params = create();
+    }
+  }
+  return params;
+};
+var hasParam = (name) => computeParams().has(name);
+var getVariable = (name) => isNode ? undefinedToNull(process.env[name.toUpperCase().replaceAll("-", "_")]) : undefinedToNull(varStorage.getItem(name));
+var hasConf = (name) => hasParam("--" + name) || getVariable(name) !== null;
+var production = hasConf("production");
+var forceColor = isNode && isOneOf(process.env.FORCE_COLOR, ["true", "1", "2"]);
+var supportsColor = forceColor || !hasParam("--no-colors") && !hasConf("no-color") && (!isNode || process.stdout.isTTY) && (!isNode || hasParam("--color") || getVariable("COLORTERM") !== null || (getVariable("TERM") || "").includes("color"));
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/buffer.js
+var createUint8ArrayFromLen = (len) => new Uint8Array(len);
+var copyUint8Array = (uint8Array) => {
+  const newBuf = createUint8ArrayFromLen(uint8Array.byteLength);
+  newBuf.set(uint8Array);
+  return newBuf;
+};
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/pair.js
+class Pair {
+  constructor(left, right) {
+    this.left = left;
+    this.right = right;
+  }
+}
+var create5 = (left, right) => new Pair(left, right);
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/prng.js
+var bool = (gen) => gen.next() >= 0.5;
+var int53 = (gen, min, max) => floor(gen.next() * (max + 1 - min) + min);
+var int32 = (gen, min, max) => floor(gen.next() * (max + 1 - min) + min);
+var int31 = (gen, min, max) => int32(gen, min, max);
+var letter = (gen) => fromCharCode(int31(gen, 97, 122));
+var word = (gen, minLen = 0, maxLen = 20) => {
+  const len = int31(gen, minLen, maxLen);
+  let str = "";
+  for (let i = 0;i < len; i++) {
+    str += letter(gen);
+  }
+  return str;
+};
+var oneOf = (gen, array) => array[int31(gen, 0, array.length - 1)];
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/schema.js
+var schemaSymbol = Symbol("0schema");
+
+class ValidationError {
+  constructor() {
+    this._rerrs = [];
+  }
+  extend(path, expected, has, message = null) {
+    this._rerrs.push({ path, expected, has, message });
+  }
+  toString() {
+    const s = [];
+    for (let i = this._rerrs.length - 1;i > 0; i--) {
+      const r = this._rerrs[i];
+      s.push(repeat(" ", (this._rerrs.length - i) * 2) + `${r.path != null ? `[${r.path}] ` : ""}${r.has} doesn't match ${r.expected}. ${r.message}`);
+    }
+    return s.join(`
+`);
+  }
+}
+var shapeExtends = (a, b) => {
+  if (a === b)
+    return true;
+  if (a == null || b == null || a.constructor !== b.constructor)
+    return false;
+  if (a[EqualityTraitSymbol])
+    return equals(a, b);
+  if (isArray(a)) {
+    return every(a, (aitem) => some(b, (bitem) => shapeExtends(aitem, bitem)));
+  } else if (isObject(a)) {
+    return every2(a, (aitem, akey) => shapeExtends(aitem, b[akey]));
+  }
+  return false;
+};
+
+class Schema {
+  static _dilutes = false;
+  extends(other) {
+    let [a, b] = [this.shape, other.shape];
+    if (this.constructor._dilutes)
+      [b, a] = [a, b];
+    return shapeExtends(a, b);
+  }
+  equals(other) {
+    return this.constructor === other.constructor && equalityDeep(this.shape, other.shape);
+  }
+  [schemaSymbol]() {
+    return true;
+  }
+  [EqualityTraitSymbol](other) {
+    return this.equals(other);
+  }
+  validate(o) {
+    return this.check(o);
+  }
+  check(_o, _err) {
+    methodUnimplemented();
+  }
+  get nullable() {
+    return $union(this, $null);
+  }
+  get optional() {
+    return new $Optional(this);
+  }
+  cast(o) {
+    assert(o, this);
+    return o;
+  }
+  expect(o) {
+    assert(o, this);
+    return o;
+  }
+}
+
+class $ConstructedBy extends Schema {
+  constructor(c, check) {
+    super();
+    this.shape = c;
+    this._c = check;
+  }
+  check(o, err = undefined) {
+    const c = o?.constructor === this.shape && (this._c == null || this._c(o));
+    !c && err?.extend(null, this.shape.name, o?.constructor.name, o?.constructor !== this.shape ? "Constructor match failed" : "Check failed");
+    return c;
+  }
+}
+var $constructedBy = (c, check = null) => new $ConstructedBy(c, check);
+var $$constructedBy = $constructedBy($ConstructedBy);
+
+class $Custom extends Schema {
+  constructor(check) {
+    super();
+    this.shape = check;
+  }
+  check(o, err) {
+    const c = this.shape(o);
+    !c && err?.extend(null, "custom prop", o?.constructor.name, "failed to check custom prop");
+    return c;
+  }
+}
+var $custom = (check) => new $Custom(check);
+var $$custom = $constructedBy($Custom);
+
+class $Literal extends Schema {
+  constructor(literals) {
+    super();
+    this.shape = literals;
+  }
+  check(o, err) {
+    const c = this.shape.some((a) => a === o);
+    !c && err?.extend(null, this.shape.join(" | "), o.toString());
+    return c;
+  }
+}
+var $literal = (...literals) => new $Literal(literals);
+var $$literal = $constructedBy($Literal);
+var _regexEscape = RegExp.escape || ((str) => str.replace(/[().|&,$^[\]]/g, (s) => "\\" + s));
+var _schemaStringTemplateToRegex = (s) => {
+  if ($string.check(s)) {
+    return [_regexEscape(s)];
+  }
+  if ($$literal.check(s)) {
+    return s.shape.map((v) => v + "");
+  }
+  if ($$number.check(s)) {
+    return ["[+-]?\\d+.?\\d*"];
+  }
+  if ($$string.check(s)) {
+    return [".*"];
+  }
+  if ($$union.check(s)) {
+    return s.shape.map(_schemaStringTemplateToRegex).flat(1);
+  }
+  unexpectedCase();
+};
+
+class $StringTemplate extends Schema {
+  constructor(shape) {
+    super();
+    this.shape = shape;
+    this._r = new RegExp("^" + shape.map(_schemaStringTemplateToRegex).map((opts) => `(${opts.join("|")})`).join("") + "$");
+  }
+  check(o, err) {
+    const c = this._r.exec(o) != null;
+    !c && err?.extend(null, this._r.toString(), o.toString(), "String doesn't match string template.");
+    return c;
+  }
+}
+var $$stringTemplate = $constructedBy($StringTemplate);
+var isOptionalSymbol = Symbol("optional");
+
+class $Optional extends Schema {
+  constructor(shape) {
+    super();
+    this.shape = shape;
+  }
+  check(o, err) {
+    const c = o === undefined || this.shape.check(o);
+    !c && err?.extend(null, "undefined (optional)", "()");
+    return c;
+  }
+  get [isOptionalSymbol]() {
+    return true;
+  }
+}
+var $$optional = $constructedBy($Optional);
+
+class $Never extends Schema {
+  check(_o, err) {
+    err?.extend(null, "never", typeof _o);
+    return false;
+  }
+}
+var $never = new $Never;
+var $$never = $constructedBy($Never);
+
+class $Object extends Schema {
+  constructor(shape, partial = false) {
+    super();
+    this.shape = shape;
+    this._isPartial = partial;
+  }
+  static _dilutes = true;
+  get partial() {
+    return new $Object(this.shape, true);
+  }
+  check(o, err) {
+    if (o == null) {
+      err?.extend(null, "object", "null");
+      return false;
+    }
+    return every2(this.shape, (vv, vk) => {
+      const c = this._isPartial && !hasProperty(o, vk) || vv.check(o[vk], err);
+      !c && err?.extend(vk.toString(), vv.toString(), typeof o[vk], "Object property does not match");
+      return c;
+    });
+  }
+}
+var $object = (def) => new $Object(def);
+var $$object = $constructedBy($Object);
+var $objectAny = $custom((o) => o != null && (o.constructor === Object || o.constructor == null));
+
+class $Record extends Schema {
+  constructor(keys, values) {
+    super();
+    this.shape = {
+      keys,
+      values
+    };
+  }
+  check(o, err) {
+    return o != null && every2(o, (vv, vk) => {
+      const ck = this.shape.keys.check(vk, err);
+      !ck && err?.extend(vk + "", "Record", typeof o, ck ? "Key doesn't match schema" : "Value doesn't match value");
+      return ck && this.shape.values.check(vv, err);
+    });
+  }
+}
+var $record = (keys, values) => new $Record(keys, values);
+var $$record = $constructedBy($Record);
+
+class $Tuple extends Schema {
+  constructor(shape) {
+    super();
+    this.shape = shape;
+  }
+  check(o, err) {
+    return o != null && every2(this.shape, (vv, vk) => {
+      const c = vv.check(o[vk], err);
+      !c && err?.extend(vk.toString(), "Tuple", typeof vv);
+      return c;
+    });
+  }
+}
+var $tuple = (...def) => new $Tuple(def);
+var $$tuple = $constructedBy($Tuple);
+
+class $Array extends Schema {
+  constructor(v) {
+    super();
+    this.shape = v.length === 1 ? v[0] : new $Union(v);
+  }
+  check(o, err) {
+    const c = isArray(o) && every(o, (oi) => this.shape.check(oi));
+    !c && err?.extend(null, "Array", "");
+    return c;
+  }
+}
+var $array = (...def) => new $Array(def);
+var $$array = $constructedBy($Array);
+var $arrayAny = $custom((o) => isArray(o));
+
+class $InstanceOf extends Schema {
+  constructor(constructor, check) {
+    super();
+    this.shape = constructor;
+    this._c = check;
+  }
+  check(o, err) {
+    const c = o instanceof this.shape && (this._c == null || this._c(o));
+    !c && err?.extend(null, this.shape.name, o?.constructor.name);
+    return c;
+  }
+}
+var $instanceOf = (c, check = null) => new $InstanceOf(c, check);
+var $$instanceOf = $constructedBy($InstanceOf);
+var $$schema = $instanceOf(Schema);
+
+class $Lambda extends Schema {
+  constructor(args) {
+    super();
+    this.len = args.length - 1;
+    this.args = $tuple(...args.slice(-1));
+    this.res = args[this.len];
+  }
+  check(f, err) {
+    const c = f.constructor === Function && f.length <= this.len;
+    !c && err?.extend(null, "function", typeof f);
+    return c;
+  }
+}
+var $$lambda = $constructedBy($Lambda);
+var $function = $custom((o) => typeof o === "function");
+
+class $Intersection extends Schema {
+  constructor(v) {
+    super();
+    this.shape = v;
+  }
+  check(o, err) {
+    const c = every(this.shape, (check) => check.check(o, err));
+    !c && err?.extend(null, "Intersectinon", typeof o);
+    return c;
+  }
+}
+var $$intersect = $constructedBy($Intersection, (o) => o.shape.length > 0);
+
+class $Union extends Schema {
+  static _dilutes = true;
+  constructor(v) {
+    super();
+    this.shape = v;
+  }
+  check(o, err) {
+    const c = some(this.shape, (vv) => vv.check(o, err));
+    err?.extend(null, "Union", typeof o);
+    return c;
+  }
+}
+var $union = (...schemas) => schemas.findIndex(($s) => $$union.check($s)) >= 0 ? $union(...schemas.map(($s) => $($s)).map(($s) => $$union.check($s) ? $s.shape : [$s]).flat(1)) : schemas.length === 1 ? schemas[0] : new $Union(schemas);
+var $$union = $constructedBy($Union);
+var _t = () => true;
+var $any = $custom(_t);
+var $$any = $constructedBy($Custom, (o) => o.shape === _t);
+var $bigint = $custom((o) => typeof o === "bigint");
+var $$bigint = $custom((o) => o === $bigint);
+var $symbol = $custom((o) => typeof o === "symbol");
+var $$symbol = $custom((o) => o === $symbol);
+var $number = $custom((o) => typeof o === "number");
+var $$number = $custom((o) => o === $number);
+var $string = $custom((o) => typeof o === "string");
+var $$string = $custom((o) => o === $string);
+var $boolean = $custom((o) => typeof o === "boolean");
+var $$boolean = $custom((o) => o === $boolean);
+var $undefined = $literal(undefined);
+var $$undefined = $constructedBy($Literal, (o) => o.shape.length === 1 && o.shape[0] === undefined);
+var $void = $literal(undefined);
+var $null = $literal(null);
+var $$null = $constructedBy($Literal, (o) => o.shape.length === 1 && o.shape[0] === null);
+var $uint8Array = $constructedBy(Uint8Array);
+var $$uint8Array = $constructedBy($ConstructedBy, (o) => o.shape === Uint8Array);
+var $primitive = $union($number, $string, $null, $undefined, $bigint, $boolean, $symbol);
+var $json = (() => {
+  const $jsonArr = $array($any);
+  const $jsonRecord = $record($string, $any);
+  const $json = $union($number, $string, $null, $boolean, $jsonArr, $jsonRecord);
+  $jsonArr.shape = $json;
+  $jsonRecord.shape.values = $json;
+  return $json;
+})();
+var $ = (o) => {
+  if ($$schema.check(o)) {
+    return o;
+  } else if ($objectAny.check(o)) {
+    const o2 = {};
+    for (const k in o) {
+      o2[k] = $(o[k]);
+    }
+    return $object(o2);
+  } else if ($arrayAny.check(o)) {
+    return $union(...o.map($));
+  } else if ($primitive.check(o)) {
+    return $literal(o);
+  } else if ($function.check(o)) {
+    return $constructedBy(o);
+  }
+  unexpectedCase();
+};
+var assert = production ? () => {} : (o, schema) => {
+  const err = new ValidationError;
+  if (!schema.check(o, err)) {
+    throw create3(`Expected value to be of type ${schema.constructor.name}.
+${err.toString()}`);
+  }
+};
+
+class PatternMatcher {
+  constructor($state) {
+    this.patterns = [];
+    this.$state = $state;
+  }
+  if(pattern, handler) {
+    this.patterns.push({ if: $(pattern), h: handler });
+    return this;
+  }
+  else(h) {
+    return this.if($any, h);
+  }
+  done() {
+    return (o, s) => {
+      for (let i = 0;i < this.patterns.length; i++) {
+        const p = this.patterns[i];
+        if (p.if.check(o)) {
+          return p.h(o, s);
+        }
+      }
+      throw create3("Unhandled pattern");
+    };
+  }
+}
+var match = (state) => new PatternMatcher(state);
+var _random = match($any).if($$number, (_o, gen) => int53(gen, MIN_SAFE_INTEGER, MAX_SAFE_INTEGER)).if($$string, (_o, gen) => word(gen)).if($$boolean, (_o, gen) => bool(gen)).if($$bigint, (_o, gen) => BigInt(int53(gen, MIN_SAFE_INTEGER, MAX_SAFE_INTEGER))).if($$union, (o, gen) => random(gen, oneOf(gen, o.shape))).if($$object, (o, gen) => {
+  const res = {};
+  for (const k in o.shape) {
+    let prop = o.shape[k];
+    if ($$optional.check(prop)) {
+      if (bool(gen)) {
+        continue;
+      }
+      prop = prop.shape;
+    }
+    res[k] = _random(prop, gen);
+  }
+  return res;
+}).if($$array, (o, gen) => {
+  const arr = [];
+  const n = int32(gen, 0, 42);
+  for (let i = 0;i < n; i++) {
+    arr.push(random(gen, o.shape));
+  }
+  return arr;
+}).if($$literal, (o, gen) => {
+  return oneOf(gen, o.shape);
+}).if($$null, (o, gen) => {
+  return null;
+}).if($$lambda, (o, gen) => {
+  const res = random(gen, o.res);
+  return () => res;
+}).if($$any, (o, gen) => random(gen, oneOf(gen, [
+  $number,
+  $string,
+  $null,
+  $undefined,
+  $bigint,
+  $boolean,
+  $array($number),
+  $record($union("a", "b", "c"), $number)
+]))).if($$record, (o, gen) => {
+  const res = {};
+  const keysN = int53(gen, 0, 3);
+  for (let i = 0;i < keysN; i++) {
+    const key = random(gen, o.shape.keys);
+    const val = random(gen, o.shape.values);
+    res[key] = val;
+  }
+  return res;
+}).done();
+var random = (gen, schema) => _random($(schema), gen);
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/dom.js
+var doc = typeof document !== "undefined" ? document : {};
+var $fragment = $custom((el) => el.nodeType === DOCUMENT_FRAGMENT_NODE);
+var domParser = typeof DOMParser !== "undefined" ? new DOMParser : null;
+var $element = $custom((el) => el.nodeType === ELEMENT_NODE);
+var $text = $custom((el) => el.nodeType === TEXT_NODE);
+var mapToStyleString = (m) => map(m, (value, key) => `${key}:${value};`).join("");
+var ELEMENT_NODE = doc.ELEMENT_NODE;
+var TEXT_NODE = doc.TEXT_NODE;
+var CDATA_SECTION_NODE = doc.CDATA_SECTION_NODE;
+var COMMENT_NODE = doc.COMMENT_NODE;
+var DOCUMENT_NODE = doc.DOCUMENT_NODE;
+var DOCUMENT_TYPE_NODE = doc.DOCUMENT_TYPE_NODE;
+var DOCUMENT_FRAGMENT_NODE = doc.DOCUMENT_FRAGMENT_NODE;
+var $node = $custom((el) => el.nodeType === DOCUMENT_NODE);
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/symbol.js
+var create6 = Symbol;
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/logging.common.js
+var BOLD = create6();
+var UNBOLD = create6();
+var BLUE = create6();
+var GREY = create6();
+var GREEN = create6();
+var RED = create6();
+var PURPLE = create6();
+var ORANGE = create6();
+var UNCOLOR = create6();
+var computeNoColorLoggingArgs = (args) => {
+  if (args.length === 1 && args[0]?.constructor === Function) {
+    args = args[0]();
+  }
+  const strBuilder = [];
+  const logArgs = [];
+  let i = 0;
+  for (;i < args.length; i++) {
+    const arg = args[i];
+    if (arg === undefined) {
+      break;
+    } else if (arg.constructor === String || arg.constructor === Number) {
+      strBuilder.push(arg);
+    } else if (arg.constructor === Object) {
+      break;
+    }
+  }
+  if (i > 0) {
+    logArgs.push(strBuilder.join(""));
+  }
+  for (;i < args.length; i++) {
+    const arg = args[i];
+    if (!(arg instanceof Symbol)) {
+      logArgs.push(arg);
+    }
+  }
+  return logArgs;
+};
+var lastLoggingTime = getUnixTime();
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/logging.js
+var _browserStyleMap = {
+  [BOLD]: create5("font-weight", "bold"),
+  [UNBOLD]: create5("font-weight", "normal"),
+  [BLUE]: create5("color", "blue"),
+  [GREEN]: create5("color", "green"),
+  [GREY]: create5("color", "grey"),
+  [RED]: create5("color", "red"),
+  [PURPLE]: create5("color", "purple"),
+  [ORANGE]: create5("color", "orange"),
+  [UNCOLOR]: create5("color", "black")
+};
+var computeBrowserLoggingArgs = (args) => {
+  if (args.length === 1 && args[0]?.constructor === Function) {
+    args = args[0]();
+  }
+  const strBuilder = [];
+  const styles = [];
+  const currentStyle = create();
+  let logArgs = [];
+  let i = 0;
+  for (;i < args.length; i++) {
+    const arg = args[i];
+    const style = _browserStyleMap[arg];
+    if (style !== undefined) {
+      currentStyle.set(style.left, style.right);
+    } else {
+      if (arg === undefined) {
+        break;
+      }
+      if (arg.constructor === String || arg.constructor === Number) {
+        const style = mapToStyleString(currentStyle);
+        if (i > 0 || style.length > 0) {
+          strBuilder.push("%c" + arg);
+          styles.push(style);
+        } else {
+          strBuilder.push(arg);
+        }
+      } else {
+        break;
+      }
+    }
+  }
+  if (i > 0) {
+    logArgs = styles;
+    logArgs.unshift(strBuilder.join(""));
+  }
+  for (;i < args.length; i++) {
+    const arg = args[i];
+    if (!(arg instanceof Symbol)) {
+      logArgs.push(arg);
+    }
+  }
+  return logArgs;
+};
+var computeLoggingArgs = supportsColor ? computeBrowserLoggingArgs : computeNoColorLoggingArgs;
+var print = (...args) => {
+  console.log(...computeLoggingArgs(args));
+  vconsoles.forEach((vc) => vc.print(args));
+};
+var warn = (...args) => {
+  console.warn(...computeLoggingArgs(args));
+  args.unshift(ORANGE);
+  vconsoles.forEach((vc) => vc.print(args));
+};
+var vconsoles = create2();
+
+// ../node_modules/.bun/lib0@0.2.120/node_modules/lib0/iterator.js
+var createIterator = (next) => ({
+  [Symbol.iterator]() {
+    return this;
+  },
+  next
+});
+var iteratorFilter = (iterator, filter) => createIterator(() => {
+  let res;
+  do {
+    res = iterator.next();
+  } while (!res.done && !filter(res.value));
+  return res;
+});
+var iteratorMap = (iterator, fmap) => createIterator(() => {
+  const { done, value } = iterator.next();
+  return { done, value: done ? undefined : fmap(value) };
+});
+
+// ../node_modules/.bun/yjs@13.6.33/node_modules/yjs/dist/yjs.mjs
+class DeleteItem {
+  constructor(clock, len) {
+    this.clock = clock;
+    this.len = len;
+  }
+}
+
+class DeleteSet {
+  constructor() {
+    this.clients = new Map;
+  }
+}
+var iterateDeletedStructs = (transaction, ds, f) => ds.clients.forEach((deletes, clientid) => {
+  const structs = transaction.doc.store.clients.get(clientid);
+  if (structs != null) {
+    const lastStruct = structs[structs.length - 1];
+    const clockState = lastStruct.id.clock + lastStruct.length;
+    for (let i = 0, del = deletes[i];i < deletes.length && del.clock < clockState; del = deletes[++i]) {
+      iterateStructs(transaction, structs, del.clock, del.len, f);
+    }
+  }
+});
+var findIndexDS = (dis, clock) => {
+  let left = 0;
+  let right = dis.length - 1;
+  while (left <= right) {
+    const midindex = floor((left + right) / 2);
+    const mid = dis[midindex];
+    const midclock = mid.clock;
+    if (midclock <= clock) {
+      if (clock < midclock + mid.len) {
+        return midindex;
+      }
+      left = midindex + 1;
+    } else {
+      right = midindex - 1;
+    }
+  }
+  return null;
+};
+var isDeleted = (ds, id) => {
+  const dis = ds.clients.get(id.client);
+  return dis !== undefined && findIndexDS(dis, id.clock) !== null;
+};
+var sortAndMergeDeleteSet = (ds) => {
+  ds.clients.forEach((dels) => {
+    dels.sort((a, b) => a.clock - b.clock);
+    let i, j;
+    for (i = 1, j = 1;i < dels.length; i++) {
+      const left = dels[j - 1];
+      const right = dels[i];
+      if (left.clock + left.len >= right.clock) {
+        dels[j - 1] = new DeleteItem(left.clock, max(left.len, right.clock + right.len - left.clock));
+      } else {
+        if (j < i) {
+          dels[j] = right;
+        }
+        j++;
+      }
+    }
+    dels.length = j;
+  });
+};
+var mergeDeleteSets = (dss) => {
+  const merged = new DeleteSet;
+  for (let dssI = 0;dssI < dss.length; dssI++) {
+    dss[dssI].clients.forEach((delsLeft, client) => {
+      if (!merged.clients.has(client)) {
+        const dels = delsLeft.slice();
+        for (let i = dssI + 1;i < dss.length; i++) {
+          appendTo(dels, dss[i].clients.get(client) || []);
+        }
+        merged.clients.set(client, dels);
+      }
+    });
+  }
+  sortAndMergeDeleteSet(merged);
+  return merged;
+};
+var addToDeleteSet = (ds, client, clock, length) => {
+  setIfUndefined(ds.clients, client, () => []).push(new DeleteItem(clock, length));
+};
+var createDeleteSet = () => new DeleteSet;
+var createDeleteSetFromStructStore = (ss) => {
+  const ds = createDeleteSet();
+  ss.clients.forEach((structs, client) => {
+    const dsitems = [];
+    for (let i = 0;i < structs.length; i++) {
+      const struct = structs[i];
+      if (struct.deleted) {
+        const clock = struct.id.clock;
+        let len = struct.length;
+        if (i + 1 < structs.length) {
+          for (let next = structs[i + 1];i + 1 < structs.length && next.deleted; next = structs[++i + 1]) {
+            len += next.length;
+          }
+        }
+        dsitems.push(new DeleteItem(clock, len));
+      }
+    }
+    if (dsitems.length > 0) {
+      ds.clients.set(client, dsitems);
+    }
+  });
+  return ds;
+};
+var writeDeleteSet = (encoder, ds) => {
+  writeVarUint(encoder.restEncoder, ds.clients.size);
+  from(ds.clients.entries()).sort((a, b) => b[0] - a[0]).forEach(([client, dsitems]) => {
+    encoder.resetDsCurVal();
+    writeVarUint(encoder.restEncoder, client);
+    const len = dsitems.length;
+    writeVarUint(encoder.restEncoder, len);
+    for (let i = 0;i < len; i++) {
+      const item = dsitems[i];
+      encoder.writeDsClock(item.clock);
+      encoder.writeDsLen(item.len);
+    }
+  });
+};
+var readDeleteSet = (decoder) => {
+  const ds = new DeleteSet;
+  const numClients = readVarUint(decoder.restDecoder);
+  for (let i = 0;i < numClients; i++) {
+    decoder.resetDsCurVal();
+    const client = readVarUint(decoder.restDecoder);
+    const numberOfDeletes = readVarUint(decoder.restDecoder);
+    if (numberOfDeletes > 0) {
+      const dsField = setIfUndefined(ds.clients, client, () => []);
+      for (let i = 0;i < numberOfDeletes; i++) {
+        dsField.push(new DeleteItem(decoder.readDsClock(), decoder.readDsLen()));
+      }
+    }
+  }
+  return ds;
+};
+var readAndApplyDeleteSet = (decoder, transaction, store) => {
+  const unappliedDS = new DeleteSet;
+  const numClients = readVarUint(decoder.restDecoder);
+  for (let i = 0;i < numClients; i++) {
+    decoder.resetDsCurVal();
+    const client = readVarUint(decoder.restDecoder);
+    const numberOfDeletes = readVarUint(decoder.restDecoder);
+    const structs = store.clients.get(client) || [];
+    const state = getState(store, client);
+    for (let i = 0;i < numberOfDeletes; i++) {
+      const clock = decoder.readDsClock();
+      const clockEnd = clock + decoder.readDsLen();
+      if (clock < state) {
+        if (state < clockEnd) {
+          addToDeleteSet(unappliedDS, client, state, clockEnd - state);
+        }
+        let index = findIndexSS(structs, clock);
+        let struct = structs[index];
+        if (!struct.deleted && struct.id.clock < clock) {
+          structs.splice(index + 1, 0, splitItem(transaction, struct, clock - struct.id.clock));
+          index++;
+        }
+        while (index < structs.length) {
+          struct = structs[index++];
+          if (struct.id.clock < clockEnd) {
+            if (!struct.deleted) {
+              if (clockEnd < struct.id.clock + struct.length) {
+                structs.splice(index, 0, splitItem(transaction, struct, clockEnd - struct.id.clock));
+              }
+              struct.delete(transaction);
+            }
+          } else {
+            break;
+          }
+        }
+      } else {
+        addToDeleteSet(unappliedDS, client, clock, clockEnd - clock);
+      }
+    }
+  }
+  if (unappliedDS.clients.size > 0) {
+    const ds = new UpdateEncoderV2;
+    writeVarUint(ds.restEncoder, 0);
+    writeDeleteSet(ds, unappliedDS);
+    return ds.toUint8Array();
+  }
+  return null;
+};
+var generateNewClientId = uint32;
+
+class Doc extends ObservableV2 {
+  constructor({ guid = uuidv4(), collectionid = null, gc = true, gcFilter = () => true, meta = null, autoLoad = false, shouldLoad = true } = {}) {
+    super();
+    this.gc = gc;
+    this.gcFilter = gcFilter;
+    this.clientID = generateNewClientId();
+    this.guid = guid;
+    this.collectionid = collectionid;
+    this.share = new Map;
+    this.store = new StructStore;
+    this._transaction = null;
+    this._transactionCleanups = [];
+    this.subdocs = new Set;
+    this._item = null;
+    this.shouldLoad = shouldLoad;
+    this.autoLoad = autoLoad;
+    this.meta = meta;
+    this.isLoaded = false;
+    this.isSynced = false;
+    this.isDestroyed = false;
+    this.whenLoaded = create4((resolve) => {
+      this.on("load", () => {
+        this.isLoaded = true;
+        resolve(this);
+      });
+    });
+    const provideSyncedPromise = () => create4((resolve) => {
+      const eventHandler = (isSynced) => {
+        if (isSynced === undefined || isSynced === true) {
+          this.off("sync", eventHandler);
+          resolve();
+        }
+      };
+      this.on("sync", eventHandler);
+    });
+    this.on("sync", (isSynced) => {
+      if (isSynced === false && this.isSynced) {
+        this.whenSynced = provideSyncedPromise();
+      }
+      this.isSynced = isSynced === undefined || isSynced === true;
+      if (this.isSynced && !this.isLoaded) {
+        this.emit("load", [this]);
+      }
+    });
+    this.whenSynced = provideSyncedPromise();
+  }
+  load() {
+    const item = this._item;
+    if (item !== null && !this.shouldLoad) {
+      transact(item.parent.doc, (transaction) => {
+        transaction.subdocsLoaded.add(this);
+      }, null, true);
+    }
+    this.shouldLoad = true;
+  }
+  getSubdocs() {
+    return this.subdocs;
+  }
+  getSubdocGuids() {
+    return new Set(from(this.subdocs).map((doc) => doc.guid));
+  }
+  transact(f, origin = null) {
+    return transact(this, f, origin);
+  }
+  get(name, TypeConstructor = AbstractType) {
+    const type = setIfUndefined(this.share, name, () => {
+      const t = new TypeConstructor;
+      t._integrate(this, null);
+      return t;
+    });
+    const Constr = type.constructor;
+    if (TypeConstructor !== AbstractType && Constr !== TypeConstructor) {
+      if (Constr === AbstractType) {
+        const t = new TypeConstructor;
+        t._map = type._map;
+        type._map.forEach((n) => {
+          for (;n !== null; n = n.left) {
+            n.parent = t;
+          }
+        });
+        t._start = type._start;
+        for (let n = t._start;n !== null; n = n.right) {
+          n.parent = t;
+        }
+        t._length = type._length;
+        this.share.set(name, t);
+        t._integrate(this, null);
+        return t;
+      } else {
+        throw new Error(`Type with the name ${name} has already been defined with a different constructor`);
+      }
+    }
+    return type;
+  }
+  getArray(name = "") {
+    return this.get(name, YArray);
+  }
+  getText(name = "") {
+    return this.get(name, YText);
+  }
+  getMap(name = "") {
+    return this.get(name, YMap);
+  }
+  getXmlElement(name = "") {
+    return this.get(name, YXmlElement);
+  }
+  getXmlFragment(name = "") {
+    return this.get(name, YXmlFragment);
+  }
+  toJSON() {
+    const doc = {};
+    this.share.forEach((value, key) => {
+      doc[key] = value.toJSON();
+    });
+    return doc;
+  }
+  destroy() {
+    this.isDestroyed = true;
+    from(this.subdocs).forEach((subdoc) => subdoc.destroy());
+    const item = this._item;
+    if (item !== null) {
+      this._item = null;
+      const content = item.content;
+      content.doc = new Doc({ guid: this.guid, ...content.opts, shouldLoad: false });
+      content.doc._item = item;
+      transact(item.parent.doc, (transaction) => {
+        const doc = content.doc;
+        if (!item.deleted) {
+          transaction.subdocsAdded.add(doc);
+        }
+        transaction.subdocsRemoved.add(this);
+      }, null, true);
+    }
+    this.emit("destroyed", [true]);
+    this.emit("destroy", [this]);
+    super.destroy();
+  }
+}
+
+class DSDecoderV1 {
+  constructor(decoder) {
+    this.restDecoder = decoder;
+  }
+  resetDsCurVal() {}
+  readDsClock() {
+    return readVarUint(this.restDecoder);
+  }
+  readDsLen() {
+    return readVarUint(this.restDecoder);
+  }
+}
+
+class UpdateDecoderV1 extends DSDecoderV1 {
+  readLeftID() {
+    return createID(readVarUint(this.restDecoder), readVarUint(this.restDecoder));
+  }
+  readRightID() {
+    return createID(readVarUint(this.restDecoder), readVarUint(this.restDecoder));
+  }
+  readClient() {
+    return readVarUint(this.restDecoder);
+  }
+  readInfo() {
+    return readUint8(this.restDecoder);
+  }
+  readString() {
+    return readVarString(this.restDecoder);
+  }
+  readParentInfo() {
+    return readVarUint(this.restDecoder) === 1;
+  }
+  readTypeRef() {
+    return readVarUint(this.restDecoder);
+  }
+  readLen() {
+    return readVarUint(this.restDecoder);
+  }
+  readAny() {
+    return readAny(this.restDecoder);
+  }
+  readBuf() {
+    return copyUint8Array(readVarUint8Array(this.restDecoder));
+  }
+  readJSON() {
+    return JSON.parse(readVarString(this.restDecoder));
+  }
+  readKey() {
+    return readVarString(this.restDecoder);
+  }
+}
+
+class DSDecoderV2 {
+  constructor(decoder) {
+    this.dsCurrVal = 0;
+    this.restDecoder = decoder;
+  }
+  resetDsCurVal() {
+    this.dsCurrVal = 0;
+  }
+  readDsClock() {
+    this.dsCurrVal += readVarUint(this.restDecoder);
+    return this.dsCurrVal;
+  }
+  readDsLen() {
+    const diff = readVarUint(this.restDecoder) + 1;
+    this.dsCurrVal += diff;
+    return diff;
+  }
+}
+
+class UpdateDecoderV2 extends DSDecoderV2 {
+  constructor(decoder) {
+    super(decoder);
+    this.keys = [];
+    readVarUint(decoder);
+    this.keyClockDecoder = new IntDiffOptRleDecoder(readVarUint8Array(decoder));
+    this.clientDecoder = new UintOptRleDecoder(readVarUint8Array(decoder));
+    this.leftClockDecoder = new IntDiffOptRleDecoder(readVarUint8Array(decoder));
+    this.rightClockDecoder = new IntDiffOptRleDecoder(readVarUint8Array(decoder));
+    this.infoDecoder = new RleDecoder(readVarUint8Array(decoder), readUint8);
+    this.stringDecoder = new StringDecoder(readVarUint8Array(decoder));
+    this.parentInfoDecoder = new RleDecoder(readVarUint8Array(decoder), readUint8);
+    this.typeRefDecoder = new UintOptRleDecoder(readVarUint8Array(decoder));
+    this.lenDecoder = new UintOptRleDecoder(readVarUint8Array(decoder));
+  }
+  readLeftID() {
+    return new ID(this.clientDecoder.read(), this.leftClockDecoder.read());
+  }
+  readRightID() {
+    return new ID(this.clientDecoder.read(), this.rightClockDecoder.read());
+  }
+  readClient() {
+    return this.clientDecoder.read();
+  }
+  readInfo() {
+    return this.infoDecoder.read();
+  }
+  readString() {
+    return this.stringDecoder.read();
+  }
+  readParentInfo() {
+    return this.parentInfoDecoder.read() === 1;
+  }
+  readTypeRef() {
+    return this.typeRefDecoder.read();
+  }
+  readLen() {
+    return this.lenDecoder.read();
+  }
+  readAny() {
+    return readAny(this.restDecoder);
+  }
+  readBuf() {
+    return readVarUint8Array(this.restDecoder);
+  }
+  readJSON() {
+    return readAny(this.restDecoder);
+  }
+  readKey() {
+    const keyClock = this.keyClockDecoder.read();
+    if (keyClock < this.keys.length) {
+      return this.keys[keyClock];
+    } else {
+      const key = this.stringDecoder.read();
+      this.keys.push(key);
+      return key;
+    }
+  }
+}
+
+class DSEncoderV1 {
+  constructor() {
+    this.restEncoder = createEncoder();
+  }
+  toUint8Array() {
+    return toUint8Array(this.restEncoder);
+  }
+  resetDsCurVal() {}
+  writeDsClock(clock) {
+    writeVarUint(this.restEncoder, clock);
+  }
+  writeDsLen(len) {
+    writeVarUint(this.restEncoder, len);
+  }
+}
+
+class UpdateEncoderV1 extends DSEncoderV1 {
+  writeLeftID(id) {
+    writeVarUint(this.restEncoder, id.client);
+    writeVarUint(this.restEncoder, id.clock);
+  }
+  writeRightID(id) {
+    writeVarUint(this.restEncoder, id.client);
+    writeVarUint(this.restEncoder, id.clock);
+  }
+  writeClient(client) {
+    writeVarUint(this.restEncoder, client);
+  }
+  writeInfo(info) {
+    writeUint8(this.restEncoder, info);
+  }
+  writeString(s) {
+    writeVarString(this.restEncoder, s);
+  }
+  writeParentInfo(isYKey) {
+    writeVarUint(this.restEncoder, isYKey ? 1 : 0);
+  }
+  writeTypeRef(info) {
+    writeVarUint(this.restEncoder, info);
+  }
+  writeLen(len) {
+    writeVarUint(this.restEncoder, len);
+  }
+  writeAny(any) {
+    writeAny(this.restEncoder, any);
+  }
+  writeBuf(buf) {
+    writeVarUint8Array(this.restEncoder, buf);
+  }
+  writeJSON(embed) {
+    writeVarString(this.restEncoder, JSON.stringify(embed));
+  }
+  writeKey(key) {
+    writeVarString(this.restEncoder, key);
+  }
+}
+
+class DSEncoderV2 {
+  constructor() {
+    this.restEncoder = createEncoder();
+    this.dsCurrVal = 0;
+  }
+  toUint8Array() {
+    return toUint8Array(this.restEncoder);
+  }
+  resetDsCurVal() {
+    this.dsCurrVal = 0;
+  }
+  writeDsClock(clock) {
+    const diff = clock - this.dsCurrVal;
+    this.dsCurrVal = clock;
+    writeVarUint(this.restEncoder, diff);
+  }
+  writeDsLen(len) {
+    if (len === 0) {
+      unexpectedCase();
+    }
+    writeVarUint(this.restEncoder, len - 1);
+    this.dsCurrVal += len;
+  }
+}
+
+class UpdateEncoderV2 extends DSEncoderV2 {
+  constructor() {
+    super();
+    this.keyMap = new Map;
+    this.keyClock = 0;
+    this.keyClockEncoder = new IntDiffOptRleEncoder;
+    this.clientEncoder = new UintOptRleEncoder;
+    this.leftClockEncoder = new IntDiffOptRleEncoder;
+    this.rightClockEncoder = new IntDiffOptRleEncoder;
+    this.infoEncoder = new RleEncoder(writeUint8);
+    this.stringEncoder = new StringEncoder;
+    this.parentInfoEncoder = new RleEncoder(writeUint8);
+    this.typeRefEncoder = new UintOptRleEncoder;
+    this.lenEncoder = new UintOptRleEncoder;
+  }
+  toUint8Array() {
+    const encoder = createEncoder();
+    writeVarUint(encoder, 0);
+    writeVarUint8Array(encoder, this.keyClockEncoder.toUint8Array());
+    writeVarUint8Array(encoder, this.clientEncoder.toUint8Array());
+    writeVarUint8Array(encoder, this.leftClockEncoder.toUint8Array());
+    writeVarUint8Array(encoder, this.rightClockEncoder.toUint8Array());
+    writeVarUint8Array(encoder, toUint8Array(this.infoEncoder));
+    writeVarUint8Array(encoder, this.stringEncoder.toUint8Array());
+    writeVarUint8Array(encoder, toUint8Array(this.parentInfoEncoder));
+    writeVarUint8Array(encoder, this.typeRefEncoder.toUint8Array());
+    writeVarUint8Array(encoder, this.lenEncoder.toUint8Array());
+    writeUint8Array(encoder, toUint8Array(this.restEncoder));
+    return toUint8Array(encoder);
+  }
+  writeLeftID(id) {
+    this.clientEncoder.write(id.client);
+    this.leftClockEncoder.write(id.clock);
+  }
+  writeRightID(id) {
+    this.clientEncoder.write(id.client);
+    this.rightClockEncoder.write(id.clock);
+  }
+  writeClient(client) {
+    this.clientEncoder.write(client);
+  }
+  writeInfo(info) {
+    this.infoEncoder.write(info);
+  }
+  writeString(s) {
+    this.stringEncoder.write(s);
+  }
+  writeParentInfo(isYKey) {
+    this.parentInfoEncoder.write(isYKey ? 1 : 0);
+  }
+  writeTypeRef(info) {
+    this.typeRefEncoder.write(info);
+  }
+  writeLen(len) {
+    this.lenEncoder.write(len);
+  }
+  writeAny(any) {
+    writeAny(this.restEncoder, any);
+  }
+  writeBuf(buf) {
+    writeVarUint8Array(this.restEncoder, buf);
+  }
+  writeJSON(embed) {
+    writeAny(this.restEncoder, embed);
+  }
+  writeKey(key) {
+    const clock = this.keyMap.get(key);
+    if (clock === undefined) {
+      this.keyClockEncoder.write(this.keyClock++);
+      this.stringEncoder.write(key);
+    } else {
+      this.keyClockEncoder.write(clock);
+    }
+  }
+}
+var writeStructs = (encoder, structs, client, clock) => {
+  clock = max(clock, structs[0].id.clock);
+  const startNewStructs = findIndexSS(structs, clock);
+  writeVarUint(encoder.restEncoder, structs.length - startNewStructs);
+  encoder.writeClient(client);
+  writeVarUint(encoder.restEncoder, clock);
+  const firstStruct = structs[startNewStructs];
+  firstStruct.write(encoder, clock - firstStruct.id.clock);
+  for (let i = startNewStructs + 1;i < structs.length; i++) {
+    structs[i].write(encoder, 0);
+  }
+};
+var writeClientsStructs = (encoder, store, _sm) => {
+  const sm = new Map;
+  _sm.forEach((clock, client) => {
+    if (getState(store, client) > clock) {
+      sm.set(client, clock);
+    }
+  });
+  getStateVector(store).forEach((_clock, client) => {
+    if (!_sm.has(client)) {
+      sm.set(client, 0);
+    }
+  });
+  writeVarUint(encoder.restEncoder, sm.size);
+  from(sm.entries()).sort((a, b) => b[0] - a[0]).forEach(([client, clock]) => {
+    writeStructs(encoder, store.clients.get(client), client, clock);
+  });
+};
+var readClientsStructRefs = (decoder, doc) => {
+  const clientRefs = create();
+  const numOfStateUpdates = readVarUint(decoder.restDecoder);
+  for (let i = 0;i < numOfStateUpdates; i++) {
+    const numberOfStructs = readVarUint(decoder.restDecoder);
+    const refs = new Array(numberOfStructs);
+    const client = decoder.readClient();
+    let clock = readVarUint(decoder.restDecoder);
+    clientRefs.set(client, { i: 0, refs });
+    for (let i = 0;i < numberOfStructs; i++) {
+      const info = decoder.readInfo();
+      switch (BITS5 & info) {
+        case 0: {
+          const len = decoder.readLen();
+          refs[i] = new GC(createID(client, clock), len);
+          clock += len;
+          break;
+        }
+        case 10: {
+          const len = readVarUint(decoder.restDecoder);
+          refs[i] = new Skip(createID(client, clock), len);
+          clock += len;
+          break;
+        }
+        default: {
+          const cantCopyParentInfo = (info & (BIT7 | BIT8)) === 0;
+          const struct = new Item(createID(client, clock), null, (info & BIT8) === BIT8 ? decoder.readLeftID() : null, null, (info & BIT7) === BIT7 ? decoder.readRightID() : null, cantCopyParentInfo ? decoder.readParentInfo() ? doc.get(decoder.readString()) : decoder.readLeftID() : null, cantCopyParentInfo && (info & BIT6) === BIT6 ? decoder.readString() : null, readItemContent(decoder, info));
+          refs[i] = struct;
+          clock += struct.length;
+        }
+      }
+    }
+  }
+  return clientRefs;
+};
+var integrateStructs = (transaction, store, clientsStructRefs) => {
+  const stack = [];
+  let clientsStructRefsIds = from(clientsStructRefs.keys()).sort((a, b) => a - b);
+  if (clientsStructRefsIds.length === 0) {
+    return null;
+  }
+  const getNextStructTarget = () => {
+    if (clientsStructRefsIds.length === 0) {
+      return null;
+    }
+    let nextStructsTarget = clientsStructRefs.get(clientsStructRefsIds[clientsStructRefsIds.length - 1]);
+    while (nextStructsTarget.refs.length === nextStructsTarget.i) {
+      clientsStructRefsIds.pop();
+      if (clientsStructRefsIds.length > 0) {
+        nextStructsTarget = clientsStructRefs.get(clientsStructRefsIds[clientsStructRefsIds.length - 1]);
+      } else {
+        return null;
+      }
+    }
+    return nextStructsTarget;
+  };
+  let curStructsTarget = getNextStructTarget();
+  if (curStructsTarget === null) {
+    return null;
+  }
+  const restStructs = new StructStore;
+  const missingSV = new Map;
+  const updateMissingSv = (client, clock) => {
+    const mclock = missingSV.get(client);
+    if (mclock == null || mclock > clock) {
+      missingSV.set(client, clock);
+    }
+  };
+  let stackHead = curStructsTarget.refs[curStructsTarget.i++];
+  const state = new Map;
+  const addStackToRestSS = () => {
+    for (const item of stack) {
+      const client = item.id.client;
+      const inapplicableItems = clientsStructRefs.get(client);
+      if (inapplicableItems) {
+        inapplicableItems.i--;
+        restStructs.clients.set(client, inapplicableItems.refs.slice(inapplicableItems.i));
+        clientsStructRefs.delete(client);
+        inapplicableItems.i = 0;
+        inapplicableItems.refs = [];
+      } else {
+        restStructs.clients.set(client, [item]);
+      }
+      clientsStructRefsIds = clientsStructRefsIds.filter((c) => c !== client);
+    }
+    stack.length = 0;
+  };
+  while (true) {
+    if (stackHead.constructor !== Skip) {
+      const localClock = setIfUndefined(state, stackHead.id.client, () => getState(store, stackHead.id.client));
+      const offset = localClock - stackHead.id.clock;
+      if (offset < 0) {
+        stack.push(stackHead);
+        updateMissingSv(stackHead.id.client, stackHead.id.clock - 1);
+        addStackToRestSS();
+      } else {
+        const missing = stackHead.getMissing(transaction, store);
+        if (missing !== null) {
+          stack.push(stackHead);
+          const structRefs = clientsStructRefs.get(missing) || { refs: [], i: 0 };
+          if (structRefs.refs.length === structRefs.i) {
+            updateMissingSv(missing, getState(store, missing));
+            addStackToRestSS();
+          } else {
+            stackHead = structRefs.refs[structRefs.i++];
+            continue;
+          }
+        } else if (offset === 0 || offset < stackHead.length) {
+          stackHead.integrate(transaction, offset);
+          state.set(stackHead.id.client, stackHead.id.clock + stackHead.length);
+        }
+      }
+    }
+    if (stack.length > 0) {
+      stackHead = stack.pop();
+    } else if (curStructsTarget !== null && curStructsTarget.i < curStructsTarget.refs.length) {
+      stackHead = curStructsTarget.refs[curStructsTarget.i++];
+    } else {
+      curStructsTarget = getNextStructTarget();
+      if (curStructsTarget === null) {
+        break;
+      } else {
+        stackHead = curStructsTarget.refs[curStructsTarget.i++];
+      }
+    }
+  }
+  if (restStructs.clients.size > 0) {
+    const encoder = new UpdateEncoderV2;
+    writeClientsStructs(encoder, restStructs, new Map);
+    writeVarUint(encoder.restEncoder, 0);
+    return { missing: missingSV, update: encoder.toUint8Array() };
+  }
+  return null;
+};
+var writeStructsFromTransaction = (encoder, transaction) => writeClientsStructs(encoder, transaction.doc.store, transaction.beforeState);
+var readUpdateV2 = (decoder, ydoc, transactionOrigin, structDecoder = new UpdateDecoderV2(decoder)) => transact(ydoc, (transaction) => {
+  transaction.local = false;
+  let retry = false;
+  const doc = transaction.doc;
+  const store = doc.store;
+  const ss = readClientsStructRefs(structDecoder, doc);
+  const restStructs = integrateStructs(transaction, store, ss);
+  const pending = store.pendingStructs;
+  if (pending) {
+    for (const [client, clock] of pending.missing) {
+      if (clock < getState(store, client)) {
+        retry = true;
+        break;
+      }
+    }
+    if (restStructs) {
+      for (const [client, clock] of restStructs.missing) {
+        const mclock = pending.missing.get(client);
+        if (mclock == null || mclock > clock) {
+          pending.missing.set(client, clock);
+        }
+      }
+      pending.update = mergeUpdatesV2([pending.update, restStructs.update]);
+    }
+  } else {
+    store.pendingStructs = restStructs;
+  }
+  const dsRest = readAndApplyDeleteSet(structDecoder, transaction, store);
+  if (store.pendingDs) {
+    const pendingDSUpdate = new UpdateDecoderV2(createDecoder(store.pendingDs));
+    readVarUint(pendingDSUpdate.restDecoder);
+    const dsRest2 = readAndApplyDeleteSet(pendingDSUpdate, transaction, store);
+    if (dsRest && dsRest2) {
+      store.pendingDs = mergeUpdatesV2([dsRest, dsRest2]);
+    } else {
+      store.pendingDs = dsRest || dsRest2;
+    }
+  } else {
+    store.pendingDs = dsRest;
+  }
+  if (retry) {
+    const update = store.pendingStructs.update;
+    store.pendingStructs = null;
+    applyUpdateV2(transaction.doc, update);
+  }
+}, transactionOrigin, false);
+var applyUpdateV2 = (ydoc, update, transactionOrigin, YDecoder = UpdateDecoderV2) => {
+  const decoder = createDecoder(update);
+  readUpdateV2(decoder, ydoc, transactionOrigin, new YDecoder(decoder));
+};
+var applyUpdate = (ydoc, update, transactionOrigin) => applyUpdateV2(ydoc, update, transactionOrigin, UpdateDecoderV1);
+var writeStateAsUpdate = (encoder, doc, targetStateVector = new Map) => {
+  writeClientsStructs(encoder, doc.store, targetStateVector);
+  writeDeleteSet(encoder, createDeleteSetFromStructStore(doc.store));
+};
+var encodeStateAsUpdateV2 = (doc, encodedTargetStateVector = new Uint8Array([0]), encoder = new UpdateEncoderV2) => {
+  const targetStateVector = decodeStateVector(encodedTargetStateVector);
+  writeStateAsUpdate(encoder, doc, targetStateVector);
+  const updates = [encoder.toUint8Array()];
+  if (doc.store.pendingDs) {
+    updates.push(doc.store.pendingDs);
+  }
+  if (doc.store.pendingStructs) {
+    updates.push(diffUpdateV2(doc.store.pendingStructs.update, encodedTargetStateVector));
+  }
+  if (updates.length > 1) {
+    if (encoder.constructor === UpdateEncoderV1) {
+      return mergeUpdates(updates.map((update, i) => i === 0 ? update : convertUpdateFormatV2ToV1(update)));
+    } else if (encoder.constructor === UpdateEncoderV2) {
+      return mergeUpdatesV2(updates);
+    }
+  }
+  return updates[0];
+};
+var encodeStateAsUpdate = (doc, encodedTargetStateVector) => encodeStateAsUpdateV2(doc, encodedTargetStateVector, new UpdateEncoderV1);
+var readStateVector = (decoder) => {
+  const ss = new Map;
+  const ssLength = readVarUint(decoder.restDecoder);
+  for (let i = 0;i < ssLength; i++) {
+    const client = readVarUint(decoder.restDecoder);
+    const clock = readVarUint(decoder.restDecoder);
+    ss.set(client, clock);
+  }
+  return ss;
+};
+var decodeStateVector = (decodedState) => readStateVector(new DSDecoderV1(createDecoder(decodedState)));
+var writeStateVector = (encoder, sv) => {
+  writeVarUint(encoder.restEncoder, sv.size);
+  from(sv.entries()).sort((a, b) => b[0] - a[0]).forEach(([client, clock]) => {
+    writeVarUint(encoder.restEncoder, client);
+    writeVarUint(encoder.restEncoder, clock);
+  });
+  return encoder;
+};
+var writeDocumentStateVector = (encoder, doc) => writeStateVector(encoder, getStateVector(doc.store));
+var encodeStateVectorV2 = (doc, encoder = new DSEncoderV2) => {
+  if (doc instanceof Map) {
+    writeStateVector(encoder, doc);
+  } else {
+    writeDocumentStateVector(encoder, doc);
+  }
+  return encoder.toUint8Array();
+};
+var encodeStateVector = (doc) => encodeStateVectorV2(doc, new DSEncoderV1);
+
+class EventHandler {
+  constructor() {
+    this.l = [];
+  }
+}
+var createEventHandler = () => new EventHandler;
+var addEventHandlerListener = (eventHandler, f) => eventHandler.l.push(f);
+var removeEventHandlerListener = (eventHandler, f) => {
+  const l = eventHandler.l;
+  const len = l.length;
+  eventHandler.l = l.filter((g) => f !== g);
+  if (len === eventHandler.l.length) {
+    console.error("[yjs] Tried to remove event handler that doesn't exist.");
+  }
+};
+var callEventHandlerListeners = (eventHandler, arg0, arg1) => callAll(eventHandler.l, [arg0, arg1]);
+
+class ID {
+  constructor(client, clock) {
+    this.client = client;
+    this.clock = clock;
+  }
+}
+var compareIDs = (a, b) => a === b || a !== null && b !== null && a.client === b.client && a.clock === b.clock;
+var createID = (client, clock) => new ID(client, clock);
+var findRootTypeKey = (type) => {
+  for (const [key, value] of type.doc.share.entries()) {
+    if (value === type) {
+      return key;
+    }
+  }
+  throw unexpectedCase();
+};
+class Snapshot {
+  constructor(ds, sv) {
+    this.ds = ds;
+    this.sv = sv;
+  }
+}
+var createSnapshot = (ds, sm) => new Snapshot(ds, sm);
+var emptySnapshot = createSnapshot(createDeleteSet(), new Map);
+var isVisible = (item, snapshot) => snapshot === undefined ? !item.deleted : snapshot.sv.has(item.id.client) && (snapshot.sv.get(item.id.client) || 0) > item.id.clock && !isDeleted(snapshot.ds, item.id);
+var splitSnapshotAffectedStructs = (transaction, snapshot) => {
+  const meta = setIfUndefined(transaction.meta, splitSnapshotAffectedStructs, create2);
+  const store = transaction.doc.store;
+  if (!meta.has(snapshot)) {
+    snapshot.sv.forEach((clock, client) => {
+      if (clock < getState(store, client)) {
+        getItemCleanStart(transaction, createID(client, clock));
+      }
+    });
+    iterateDeletedStructs(transaction, snapshot.ds, (_item) => {});
+    meta.add(snapshot);
+  }
+};
+class StructStore {
+  constructor() {
+    this.clients = new Map;
+    this.pendingStructs = null;
+    this.pendingDs = null;
+  }
+}
+var getStateVector = (store) => {
+  const sm = new Map;
+  store.clients.forEach((structs, client) => {
+    const struct = structs[structs.length - 1];
+    sm.set(client, struct.id.clock + struct.length);
+  });
+  return sm;
+};
+var getState = (store, client) => {
+  const structs = store.clients.get(client);
+  if (structs === undefined) {
+    return 0;
+  }
+  const lastStruct = structs[structs.length - 1];
+  return lastStruct.id.clock + lastStruct.length;
+};
+var addStruct = (store, struct) => {
+  let structs = store.clients.get(struct.id.client);
+  if (structs === undefined) {
+    structs = [];
+    store.clients.set(struct.id.client, structs);
+  } else {
+    const lastStruct = structs[structs.length - 1];
+    if (lastStruct.id.clock + lastStruct.length !== struct.id.clock) {
+      throw unexpectedCase();
+    }
+  }
+  structs.push(struct);
+};
+var findIndexSS = (structs, clock) => {
+  let left = 0;
+  let right = structs.length - 1;
+  let mid = structs[right];
+  let midclock = mid.id.clock;
+  if (midclock === clock) {
+    return right;
+  }
+  let midindex = floor(clock / (midclock + mid.length - 1) * right);
+  while (left <= right) {
+    mid = structs[midindex];
+    midclock = mid.id.clock;
+    if (midclock <= clock) {
+      if (clock < midclock + mid.length) {
+        return midindex;
+      }
+      left = midindex + 1;
+    } else {
+      right = midindex - 1;
+    }
+    midindex = floor((left + right) / 2);
+  }
+  throw unexpectedCase();
+};
+var find = (store, id) => {
+  const structs = store.clients.get(id.client);
+  return structs[findIndexSS(structs, id.clock)];
+};
+var getItem = find;
+var findIndexCleanStart = (transaction, structs, clock) => {
+  const index = findIndexSS(structs, clock);
+  const struct = structs[index];
+  if (struct.id.clock < clock && struct instanceof Item) {
+    structs.splice(index + 1, 0, splitItem(transaction, struct, clock - struct.id.clock));
+    return index + 1;
+  }
+  return index;
+};
+var getItemCleanStart = (transaction, id) => {
+  const structs = transaction.doc.store.clients.get(id.client);
+  return structs[findIndexCleanStart(transaction, structs, id.clock)];
+};
+var getItemCleanEnd = (transaction, store, id) => {
+  const structs = store.clients.get(id.client);
+  const index = findIndexSS(structs, id.clock);
+  const struct = structs[index];
+  if (id.clock !== struct.id.clock + struct.length - 1 && struct.constructor !== GC) {
+    structs.splice(index + 1, 0, splitItem(transaction, struct, id.clock - struct.id.clock + 1));
+  }
+  return struct;
+};
+var replaceStruct = (store, struct, newStruct) => {
+  const structs = store.clients.get(struct.id.client);
+  structs[findIndexSS(structs, struct.id.clock)] = newStruct;
+};
+var iterateStructs = (transaction, structs, clockStart, len, f) => {
+  if (len === 0) {
+    return;
+  }
+  const clockEnd = clockStart + len;
+  let index = findIndexCleanStart(transaction, structs, clockStart);
+  let struct;
+  do {
+    struct = structs[index++];
+    if (clockEnd < struct.id.clock + struct.length) {
+      findIndexCleanStart(transaction, structs, clockEnd);
+    }
+    f(struct);
+  } while (index < structs.length && structs[index].id.clock < clockEnd);
+};
+
+class Transaction {
+  constructor(doc, origin, local) {
+    this.doc = doc;
+    this.deleteSet = new DeleteSet;
+    this.beforeState = getStateVector(doc.store);
+    this.afterState = new Map;
+    this.changed = new Map;
+    this.changedParentTypes = new Map;
+    this._mergeStructs = [];
+    this.origin = origin;
+    this.meta = new Map;
+    this.local = local;
+    this.subdocsAdded = new Set;
+    this.subdocsRemoved = new Set;
+    this.subdocsLoaded = new Set;
+    this._needFormattingCleanup = false;
+  }
+}
+var writeUpdateMessageFromTransaction = (encoder, transaction) => {
+  if (transaction.deleteSet.clients.size === 0 && !any(transaction.afterState, (clock, client) => transaction.beforeState.get(client) !== clock)) {
+    return false;
+  }
+  sortAndMergeDeleteSet(transaction.deleteSet);
+  writeStructsFromTransaction(encoder, transaction);
+  writeDeleteSet(encoder, transaction.deleteSet);
+  return true;
+};
+var addChangedTypeToTransaction = (transaction, type, parentSub) => {
+  const item = type._item;
+  if (item === null || item.id.clock < (transaction.beforeState.get(item.id.client) || 0) && !item.deleted) {
+    setIfUndefined(transaction.changed, type, create2).add(parentSub);
+  }
+};
+var tryToMergeWithLefts = (structs, pos) => {
+  let right = structs[pos];
+  let left = structs[pos - 1];
+  let i = pos;
+  for (;i > 0; right = left, left = structs[--i - 1]) {
+    if (left.deleted === right.deleted && left.constructor === right.constructor) {
+      if (left.mergeWith(right)) {
+        if (right instanceof Item && right.parentSub !== null && right.parent._map.get(right.parentSub) === right) {
+          right.parent._map.set(right.parentSub, left);
+        }
+        continue;
+      }
+    }
+    break;
+  }
+  const merged = pos - i;
+  if (merged) {
+    structs.splice(pos + 1 - merged, merged);
+  }
+  return merged;
+};
+var tryGcDeleteSet = (ds, store, gcFilter) => {
+  for (const [client, deleteItems] of ds.clients.entries()) {
+    const structs = store.clients.get(client);
+    for (let di = deleteItems.length - 1;di >= 0; di--) {
+      const deleteItem = deleteItems[di];
+      const endDeleteItemClock = deleteItem.clock + deleteItem.len;
+      for (let si = findIndexSS(structs, deleteItem.clock), struct = structs[si];si < structs.length && struct.id.clock < endDeleteItemClock; struct = structs[++si]) {
+        const struct = structs[si];
+        if (deleteItem.clock + deleteItem.len <= struct.id.clock) {
+          break;
+        }
+        if (struct instanceof Item && struct.deleted && !struct.keep && gcFilter(struct)) {
+          struct.gc(store, false);
+        }
+      }
+    }
+  }
+};
+var tryMergeDeleteSet = (ds, store) => {
+  ds.clients.forEach((deleteItems, client) => {
+    const structs = store.clients.get(client);
+    for (let di = deleteItems.length - 1;di >= 0; di--) {
+      const deleteItem = deleteItems[di];
+      const mostRightIndexToCheck = min(structs.length - 1, 1 + findIndexSS(structs, deleteItem.clock + deleteItem.len - 1));
+      for (let si = mostRightIndexToCheck, struct = structs[si];si > 0 && struct.id.clock >= deleteItem.clock; struct = structs[si]) {
+        si -= 1 + tryToMergeWithLefts(structs, si);
+      }
+    }
+  });
+};
+var cleanupTransactions = (transactionCleanups, i) => {
+  if (i < transactionCleanups.length) {
+    const transaction = transactionCleanups[i];
+    const doc = transaction.doc;
+    const store = doc.store;
+    const ds = transaction.deleteSet;
+    const mergeStructs = transaction._mergeStructs;
+    try {
+      sortAndMergeDeleteSet(ds);
+      transaction.afterState = getStateVector(transaction.doc.store);
+      doc.emit("beforeObserverCalls", [transaction, doc]);
+      const fs = [];
+      transaction.changed.forEach((subs, itemtype) => fs.push(() => {
+        if (itemtype._item === null || !itemtype._item.deleted) {
+          itemtype._callObserver(transaction, subs);
+        }
+      }));
+      fs.push(() => {
+        transaction.changedParentTypes.forEach((events, type) => {
+          if (type._dEH.l.length > 0 && (type._item === null || !type._item.deleted)) {
+            fs.push(() => {
+              events = events.filter((event) => event.target._item === null || !event.target._item.deleted);
+              events.forEach((event) => {
+                event.currentTarget = type;
+                event._path = null;
+              });
+              events.sort((event1, event2) => event1.path.length - event2.path.length);
+              callEventHandlerListeners(type._dEH, events, transaction);
+            });
+          }
+        });
+        fs.push(() => doc.emit("afterTransaction", [transaction, doc]));
+        fs.push(() => {
+          if (transaction._needFormattingCleanup) {
+            cleanupYTextAfterTransaction(transaction);
+          }
+        });
+      });
+      callAll(fs, []);
+    } finally {
+      if (doc.gc) {
+        tryGcDeleteSet(ds, store, doc.gcFilter);
+      }
+      tryMergeDeleteSet(ds, store);
+      transaction.afterState.forEach((clock, client) => {
+        const beforeClock = transaction.beforeState.get(client) || 0;
+        if (beforeClock !== clock) {
+          const structs = store.clients.get(client);
+          const firstChangePos = max(findIndexSS(structs, beforeClock), 1);
+          for (let i = structs.length - 1;i >= firstChangePos; ) {
+            i -= 1 + tryToMergeWithLefts(structs, i);
+          }
+        }
+      });
+      for (let i = mergeStructs.length - 1;i >= 0; i--) {
+        const { client, clock } = mergeStructs[i].id;
+        const structs = store.clients.get(client);
+        const replacedStructPos = findIndexSS(structs, clock);
+        if (replacedStructPos + 1 < structs.length) {
+          if (tryToMergeWithLefts(structs, replacedStructPos + 1) > 1) {
+            continue;
+          }
+        }
+        if (replacedStructPos > 0) {
+          tryToMergeWithLefts(structs, replacedStructPos);
+        }
+      }
+      if (!transaction.local && transaction.afterState.get(doc.clientID) !== transaction.beforeState.get(doc.clientID)) {
+        print(ORANGE, BOLD, "[yjs] ", UNBOLD, RED, "Changed the client-id because another client seems to be using it.");
+        doc.clientID = generateNewClientId();
+      }
+      doc.emit("afterTransactionCleanup", [transaction, doc]);
+      if (doc._observers.has("update")) {
+        const encoder = new UpdateEncoderV1;
+        const hasContent = writeUpdateMessageFromTransaction(encoder, transaction);
+        if (hasContent) {
+          doc.emit("update", [encoder.toUint8Array(), transaction.origin, doc, transaction]);
+        }
+      }
+      if (doc._observers.has("updateV2")) {
+        const encoder = new UpdateEncoderV2;
+        const hasContent = writeUpdateMessageFromTransaction(encoder, transaction);
+        if (hasContent) {
+          doc.emit("updateV2", [encoder.toUint8Array(), transaction.origin, doc, transaction]);
+        }
+      }
+      const { subdocsAdded, subdocsLoaded, subdocsRemoved } = transaction;
+      if (subdocsAdded.size > 0 || subdocsRemoved.size > 0 || subdocsLoaded.size > 0) {
+        subdocsAdded.forEach((subdoc) => {
+          subdoc.clientID = doc.clientID;
+          if (subdoc.collectionid == null) {
+            subdoc.collectionid = doc.collectionid;
+          }
+          doc.subdocs.add(subdoc);
+        });
+        subdocsRemoved.forEach((subdoc) => doc.subdocs.delete(subdoc));
+        doc.emit("subdocs", [{ loaded: subdocsLoaded, added: subdocsAdded, removed: subdocsRemoved }, doc, transaction]);
+        subdocsRemoved.forEach((subdoc) => subdoc.destroy());
+      }
+      if (transactionCleanups.length <= i + 1) {
+        doc._transactionCleanups = [];
+        doc.emit("afterAllTransactions", [doc, transactionCleanups]);
+      } else {
+        cleanupTransactions(transactionCleanups, i + 1);
+      }
+    }
+  }
+};
+var transact = (doc, f, origin = null, local = true) => {
+  const transactionCleanups = doc._transactionCleanups;
+  let initialCall = false;
+  let result = null;
+  if (doc._transaction === null) {
+    initialCall = true;
+    doc._transaction = new Transaction(doc, origin, local);
+    transactionCleanups.push(doc._transaction);
+    if (transactionCleanups.length === 1) {
+      doc.emit("beforeAllTransactions", [doc]);
+    }
+    doc.emit("beforeTransaction", [doc._transaction, doc]);
+  }
+  try {
+    result = f(doc._transaction);
+  } finally {
+    if (initialCall) {
+      const finishCleanup = doc._transaction === transactionCleanups[0];
+      doc._transaction = null;
+      if (finishCleanup) {
+        cleanupTransactions(transactionCleanups, 0);
+      }
+    }
+  }
+  return result;
+};
+function* lazyStructReaderGenerator(decoder) {
+  const numOfStateUpdates = readVarUint(decoder.restDecoder);
+  for (let i = 0;i < numOfStateUpdates; i++) {
+    const numberOfStructs = readVarUint(decoder.restDecoder);
+    const client = decoder.readClient();
+    let clock = readVarUint(decoder.restDecoder);
+    for (let i = 0;i < numberOfStructs; i++) {
+      const info = decoder.readInfo();
+      if (info === 10) {
+        const len = readVarUint(decoder.restDecoder);
+        yield new Skip(createID(client, clock), len);
+        clock += len;
+      } else if ((BITS5 & info) !== 0) {
+        const cantCopyParentInfo = (info & (BIT7 | BIT8)) === 0;
+        const struct = new Item(createID(client, clock), null, (info & BIT8) === BIT8 ? decoder.readLeftID() : null, null, (info & BIT7) === BIT7 ? decoder.readRightID() : null, cantCopyParentInfo ? decoder.readParentInfo() ? decoder.readString() : decoder.readLeftID() : null, cantCopyParentInfo && (info & BIT6) === BIT6 ? decoder.readString() : null, readItemContent(decoder, info));
+        yield struct;
+        clock += struct.length;
+      } else {
+        const len = decoder.readLen();
+        yield new GC(createID(client, clock), len);
+        clock += len;
+      }
+    }
+  }
+}
+
+class LazyStructReader {
+  constructor(decoder, filterSkips) {
+    this.gen = lazyStructReaderGenerator(decoder);
+    this.curr = null;
+    this.done = false;
+    this.filterSkips = filterSkips;
+    this.next();
+  }
+  next() {
+    do {
+      this.curr = this.gen.next().value || null;
+    } while (this.filterSkips && this.curr !== null && this.curr.constructor === Skip);
+    return this.curr;
+  }
+}
+class LazyStructWriter {
+  constructor(encoder) {
+    this.currClient = 0;
+    this.startClock = 0;
+    this.written = 0;
+    this.encoder = encoder;
+    this.clientStructs = [];
+  }
+}
+var mergeUpdates = (updates) => mergeUpdatesV2(updates, UpdateDecoderV1, UpdateEncoderV1);
+var sliceStruct = (left, diff) => {
+  if (left.constructor === GC) {
+    const { client, clock } = left.id;
+    return new GC(createID(client, clock + diff), left.length - diff);
+  } else if (left.constructor === Skip) {
+    const { client, clock } = left.id;
+    return new Skip(createID(client, clock + diff), left.length - diff);
+  } else {
+    const leftItem = left;
+    const { client, clock } = leftItem.id;
+    return new Item(createID(client, clock + diff), null, createID(client, clock + diff - 1), null, leftItem.rightOrigin, leftItem.parent, leftItem.parentSub, leftItem.content.splice(diff));
+  }
+};
+var mergeUpdatesV2 = (updates, YDecoder = UpdateDecoderV2, YEncoder = UpdateEncoderV2) => {
+  if (updates.length === 1) {
+    return updates[0];
+  }
+  const updateDecoders = updates.map((update) => new YDecoder(createDecoder(update)));
+  let lazyStructDecoders = updateDecoders.map((decoder) => new LazyStructReader(decoder, true));
+  let currWrite = null;
+  const updateEncoder = new YEncoder;
+  const lazyStructEncoder = new LazyStructWriter(updateEncoder);
+  while (true) {
+    lazyStructDecoders = lazyStructDecoders.filter((dec) => dec.curr !== null);
+    lazyStructDecoders.sort((dec1, dec2) => {
+      if (dec1.curr.id.client === dec2.curr.id.client) {
+        const clockDiff = dec1.curr.id.clock - dec2.curr.id.clock;
+        if (clockDiff === 0) {
+          return dec1.curr.constructor === dec2.curr.constructor ? 0 : dec1.curr.constructor === Skip ? 1 : -1;
+        } else {
+          return clockDiff;
+        }
+      } else {
+        return dec2.curr.id.client - dec1.curr.id.client;
+      }
+    });
+    if (lazyStructDecoders.length === 0) {
+      break;
+    }
+    const currDecoder = lazyStructDecoders[0];
+    const firstClient = currDecoder.curr.id.client;
+    if (currWrite !== null) {
+      let curr = currDecoder.curr;
+      let iterated = false;
+      while (curr !== null && curr.id.clock + curr.length <= currWrite.struct.id.clock + currWrite.struct.length && curr.id.client >= currWrite.struct.id.client) {
+        curr = currDecoder.next();
+        iterated = true;
+      }
+      if (curr === null || curr.id.client !== firstClient || iterated && curr.id.clock > currWrite.struct.id.clock + currWrite.struct.length) {
+        continue;
+      }
+      if (firstClient !== currWrite.struct.id.client) {
+        writeStructToLazyStructWriter(lazyStructEncoder, currWrite.struct, currWrite.offset);
+        currWrite = { struct: curr, offset: 0 };
+        currDecoder.next();
+      } else {
+        if (currWrite.struct.id.clock + currWrite.struct.length < curr.id.clock) {
+          if (currWrite.struct.constructor === Skip) {
+            currWrite.struct.length = curr.id.clock + curr.length - currWrite.struct.id.clock;
+          } else {
+            writeStructToLazyStructWriter(lazyStructEncoder, currWrite.struct, currWrite.offset);
+            const diff = curr.id.clock - currWrite.struct.id.clock - currWrite.struct.length;
+            const struct = new Skip(createID(firstClient, currWrite.struct.id.clock + currWrite.struct.length), diff);
+            currWrite = { struct, offset: 0 };
+          }
+        } else {
+          const diff = currWrite.struct.id.clock + currWrite.struct.length - curr.id.clock;
+          if (diff > 0) {
+            if (currWrite.struct.constructor === Skip) {
+              currWrite.struct.length -= diff;
+            } else {
+              curr = sliceStruct(curr, diff);
+            }
+          }
+          if (!currWrite.struct.mergeWith(curr)) {
+            writeStructToLazyStructWriter(lazyStructEncoder, currWrite.struct, currWrite.offset);
+            currWrite = { struct: curr, offset: 0 };
+            currDecoder.next();
+          }
+        }
+      }
+    } else {
+      currWrite = { struct: currDecoder.curr, offset: 0 };
+      currDecoder.next();
+    }
+    for (let next = currDecoder.curr;next !== null && next.id.client === firstClient && next.id.clock === currWrite.struct.id.clock + currWrite.struct.length && next.constructor !== Skip; next = currDecoder.next()) {
+      writeStructToLazyStructWriter(lazyStructEncoder, currWrite.struct, currWrite.offset);
+      currWrite = { struct: next, offset: 0 };
+    }
+  }
+  if (currWrite !== null) {
+    writeStructToLazyStructWriter(lazyStructEncoder, currWrite.struct, currWrite.offset);
+    currWrite = null;
+  }
+  finishLazyStructWriting(lazyStructEncoder);
+  const dss = updateDecoders.map((decoder) => readDeleteSet(decoder));
+  const ds = mergeDeleteSets(dss);
+  writeDeleteSet(updateEncoder, ds);
+  return updateEncoder.toUint8Array();
+};
+var diffUpdateV2 = (update, sv, YDecoder = UpdateDecoderV2, YEncoder = UpdateEncoderV2) => {
+  const state = decodeStateVector(sv);
+  const encoder = new YEncoder;
+  const lazyStructWriter = new LazyStructWriter(encoder);
+  const decoder = new YDecoder(createDecoder(update));
+  const reader = new LazyStructReader(decoder, false);
+  while (reader.curr) {
+    const curr = reader.curr;
+    const currClient = curr.id.client;
+    const svClock = state.get(currClient) || 0;
+    if (reader.curr.constructor === Skip) {
+      reader.next();
+      continue;
+    }
+    if (curr.id.clock + curr.length > svClock) {
+      writeStructToLazyStructWriter(lazyStructWriter, curr, max(svClock - curr.id.clock, 0));
+      reader.next();
+      while (reader.curr && reader.curr.id.client === currClient) {
+        writeStructToLazyStructWriter(lazyStructWriter, reader.curr, 0);
+        reader.next();
+      }
+    } else {
+      while (reader.curr && reader.curr.id.client === currClient && reader.curr.id.clock + reader.curr.length <= svClock) {
+        reader.next();
+      }
+    }
+  }
+  finishLazyStructWriting(lazyStructWriter);
+  const ds = readDeleteSet(decoder);
+  writeDeleteSet(encoder, ds);
+  return encoder.toUint8Array();
+};
+var flushLazyStructWriter = (lazyWriter) => {
+  if (lazyWriter.written > 0) {
+    lazyWriter.clientStructs.push({ written: lazyWriter.written, restEncoder: toUint8Array(lazyWriter.encoder.restEncoder) });
+    lazyWriter.encoder.restEncoder = createEncoder();
+    lazyWriter.written = 0;
+  }
+};
+var writeStructToLazyStructWriter = (lazyWriter, struct, offset) => {
+  if (lazyWriter.written > 0 && lazyWriter.currClient !== struct.id.client) {
+    flushLazyStructWriter(lazyWriter);
+  }
+  if (lazyWriter.written === 0) {
+    lazyWriter.currClient = struct.id.client;
+    lazyWriter.encoder.writeClient(struct.id.client);
+    writeVarUint(lazyWriter.encoder.restEncoder, struct.id.clock + offset);
+  }
+  struct.write(lazyWriter.encoder, offset);
+  lazyWriter.written++;
+};
+var finishLazyStructWriting = (lazyWriter) => {
+  flushLazyStructWriter(lazyWriter);
+  const restEncoder = lazyWriter.encoder.restEncoder;
+  writeVarUint(restEncoder, lazyWriter.clientStructs.length);
+  for (let i = 0;i < lazyWriter.clientStructs.length; i++) {
+    const partStructs = lazyWriter.clientStructs[i];
+    writeVarUint(restEncoder, partStructs.written);
+    writeUint8Array(restEncoder, partStructs.restEncoder);
+  }
+};
+var convertUpdateFormat = (update, blockTransformer, YDecoder, YEncoder) => {
+  const updateDecoder = new YDecoder(createDecoder(update));
+  const lazyDecoder = new LazyStructReader(updateDecoder, false);
+  const updateEncoder = new YEncoder;
+  const lazyWriter = new LazyStructWriter(updateEncoder);
+  for (let curr = lazyDecoder.curr;curr !== null; curr = lazyDecoder.next()) {
+    writeStructToLazyStructWriter(lazyWriter, blockTransformer(curr), 0);
+  }
+  finishLazyStructWriting(lazyWriter);
+  const ds = readDeleteSet(updateDecoder);
+  writeDeleteSet(updateEncoder, ds);
+  return updateEncoder.toUint8Array();
+};
+var convertUpdateFormatV2ToV1 = (update) => convertUpdateFormat(update, id2, UpdateDecoderV2, UpdateEncoderV1);
+var errorComputeChanges = "You must not compute changes after the event-handler fired.";
+
+class YEvent {
+  constructor(target, transaction) {
+    this.target = target;
+    this.currentTarget = target;
+    this.transaction = transaction;
+    this._changes = null;
+    this._keys = null;
+    this._delta = null;
+    this._path = null;
+  }
+  get path() {
+    return this._path || (this._path = getPathTo(this.currentTarget, this.target));
+  }
+  deletes(struct) {
+    return isDeleted(this.transaction.deleteSet, struct.id);
+  }
+  get keys() {
+    if (this._keys === null) {
+      if (this.transaction.doc._transactionCleanups.length === 0) {
+        throw create3(errorComputeChanges);
+      }
+      const keys = new Map;
+      const target = this.target;
+      const changed = this.transaction.changed.get(target);
+      changed.forEach((key) => {
+        if (key !== null) {
+          const item = target._map.get(key);
+          let action;
+          let oldValue;
+          if (this.adds(item)) {
+            let prev = item.left;
+            while (prev !== null && this.adds(prev)) {
+              prev = prev.left;
+            }
+            if (this.deletes(item)) {
+              if (prev !== null && this.deletes(prev)) {
+                action = "delete";
+                oldValue = last(prev.content.getContent());
+              } else {
+                return;
+              }
+            } else {
+              if (prev !== null && this.deletes(prev)) {
+                action = "update";
+                oldValue = last(prev.content.getContent());
+              } else {
+                action = "add";
+                oldValue = undefined;
+              }
+            }
+          } else {
+            if (this.deletes(item)) {
+              action = "delete";
+              oldValue = last(item.content.getContent());
+            } else {
+              return;
+            }
+          }
+          keys.set(key, { action, oldValue });
+        }
+      });
+      this._keys = keys;
+    }
+    return this._keys;
+  }
+  get delta() {
+    return this.changes.delta;
+  }
+  adds(struct) {
+    return struct.id.clock >= (this.transaction.beforeState.get(struct.id.client) || 0);
+  }
+  get changes() {
+    let changes = this._changes;
+    if (changes === null) {
+      if (this.transaction.doc._transactionCleanups.length === 0) {
+        throw create3(errorComputeChanges);
+      }
+      const target = this.target;
+      const added = create2();
+      const deleted = create2();
+      const delta = [];
+      changes = {
+        added,
+        deleted,
+        delta,
+        keys: this.keys
+      };
+      const changed = this.transaction.changed.get(target);
+      if (changed.has(null)) {
+        let lastOp = null;
+        const packOp = () => {
+          if (lastOp) {
+            delta.push(lastOp);
+          }
+        };
+        for (let item = target._start;item !== null; item = item.right) {
+          if (item.deleted) {
+            if (this.deletes(item) && !this.adds(item)) {
+              if (lastOp === null || lastOp.delete === undefined) {
+                packOp();
+                lastOp = { delete: 0 };
+              }
+              lastOp.delete += item.length;
+              deleted.add(item);
+            }
+          } else {
+            if (this.adds(item)) {
+              if (lastOp === null || lastOp.insert === undefined) {
+                packOp();
+                lastOp = { insert: [] };
+              }
+              lastOp.insert = lastOp.insert.concat(item.content.getContent());
+              added.add(item);
+            } else {
+              if (lastOp === null || lastOp.retain === undefined) {
+                packOp();
+                lastOp = { retain: 0 };
+              }
+              lastOp.retain += item.length;
+            }
+          }
+        }
+        if (lastOp !== null && lastOp.retain === undefined) {
+          packOp();
+        }
+      }
+      this._changes = changes;
+    }
+    return changes;
+  }
+}
+var getPathTo = (parent, child) => {
+  const path = [];
+  while (child._item !== null && child !== parent) {
+    if (child._item.parentSub !== null) {
+      path.unshift(child._item.parentSub);
+    } else {
+      let i = 0;
+      let c = child._item.parent._start;
+      while (c !== child._item && c !== null) {
+        if (!c.deleted && c.countable) {
+          i += c.length;
+        }
+        c = c.right;
+      }
+      path.unshift(i);
+    }
+    child = child._item.parent;
+  }
+  return path;
+};
+var warnPrematureAccess = () => {
+  warn("Invalid access: Add Yjs type to a document before reading data.");
+};
+var maxSearchMarker = 80;
+var globalSearchMarkerTimestamp = 0;
+
+class ArraySearchMarker {
+  constructor(p, index) {
+    p.marker = true;
+    this.p = p;
+    this.index = index;
+    this.timestamp = globalSearchMarkerTimestamp++;
+  }
+}
+var refreshMarkerTimestamp = (marker) => {
+  marker.timestamp = globalSearchMarkerTimestamp++;
+};
+var overwriteMarker = (marker, p, index) => {
+  marker.p.marker = false;
+  marker.p = p;
+  p.marker = true;
+  marker.index = index;
+  marker.timestamp = globalSearchMarkerTimestamp++;
+};
+var markPosition = (searchMarker, p, index) => {
+  if (searchMarker.length >= maxSearchMarker) {
+    const marker = searchMarker.reduce((a, b) => a.timestamp < b.timestamp ? a : b);
+    overwriteMarker(marker, p, index);
+    return marker;
+  } else {
+    const pm = new ArraySearchMarker(p, index);
+    searchMarker.push(pm);
+    return pm;
+  }
+};
+var findMarker = (yarray, index) => {
+  if (yarray._start === null || index === 0 || yarray._searchMarker === null) {
+    return null;
+  }
+  const marker = yarray._searchMarker.length === 0 ? null : yarray._searchMarker.reduce((a, b) => abs(index - a.index) < abs(index - b.index) ? a : b);
+  let p = yarray._start;
+  let pindex = 0;
+  if (marker !== null) {
+    p = marker.p;
+    pindex = marker.index;
+    refreshMarkerTimestamp(marker);
+  }
+  while (p.right !== null && pindex < index) {
+    if (!p.deleted && p.countable) {
+      if (index < pindex + p.length) {
+        break;
+      }
+      pindex += p.length;
+    }
+    p = p.right;
+  }
+  while (p.left !== null && pindex > index) {
+    p = p.left;
+    if (!p.deleted && p.countable) {
+      pindex -= p.length;
+    }
+  }
+  while (p.left !== null && p.left.id.client === p.id.client && p.left.id.clock + p.left.length === p.id.clock) {
+    p = p.left;
+    if (!p.deleted && p.countable) {
+      pindex -= p.length;
+    }
+  }
+  if (marker !== null && abs(marker.index - pindex) < p.parent.length / maxSearchMarker) {
+    overwriteMarker(marker, p, pindex);
+    return marker;
+  } else {
+    return markPosition(yarray._searchMarker, p, pindex);
+  }
+};
+var updateMarkerChanges = (searchMarker, index, len) => {
+  for (let i = searchMarker.length - 1;i >= 0; i--) {
+    const m = searchMarker[i];
+    if (len > 0) {
+      let p = m.p;
+      p.marker = false;
+      while (p && (p.deleted || !p.countable)) {
+        p = p.left;
+        if (p && !p.deleted && p.countable) {
+          m.index -= p.length;
+        }
+      }
+      if (p === null || p.marker === true) {
+        searchMarker.splice(i, 1);
+        continue;
+      }
+      m.p = p;
+      p.marker = true;
+    }
+    if (index < m.index || len > 0 && index === m.index) {
+      m.index = max(index, m.index + len);
+    }
+  }
+};
+var callTypeObservers = (type, transaction, event) => {
+  const changedType = type;
+  const changedParentTypes = transaction.changedParentTypes;
+  while (true) {
+    setIfUndefined(changedParentTypes, type, () => []).push(event);
+    if (type._item === null) {
+      break;
+    }
+    type = type._item.parent;
+  }
+  callEventHandlerListeners(changedType._eH, event, transaction);
+};
+
+class AbstractType {
+  constructor() {
+    this._item = null;
+    this._map = new Map;
+    this._start = null;
+    this.doc = null;
+    this._length = 0;
+    this._eH = createEventHandler();
+    this._dEH = createEventHandler();
+    this._searchMarker = null;
+  }
+  get parent() {
+    return this._item ? this._item.parent : null;
+  }
+  _integrate(y, item) {
+    this.doc = y;
+    this._item = item;
+  }
+  _copy() {
+    throw methodUnimplemented();
+  }
+  clone() {
+    throw methodUnimplemented();
+  }
+  _write(_encoder) {}
+  get _first() {
+    let n = this._start;
+    while (n !== null && n.deleted) {
+      n = n.right;
+    }
+    return n;
+  }
+  _callObserver(transaction, _parentSubs) {
+    if (!transaction.local && this._searchMarker) {
+      this._searchMarker.length = 0;
+    }
+  }
+  observe(f) {
+    addEventHandlerListener(this._eH, f);
+  }
+  observeDeep(f) {
+    addEventHandlerListener(this._dEH, f);
+  }
+  unobserve(f) {
+    removeEventHandlerListener(this._eH, f);
+  }
+  unobserveDeep(f) {
+    removeEventHandlerListener(this._dEH, f);
+  }
+  toJSON() {}
+}
+var typeListSlice = (type, start, end) => {
+  type.doc ?? warnPrematureAccess();
+  if (start < 0) {
+    start = type._length + start;
+  }
+  if (end < 0) {
+    end = type._length + end;
+  }
+  let len = end - start;
+  const cs = [];
+  let n = type._start;
+  while (n !== null && len > 0) {
+    if (n.countable && !n.deleted) {
+      const c = n.content.getContent();
+      if (c.length <= start) {
+        start -= c.length;
+      } else {
+        for (let i = start;i < c.length && len > 0; i++) {
+          cs.push(c[i]);
+          len--;
+        }
+        start = 0;
+      }
+    }
+    n = n.right;
+  }
+  return cs;
+};
+var typeListToArray = (type) => {
+  type.doc ?? warnPrematureAccess();
+  const cs = [];
+  let n = type._start;
+  while (n !== null) {
+    if (n.countable && !n.deleted) {
+      const c = n.content.getContent();
+      for (let i = 0;i < c.length; i++) {
+        cs.push(c[i]);
+      }
+    }
+    n = n.right;
+  }
+  return cs;
+};
+var typeListForEach = (type, f) => {
+  let index = 0;
+  let n = type._start;
+  type.doc ?? warnPrematureAccess();
+  while (n !== null) {
+    if (n.countable && !n.deleted) {
+      const c = n.content.getContent();
+      for (let i = 0;i < c.length; i++) {
+        f(c[i], index++, type);
+      }
+    }
+    n = n.right;
+  }
+};
+var typeListMap = (type, f) => {
+  const result = [];
+  typeListForEach(type, (c, i) => {
+    result.push(f(c, i, type));
+  });
+  return result;
+};
+var typeListCreateIterator = (type) => {
+  let n = type._start;
+  let currentContent = null;
+  let currentContentIndex = 0;
+  return {
+    [Symbol.iterator]() {
+      return this;
+    },
+    next: () => {
+      if (currentContent === null) {
+        while (n !== null && n.deleted) {
+          n = n.right;
+        }
+        if (n === null) {
+          return {
+            done: true,
+            value: undefined
+          };
+        }
+        currentContent = n.content.getContent();
+        currentContentIndex = 0;
+        n = n.right;
+      }
+      const value = currentContent[currentContentIndex++];
+      if (currentContent.length <= currentContentIndex) {
+        currentContent = null;
+      }
+      return {
+        done: false,
+        value
+      };
+    }
+  };
+};
+var typeListGet = (type, index) => {
+  type.doc ?? warnPrematureAccess();
+  const marker = findMarker(type, index);
+  let n = type._start;
+  if (marker !== null) {
+    n = marker.p;
+    index -= marker.index;
+  }
+  for (;n !== null; n = n.right) {
+    if (!n.deleted && n.countable) {
+      if (index < n.length) {
+        return n.content.getContent()[index];
+      }
+      index -= n.length;
+    }
+  }
+};
+var typeListInsertGenericsAfter = (transaction, parent, referenceItem, content) => {
+  let left = referenceItem;
+  const doc = transaction.doc;
+  const ownClientId = doc.clientID;
+  const store = doc.store;
+  const right = referenceItem === null ? parent._start : referenceItem.right;
+  let jsonContent = [];
+  const packJsonContent = () => {
+    if (jsonContent.length > 0) {
+      left = new Item(createID(ownClientId, getState(store, ownClientId)), left, left && left.lastId, right, right && right.id, parent, null, new ContentAny(jsonContent));
+      left.integrate(transaction, 0);
+      jsonContent = [];
+    }
+  };
+  content.forEach((c) => {
+    if (c === null) {
+      jsonContent.push(c);
+    } else {
+      switch (c.constructor) {
+        case Number:
+        case Object:
+        case Boolean:
+        case Array:
+        case String:
+          jsonContent.push(c);
+          break;
+        default:
+          packJsonContent();
+          switch (c.constructor) {
+            case Uint8Array:
+            case ArrayBuffer:
+              left = new Item(createID(ownClientId, getState(store, ownClientId)), left, left && left.lastId, right, right && right.id, parent, null, new ContentBinary(new Uint8Array(c)));
+              left.integrate(transaction, 0);
+              break;
+            case Doc:
+              left = new Item(createID(ownClientId, getState(store, ownClientId)), left, left && left.lastId, right, right && right.id, parent, null, new ContentDoc(c));
+              left.integrate(transaction, 0);
+              break;
+            default:
+              if (c instanceof AbstractType) {
+                left = new Item(createID(ownClientId, getState(store, ownClientId)), left, left && left.lastId, right, right && right.id, parent, null, new ContentType(c));
+                left.integrate(transaction, 0);
+              } else {
+                throw new Error("Unexpected content type in insert operation");
+              }
+          }
+      }
+    }
+  });
+  packJsonContent();
+};
+var lengthExceeded = () => create3("Length exceeded!");
+var typeListInsertGenerics = (transaction, parent, index, content) => {
+  if (index > parent._length) {
+    throw lengthExceeded();
+  }
+  if (index === 0) {
+    if (parent._searchMarker) {
+      updateMarkerChanges(parent._searchMarker, index, content.length);
+    }
+    return typeListInsertGenericsAfter(transaction, parent, null, content);
+  }
+  const startIndex = index;
+  const marker = findMarker(parent, index);
+  let n = parent._start;
+  if (marker !== null) {
+    n = marker.p;
+    index -= marker.index;
+    if (index === 0) {
+      n = n.prev;
+      index += n && n.countable && !n.deleted ? n.length : 0;
+    }
+  }
+  for (;n !== null; n = n.right) {
+    if (!n.deleted && n.countable) {
+      if (index <= n.length) {
+        if (index < n.length) {
+          getItemCleanStart(transaction, createID(n.id.client, n.id.clock + index));
+        }
+        break;
+      }
+      index -= n.length;
+    }
+  }
+  if (parent._searchMarker) {
+    updateMarkerChanges(parent._searchMarker, startIndex, content.length);
+  }
+  return typeListInsertGenericsAfter(transaction, parent, n, content);
+};
+var typeListPushGenerics = (transaction, parent, content) => {
+  const marker = (parent._searchMarker || []).reduce((maxMarker, currMarker) => currMarker.index > maxMarker.index ? currMarker : maxMarker, { index: 0, p: parent._start });
+  let n = marker.p;
+  if (n) {
+    while (n.right) {
+      n = n.right;
+    }
+  }
+  return typeListInsertGenericsAfter(transaction, parent, n, content);
+};
+var typeListDelete = (transaction, parent, index, length) => {
+  if (length === 0) {
+    return;
+  }
+  const startIndex = index;
+  const startLength = length;
+  const marker = findMarker(parent, index);
+  let n = parent._start;
+  if (marker !== null) {
+    n = marker.p;
+    index -= marker.index;
+  }
+  for (;n !== null && index > 0; n = n.right) {
+    if (!n.deleted && n.countable) {
+      if (index < n.length) {
+        getItemCleanStart(transaction, createID(n.id.client, n.id.clock + index));
+      }
+      index -= n.length;
+    }
+  }
+  while (length > 0 && n !== null) {
+    if (!n.deleted) {
+      if (length < n.length) {
+        getItemCleanStart(transaction, createID(n.id.client, n.id.clock + length));
+      }
+      n.delete(transaction);
+      length -= n.length;
+    }
+    n = n.right;
+  }
+  if (length > 0) {
+    throw lengthExceeded();
+  }
+  if (parent._searchMarker) {
+    updateMarkerChanges(parent._searchMarker, startIndex, -startLength + length);
+  }
+};
+var typeMapDelete = (transaction, parent, key) => {
+  const c = parent._map.get(key);
+  if (c !== undefined) {
+    c.delete(transaction);
+  }
+};
+var typeMapSet = (transaction, parent, key, value) => {
+  const left = parent._map.get(key) || null;
+  const doc = transaction.doc;
+  const ownClientId = doc.clientID;
+  let content;
+  if (value == null) {
+    content = new ContentAny([value]);
+  } else {
+    switch (value.constructor) {
+      case Number:
+      case Object:
+      case Boolean:
+      case Array:
+      case String:
+      case Date:
+      case BigInt:
+        content = new ContentAny([value]);
+        break;
+      case Uint8Array:
+        content = new ContentBinary(value);
+        break;
+      case Doc:
+        content = new ContentDoc(value);
+        break;
+      default:
+        if (value instanceof AbstractType) {
+          content = new ContentType(value);
+        } else {
+          throw new Error("Unexpected content type");
+        }
+    }
+  }
+  new Item(createID(ownClientId, getState(doc.store, ownClientId)), left, left && left.lastId, null, null, parent, key, content).integrate(transaction, 0);
+};
+var typeMapGet = (parent, key) => {
+  parent.doc ?? warnPrematureAccess();
+  const val = parent._map.get(key);
+  return val !== undefined && !val.deleted ? val.content.getContent()[val.length - 1] : undefined;
+};
+var typeMapGetAll = (parent) => {
+  const res = {};
+  parent.doc ?? warnPrematureAccess();
+  parent._map.forEach((value, key) => {
+    if (!value.deleted) {
+      res[key] = value.content.getContent()[value.length - 1];
+    }
+  });
+  return res;
+};
+var typeMapHas = (parent, key) => {
+  parent.doc ?? warnPrematureAccess();
+  const val = parent._map.get(key);
+  return val !== undefined && !val.deleted;
+};
+var typeMapGetAllSnapshot = (parent, snapshot) => {
+  const res = {};
+  parent._map.forEach((value, key) => {
+    let v = value;
+    while (v !== null && (!snapshot.sv.has(v.id.client) || v.id.clock >= (snapshot.sv.get(v.id.client) || 0))) {
+      v = v.left;
+    }
+    if (v !== null && isVisible(v, snapshot)) {
+      res[key] = v.content.getContent()[v.length - 1];
+    }
+  });
+  return res;
+};
+var createMapIterator = (type) => {
+  type.doc ?? warnPrematureAccess();
+  return iteratorFilter(type._map.entries(), (entry) => !entry[1].deleted);
+};
+
+class YArrayEvent extends YEvent {
+}
+
+class YArray extends AbstractType {
+  constructor() {
+    super();
+    this._prelimContent = [];
+    this._searchMarker = [];
+  }
+  static from(items) {
+    const a = new YArray;
+    a.push(items);
+    return a;
+  }
+  _integrate(y, item) {
+    super._integrate(y, item);
+    this.insert(0, this._prelimContent);
+    this._prelimContent = null;
+  }
+  _copy() {
+    return new YArray;
+  }
+  clone() {
+    const arr = new YArray;
+    arr.insert(0, this.toArray().map((el) => el instanceof AbstractType ? el.clone() : el));
+    return arr;
+  }
+  get length() {
+    this.doc ?? warnPrematureAccess();
+    return this._length;
+  }
+  _callObserver(transaction, parentSubs) {
+    super._callObserver(transaction, parentSubs);
+    callTypeObservers(this, transaction, new YArrayEvent(this, transaction));
+  }
+  insert(index, content) {
+    if (this.doc !== null) {
+      transact(this.doc, (transaction) => {
+        typeListInsertGenerics(transaction, this, index, content);
+      });
+    } else {
+      this._prelimContent.splice(index, 0, ...content);
+    }
+  }
+  push(content) {
+    if (this.doc !== null) {
+      transact(this.doc, (transaction) => {
+        typeListPushGenerics(transaction, this, content);
+      });
+    } else {
+      this._prelimContent.push(...content);
+    }
+  }
+  unshift(content) {
+    this.insert(0, content);
+  }
+  delete(index, length = 1) {
+    if (this.doc !== null) {
+      transact(this.doc, (transaction) => {
+        typeListDelete(transaction, this, index, length);
+      });
+    } else {
+      this._prelimContent.splice(index, length);
+    }
+  }
+  get(index) {
+    return typeListGet(this, index);
+  }
+  toArray() {
+    return typeListToArray(this);
+  }
+  slice(start = 0, end = this.length) {
+    return typeListSlice(this, start, end);
+  }
+  toJSON() {
+    return this.map((c) => c instanceof AbstractType ? c.toJSON() : c);
+  }
+  map(f) {
+    return typeListMap(this, f);
+  }
+  forEach(f) {
+    typeListForEach(this, f);
+  }
+  [Symbol.iterator]() {
+    return typeListCreateIterator(this);
+  }
+  _write(encoder) {
+    encoder.writeTypeRef(YArrayRefID);
+  }
+}
+var readYArray = (_decoder) => new YArray;
+
+class YMapEvent extends YEvent {
+  constructor(ymap, transaction, subs) {
+    super(ymap, transaction);
+    this.keysChanged = subs;
+  }
+}
+
+class YMap extends AbstractType {
+  constructor(entries) {
+    super();
+    this._prelimContent = null;
+    if (entries === undefined) {
+      this._prelimContent = new Map;
+    } else {
+      this._prelimContent = new Map(entries);
+    }
+  }
+  _integrate(y, item) {
+    super._integrate(y, item);
+    this._prelimContent.forEach((value, key) => {
+      this.set(key, value);
+    });
+    this._prelimContent = null;
+  }
+  _copy() {
+    return new YMap;
+  }
+  clone() {
+    const map = new YMap;
+    this.forEach((value, key) => {
+      map.set(key, value instanceof AbstractType ? value.clone() : value);
+    });
+    return map;
+  }
+  _callObserver(transaction, parentSubs) {
+    callTypeObservers(this, transaction, new YMapEvent(this, transaction, parentSubs));
+  }
+  toJSON() {
+    this.doc ?? warnPrematureAccess();
+    const map = {};
+    this._map.forEach((item, key) => {
+      if (!item.deleted) {
+        const v = item.content.getContent()[item.length - 1];
+        map[key] = v instanceof AbstractType ? v.toJSON() : v;
+      }
+    });
+    return map;
+  }
+  get size() {
+    return [...createMapIterator(this)].length;
+  }
+  keys() {
+    return iteratorMap(createMapIterator(this), (v) => v[0]);
+  }
+  values() {
+    return iteratorMap(createMapIterator(this), (v) => v[1].content.getContent()[v[1].length - 1]);
+  }
+  entries() {
+    return iteratorMap(createMapIterator(this), (v) => [v[0], v[1].content.getContent()[v[1].length - 1]]);
+  }
+  forEach(f) {
+    this.doc ?? warnPrematureAccess();
+    this._map.forEach((item, key) => {
+      if (!item.deleted) {
+        f(item.content.getContent()[item.length - 1], key, this);
+      }
+    });
+  }
+  [Symbol.iterator]() {
+    return this.entries();
+  }
+  delete(key) {
+    if (this.doc !== null) {
+      transact(this.doc, (transaction) => {
+        typeMapDelete(transaction, this, key);
+      });
+    } else {
+      this._prelimContent.delete(key);
+    }
+  }
+  set(key, value) {
+    if (this.doc !== null) {
+      transact(this.doc, (transaction) => {
+        typeMapSet(transaction, this, key, value);
+      });
+    } else {
+      this._prelimContent.set(key, value);
+    }
+    return value;
+  }
+  get(key) {
+    return typeMapGet(this, key);
+  }
+  has(key) {
+    return typeMapHas(this, key);
+  }
+  clear() {
+    if (this.doc !== null) {
+      transact(this.doc, (transaction) => {
+        this.forEach(function(_value, key, map) {
+          typeMapDelete(transaction, map, key);
+        });
+      });
+    } else {
+      this._prelimContent.clear();
+    }
+  }
+  _write(encoder) {
+    encoder.writeTypeRef(YMapRefID);
+  }
+}
+var readYMap = (_decoder) => new YMap;
+var equalAttrs = (a, b) => a === b || typeof a === "object" && typeof b === "object" && a && b && equalFlat(a, b);
+
+class ItemTextListPosition {
+  constructor(left, right, index, currentAttributes) {
+    this.left = left;
+    this.right = right;
+    this.index = index;
+    this.currentAttributes = currentAttributes;
+  }
+  forward() {
+    if (this.right === null) {
+      unexpectedCase();
+    }
+    switch (this.right.content.constructor) {
+      case ContentFormat:
+        if (!this.right.deleted) {
+          updateCurrentAttributes(this.currentAttributes, this.right.content);
+        }
+        break;
+      default:
+        if (!this.right.deleted) {
+          this.index += this.right.length;
+        }
+        break;
+    }
+    this.left = this.right;
+    this.right = this.right.right;
+  }
+}
+var findNextPosition = (transaction, pos, count) => {
+  while (pos.right !== null && count > 0) {
+    switch (pos.right.content.constructor) {
+      case ContentFormat:
+        if (!pos.right.deleted) {
+          updateCurrentAttributes(pos.currentAttributes, pos.right.content);
+        }
+        break;
+      default:
+        if (!pos.right.deleted) {
+          if (count < pos.right.length) {
+            getItemCleanStart(transaction, createID(pos.right.id.client, pos.right.id.clock + count));
+          }
+          pos.index += pos.right.length;
+          count -= pos.right.length;
+        }
+        break;
+    }
+    pos.left = pos.right;
+    pos.right = pos.right.right;
+  }
+  return pos;
+};
+var findPosition = (transaction, parent, index, useSearchMarker) => {
+  const currentAttributes = new Map;
+  const marker = useSearchMarker ? findMarker(parent, index) : null;
+  if (marker) {
+    const pos = new ItemTextListPosition(marker.p.left, marker.p, marker.index, currentAttributes);
+    return findNextPosition(transaction, pos, index - marker.index);
+  } else {
+    const pos = new ItemTextListPosition(null, parent._start, 0, currentAttributes);
+    return findNextPosition(transaction, pos, index);
+  }
+};
+var insertNegatedAttributes = (transaction, parent, currPos, negatedAttributes) => {
+  while (currPos.right !== null && (currPos.right.deleted === true || currPos.right.content.constructor === ContentFormat && equalAttrs(negatedAttributes.get(currPos.right.content.key), currPos.right.content.value))) {
+    if (!currPos.right.deleted) {
+      negatedAttributes.delete(currPos.right.content.key);
+    }
+    currPos.forward();
+  }
+  const doc = transaction.doc;
+  const ownClientId = doc.clientID;
+  negatedAttributes.forEach((val, key) => {
+    const left = currPos.left;
+    const right = currPos.right;
+    const nextFormat = new Item(createID(ownClientId, getState(doc.store, ownClientId)), left, left && left.lastId, right, right && right.id, parent, null, new ContentFormat(key, val));
+    nextFormat.integrate(transaction, 0);
+    currPos.right = nextFormat;
+    currPos.forward();
+  });
+};
+var updateCurrentAttributes = (currentAttributes, format) => {
+  const { key, value } = format;
+  if (value === null) {
+    currentAttributes.delete(key);
+  } else {
+    currentAttributes.set(key, value);
+  }
+};
+var minimizeAttributeChanges = (currPos, attributes) => {
+  while (true) {
+    if (currPos.right === null) {
+      break;
+    } else if (currPos.right.deleted || currPos.right.content.constructor === ContentFormat && equalAttrs(attributes[currPos.right.content.key] ?? null, currPos.right.content.value))
+      ;
+    else {
+      break;
+    }
+    currPos.forward();
+  }
+};
+var insertAttributes = (transaction, parent, currPos, attributes) => {
+  const doc = transaction.doc;
+  const ownClientId = doc.clientID;
+  const negatedAttributes = new Map;
+  for (const key in attributes) {
+    const val = attributes[key];
+    const currentVal = currPos.currentAttributes.get(key) ?? null;
+    if (!equalAttrs(currentVal, val)) {
+      negatedAttributes.set(key, currentVal);
+      const { left, right } = currPos;
+      currPos.right = new Item(createID(ownClientId, getState(doc.store, ownClientId)), left, left && left.lastId, right, right && right.id, parent, null, new ContentFormat(key, val));
+      currPos.right.integrate(transaction, 0);
+      currPos.forward();
+    }
+  }
+  return negatedAttributes;
+};
+var insertText = (transaction, parent, currPos, text, attributes) => {
+  currPos.currentAttributes.forEach((_val, key) => {
+    if (attributes[key] === undefined) {
+      attributes[key] = null;
+    }
+  });
+  const doc = transaction.doc;
+  const ownClientId = doc.clientID;
+  minimizeAttributeChanges(currPos, attributes);
+  const negatedAttributes = insertAttributes(transaction, parent, currPos, attributes);
+  const content = text.constructor === String ? new ContentString(text) : text instanceof AbstractType ? new ContentType(text) : new ContentEmbed(text);
+  let { left, right, index } = currPos;
+  if (parent._searchMarker) {
+    updateMarkerChanges(parent._searchMarker, currPos.index, content.getLength());
+  }
+  right = new Item(createID(ownClientId, getState(doc.store, ownClientId)), left, left && left.lastId, right, right && right.id, parent, null, content);
+  right.integrate(transaction, 0);
+  currPos.right = right;
+  currPos.index = index;
+  currPos.forward();
+  insertNegatedAttributes(transaction, parent, currPos, negatedAttributes);
+};
+var formatText = (transaction, parent, currPos, length, attributes) => {
+  const doc = transaction.doc;
+  const ownClientId = doc.clientID;
+  minimizeAttributeChanges(currPos, attributes);
+  const negatedAttributes = insertAttributes(transaction, parent, currPos, attributes);
+  iterationLoop:
+    while (currPos.right !== null && (length > 0 || negatedAttributes.size > 0 && (currPos.right.deleted || currPos.right.content.constructor === ContentFormat))) {
+      if (!currPos.right.deleted) {
+        switch (currPos.right.content.constructor) {
+          case ContentFormat: {
+            const { key, value } = currPos.right.content;
+            const attr = attributes[key];
+            if (attr !== undefined) {
+              if (equalAttrs(attr, value)) {
+                negatedAttributes.delete(key);
+              } else {
+                if (length === 0) {
+                  break iterationLoop;
+                }
+                negatedAttributes.set(key, value);
+              }
+              currPos.right.delete(transaction);
+            } else {
+              currPos.currentAttributes.set(key, value);
+            }
+            break;
+          }
+          default:
+            if (length < currPos.right.length) {
+              getItemCleanStart(transaction, createID(currPos.right.id.client, currPos.right.id.clock + length));
+            }
+            length -= currPos.right.length;
+            break;
+        }
+      }
+      currPos.forward();
+    }
+  if (length > 0) {
+    let newlines = "";
+    for (;length > 0; length--) {
+      newlines += `
+`;
+    }
+    currPos.right = new Item(createID(ownClientId, getState(doc.store, ownClientId)), currPos.left, currPos.left && currPos.left.lastId, currPos.right, currPos.right && currPos.right.id, parent, null, new ContentString(newlines));
+    currPos.right.integrate(transaction, 0);
+    currPos.forward();
+  }
+  insertNegatedAttributes(transaction, parent, currPos, negatedAttributes);
+};
+var cleanupFormattingGap = (transaction, start, curr, startAttributes, currAttributes) => {
+  let end = start;
+  const endFormats = create();
+  while (end && (!end.countable || end.deleted)) {
+    if (!end.deleted && end.content.constructor === ContentFormat) {
+      const cf = end.content;
+      endFormats.set(cf.key, cf);
+    }
+    end = end.right;
+  }
+  let cleanups = 0;
+  let reachedCurr = false;
+  while (start !== end) {
+    if (curr === start) {
+      reachedCurr = true;
+    }
+    if (!start.deleted) {
+      const content = start.content;
+      switch (content.constructor) {
+        case ContentFormat: {
+          const { key, value } = content;
+          const startAttrValue = startAttributes.get(key) ?? null;
+          if (endFormats.get(key) !== content || startAttrValue === value) {
+            start.delete(transaction);
+            cleanups++;
+            if (!reachedCurr && (currAttributes.get(key) ?? null) === value && startAttrValue !== value) {
+              if (startAttrValue === null) {
+                currAttributes.delete(key);
+              } else {
+                currAttributes.set(key, startAttrValue);
+              }
+            }
+          }
+          if (!reachedCurr && !start.deleted) {
+            updateCurrentAttributes(currAttributes, content);
+          }
+          break;
+        }
+      }
+    }
+    start = start.right;
+  }
+  return cleanups;
+};
+var cleanupContextlessFormattingGap = (transaction, item) => {
+  while (item && item.right && (item.right.deleted || !item.right.countable)) {
+    item = item.right;
+  }
+  const attrs = new Set;
+  while (item && (item.deleted || !item.countable)) {
+    if (!item.deleted && item.content.constructor === ContentFormat) {
+      const key = item.content.key;
+      if (attrs.has(key)) {
+        item.delete(transaction);
+      } else {
+        attrs.add(key);
+      }
+    }
+    item = item.left;
+  }
+};
+var cleanupYTextFormatting = (type) => {
+  let res = 0;
+  transact(type.doc, (transaction) => {
+    let start = type._start;
+    let end = type._start;
+    let startAttributes = create();
+    const currentAttributes = copy(startAttributes);
+    while (end) {
+      if (end.deleted === false) {
+        switch (end.content.constructor) {
+          case ContentFormat:
+            updateCurrentAttributes(currentAttributes, end.content);
+            break;
+          default:
+            res += cleanupFormattingGap(transaction, start, end, startAttributes, currentAttributes);
+            startAttributes = copy(currentAttributes);
+            start = end;
+            break;
+        }
+      }
+      end = end.right;
+    }
+  });
+  return res;
+};
+var cleanupYTextAfterTransaction = (transaction) => {
+  const needFullCleanup = new Set;
+  const doc = transaction.doc;
+  for (const [client, afterClock] of transaction.afterState.entries()) {
+    const clock = transaction.beforeState.get(client) || 0;
+    if (afterClock === clock) {
+      continue;
+    }
+    iterateStructs(transaction, doc.store.clients.get(client), clock, afterClock, (item) => {
+      if (!item.deleted && item.content.constructor === ContentFormat && item.constructor !== GC) {
+        needFullCleanup.add(item.parent);
+      }
+    });
+  }
+  transact(doc, (t) => {
+    iterateDeletedStructs(transaction, transaction.deleteSet, (item) => {
+      if (item instanceof GC || !item.parent._hasFormatting || needFullCleanup.has(item.parent)) {
+        return;
+      }
+      const parent = item.parent;
+      if (item.content.constructor === ContentFormat) {
+        needFullCleanup.add(parent);
+      } else {
+        cleanupContextlessFormattingGap(t, item);
+      }
+    });
+    for (const yText of needFullCleanup) {
+      cleanupYTextFormatting(yText);
+    }
+  });
+};
+var deleteText = (transaction, currPos, length) => {
+  const startLength = length;
+  const startAttrs = copy(currPos.currentAttributes);
+  const start = currPos.right;
+  while (length > 0 && currPos.right !== null) {
+    if (currPos.right.deleted === false) {
+      switch (currPos.right.content.constructor) {
+        case ContentType:
+        case ContentEmbed:
+        case ContentString:
+          if (length < currPos.right.length) {
+            getItemCleanStart(transaction, createID(currPos.right.id.client, currPos.right.id.clock + length));
+          }
+          length -= currPos.right.length;
+          currPos.right.delete(transaction);
+          break;
+      }
+    }
+    currPos.forward();
+  }
+  if (start) {
+    cleanupFormattingGap(transaction, start, currPos.right, startAttrs, currPos.currentAttributes);
+  }
+  const parent = (currPos.left || currPos.right).parent;
+  if (parent._searchMarker) {
+    updateMarkerChanges(parent._searchMarker, currPos.index, -startLength + length);
+  }
+  return currPos;
+};
+
+class YTextEvent extends YEvent {
+  constructor(ytext, transaction, subs) {
+    super(ytext, transaction);
+    this.childListChanged = false;
+    this.keysChanged = new Set;
+    subs.forEach((sub) => {
+      if (sub === null) {
+        this.childListChanged = true;
+      } else {
+        this.keysChanged.add(sub);
+      }
+    });
+  }
+  get changes() {
+    if (this._changes === null) {
+      const changes = {
+        keys: this.keys,
+        delta: this.delta,
+        added: new Set,
+        deleted: new Set
+      };
+      this._changes = changes;
+    }
+    return this._changes;
+  }
+  get delta() {
+    if (this._delta === null) {
+      const y = this.target.doc;
+      const delta = [];
+      transact(y, (transaction) => {
+        const currentAttributes = new Map;
+        const oldAttributes = new Map;
+        let item = this.target._start;
+        let action = null;
+        const attributes = {};
+        let insert = "";
+        let retain = 0;
+        let deleteLen = 0;
+        const addOp = () => {
+          if (action !== null) {
+            let op = null;
+            switch (action) {
+              case "delete":
+                if (deleteLen > 0) {
+                  op = { delete: deleteLen };
+                }
+                deleteLen = 0;
+                break;
+              case "insert":
+                if (typeof insert === "object" || insert.length > 0) {
+                  op = { insert };
+                  if (currentAttributes.size > 0) {
+                    op.attributes = {};
+                    currentAttributes.forEach((value, key) => {
+                      if (value !== null) {
+                        op.attributes[key] = value;
+                      }
+                    });
+                  }
+                }
+                insert = "";
+                break;
+              case "retain":
+                if (retain > 0) {
+                  op = { retain };
+                  if (!isEmpty(attributes)) {
+                    op.attributes = assign({}, attributes);
+                  }
+                }
+                retain = 0;
+                break;
+            }
+            if (op)
+              delta.push(op);
+            action = null;
+          }
+        };
+        while (item !== null) {
+          switch (item.content.constructor) {
+            case ContentType:
+            case ContentEmbed:
+              if (this.adds(item)) {
+                if (!this.deletes(item)) {
+                  addOp();
+                  action = "insert";
+                  insert = item.content.getContent()[0];
+                  addOp();
+                }
+              } else if (this.deletes(item)) {
+                if (action !== "delete") {
+                  addOp();
+                  action = "delete";
+                }
+                deleteLen += 1;
+              } else if (!item.deleted) {
+                if (action !== "retain") {
+                  addOp();
+                  action = "retain";
+                }
+                retain += 1;
+              }
+              break;
+            case ContentString:
+              if (this.adds(item)) {
+                if (!this.deletes(item)) {
+                  if (action !== "insert") {
+                    addOp();
+                    action = "insert";
+                  }
+                  insert += item.content.str;
+                }
+              } else if (this.deletes(item)) {
+                if (action !== "delete") {
+                  addOp();
+                  action = "delete";
+                }
+                deleteLen += item.length;
+              } else if (!item.deleted) {
+                if (action !== "retain") {
+                  addOp();
+                  action = "retain";
+                }
+                retain += item.length;
+              }
+              break;
+            case ContentFormat: {
+              const { key, value } = item.content;
+              if (this.adds(item)) {
+                if (!this.deletes(item)) {
+                  const curVal = currentAttributes.get(key) ?? null;
+                  if (!equalAttrs(curVal, value)) {
+                    if (action === "retain") {
+                      addOp();
+                    }
+                    if (equalAttrs(value, oldAttributes.get(key) ?? null)) {
+                      delete attributes[key];
+                    } else {
+                      attributes[key] = value;
+                    }
+                  } else if (value !== null) {
+                    item.delete(transaction);
+                  }
+                }
+              } else if (this.deletes(item)) {
+                oldAttributes.set(key, value);
+                const curVal = currentAttributes.get(key) ?? null;
+                if (!equalAttrs(curVal, value)) {
+                  if (action === "retain") {
+                    addOp();
+                  }
+                  attributes[key] = curVal;
+                }
+              } else if (!item.deleted) {
+                oldAttributes.set(key, value);
+                const attr = attributes[key];
+                if (attr !== undefined) {
+                  if (!equalAttrs(attr, value)) {
+                    if (action === "retain") {
+                      addOp();
+                    }
+                    if (value === null) {
+                      delete attributes[key];
+                    } else {
+                      attributes[key] = value;
+                    }
+                  } else if (attr !== null) {
+                    item.delete(transaction);
+                  }
+                }
+              }
+              if (!item.deleted) {
+                if (action === "insert") {
+                  addOp();
+                }
+                updateCurrentAttributes(currentAttributes, item.content);
+              }
+              break;
+            }
+          }
+          item = item.right;
+        }
+        addOp();
+        while (delta.length > 0) {
+          const lastOp = delta[delta.length - 1];
+          if (lastOp.retain !== undefined && lastOp.attributes === undefined) {
+            delta.pop();
+          } else {
+            break;
+          }
+        }
+      });
+      this._delta = delta;
+    }
+    return this._delta;
+  }
+}
+
+class YText extends AbstractType {
+  constructor(string) {
+    super();
+    this._pending = string !== undefined ? [() => this.insert(0, string)] : [];
+    this._searchMarker = [];
+    this._hasFormatting = false;
+  }
+  get length() {
+    this.doc ?? warnPrematureAccess();
+    return this._length;
+  }
+  _integrate(y, item) {
+    super._integrate(y, item);
+    try {
+      this._pending.forEach((f) => f());
+    } catch (e) {
+      console.error(e);
+    }
+    this._pending = null;
+  }
+  _copy() {
+    return new YText;
+  }
+  clone() {
+    const text = new YText;
+    text.applyDelta(this.toDelta());
+    return text;
+  }
+  _callObserver(transaction, parentSubs) {
+    super._callObserver(transaction, parentSubs);
+    const event = new YTextEvent(this, transaction, parentSubs);
+    callTypeObservers(this, transaction, event);
+    if (!transaction.local && this._hasFormatting) {
+      transaction._needFormattingCleanup = true;
+    }
+  }
+  toString() {
+    this.doc ?? warnPrematureAccess();
+    let str = "";
+    let n = this._start;
+    while (n !== null) {
+      if (!n.deleted && n.countable && n.content.constructor === ContentString) {
+        str += n.content.str;
+      }
+      n = n.right;
+    }
+    return str;
+  }
+  toJSON() {
+    return this.toString();
+  }
+  applyDelta(delta, { sanitize = true } = {}) {
+    if (this.doc !== null) {
+      transact(this.doc, (transaction) => {
+        const currPos = new ItemTextListPosition(null, this._start, 0, new Map);
+        for (let i = 0;i < delta.length; i++) {
+          const op = delta[i];
+          if (op.insert !== undefined) {
+            const ins = !sanitize && typeof op.insert === "string" && i === delta.length - 1 && currPos.right === null && op.insert.slice(-1) === `
+` ? op.insert.slice(0, -1) : op.insert;
+            if (typeof ins !== "string" || ins.length > 0) {
+              insertText(transaction, this, currPos, ins, op.attributes || {});
+            }
+          } else if (op.retain !== undefined) {
+            formatText(transaction, this, currPos, op.retain, op.attributes || {});
+          } else if (op.delete !== undefined) {
+            deleteText(transaction, currPos, op.delete);
+          }
+        }
+      });
+    } else {
+      this._pending.push(() => this.applyDelta(delta));
+    }
+  }
+  toDelta(snapshot, prevSnapshot, computeYChange) {
+    this.doc ?? warnPrematureAccess();
+    const ops = [];
+    const currentAttributes = new Map;
+    const doc = this.doc;
+    let str = "";
+    let n = this._start;
+    function packStr() {
+      if (str.length > 0) {
+        const attributes = {};
+        let addAttributes = false;
+        currentAttributes.forEach((value, key) => {
+          addAttributes = true;
+          attributes[key] = value;
+        });
+        const op = { insert: str };
+        if (addAttributes) {
+          op.attributes = attributes;
+        }
+        ops.push(op);
+        str = "";
+      }
+    }
+    const computeDelta = () => {
+      while (n !== null) {
+        if (isVisible(n, snapshot) || prevSnapshot !== undefined && isVisible(n, prevSnapshot)) {
+          switch (n.content.constructor) {
+            case ContentString: {
+              const cur = currentAttributes.get("ychange");
+              if (snapshot !== undefined && !isVisible(n, snapshot)) {
+                if (cur === undefined || cur.user !== n.id.client || cur.type !== "removed") {
+                  packStr();
+                  currentAttributes.set("ychange", computeYChange ? computeYChange("removed", n.id) : { type: "removed" });
+                }
+              } else if (prevSnapshot !== undefined && !isVisible(n, prevSnapshot)) {
+                if (cur === undefined || cur.user !== n.id.client || cur.type !== "added") {
+                  packStr();
+                  currentAttributes.set("ychange", computeYChange ? computeYChange("added", n.id) : { type: "added" });
+                }
+              } else if (cur !== undefined) {
+                packStr();
+                currentAttributes.delete("ychange");
+              }
+              str += n.content.str;
+              break;
+            }
+            case ContentType:
+            case ContentEmbed: {
+              packStr();
+              const op = {
+                insert: n.content.getContent()[0]
+              };
+              if (currentAttributes.size > 0) {
+                const attrs = {};
+                op.attributes = attrs;
+                currentAttributes.forEach((value, key) => {
+                  attrs[key] = value;
+                });
+              }
+              ops.push(op);
+              break;
+            }
+            case ContentFormat:
+              if (isVisible(n, snapshot)) {
+                packStr();
+                updateCurrentAttributes(currentAttributes, n.content);
+              }
+              break;
+          }
+        }
+        n = n.right;
+      }
+      packStr();
+    };
+    if (snapshot || prevSnapshot) {
+      transact(doc, (transaction) => {
+        if (snapshot) {
+          splitSnapshotAffectedStructs(transaction, snapshot);
+        }
+        if (prevSnapshot) {
+          splitSnapshotAffectedStructs(transaction, prevSnapshot);
+        }
+        computeDelta();
+      }, "cleanup");
+    } else {
+      computeDelta();
+    }
+    return ops;
+  }
+  insert(index, text, attributes) {
+    if (text.length <= 0) {
+      return;
+    }
+    const y = this.doc;
+    if (y !== null) {
+      transact(y, (transaction) => {
+        const pos = findPosition(transaction, this, index, !attributes);
+        if (!attributes) {
+          attributes = {};
+          pos.currentAttributes.forEach((v, k) => {
+            attributes[k] = v;
+          });
+        }
+        insertText(transaction, this, pos, text, attributes);
+      });
+    } else {
+      this._pending.push(() => this.insert(index, text, attributes));
+    }
+  }
+  insertEmbed(index, embed, attributes) {
+    const y = this.doc;
+    if (y !== null) {
+      transact(y, (transaction) => {
+        const pos = findPosition(transaction, this, index, !attributes);
+        insertText(transaction, this, pos, embed, attributes || {});
+      });
+    } else {
+      this._pending.push(() => this.insertEmbed(index, embed, attributes || {}));
+    }
+  }
+  delete(index, length) {
+    if (length === 0) {
+      return;
+    }
+    const y = this.doc;
+    if (y !== null) {
+      transact(y, (transaction) => {
+        deleteText(transaction, findPosition(transaction, this, index, true), length);
+      });
+    } else {
+      this._pending.push(() => this.delete(index, length));
+    }
+  }
+  format(index, length, attributes) {
+    if (length === 0) {
+      return;
+    }
+    const y = this.doc;
+    if (y !== null) {
+      transact(y, (transaction) => {
+        const pos = findPosition(transaction, this, index, false);
+        if (pos.right === null) {
+          return;
+        }
+        formatText(transaction, this, pos, length, attributes);
+      });
+    } else {
+      this._pending.push(() => this.format(index, length, attributes));
+    }
+  }
+  removeAttribute(attributeName) {
+    if (this.doc !== null) {
+      transact(this.doc, (transaction) => {
+        typeMapDelete(transaction, this, attributeName);
+      });
+    } else {
+      this._pending.push(() => this.removeAttribute(attributeName));
+    }
+  }
+  setAttribute(attributeName, attributeValue) {
+    if (this.doc !== null) {
+      transact(this.doc, (transaction) => {
+        typeMapSet(transaction, this, attributeName, attributeValue);
+      });
+    } else {
+      this._pending.push(() => this.setAttribute(attributeName, attributeValue));
+    }
+  }
+  getAttribute(attributeName) {
+    return typeMapGet(this, attributeName);
+  }
+  getAttributes() {
+    return typeMapGetAll(this);
+  }
+  _write(encoder) {
+    encoder.writeTypeRef(YTextRefID);
+  }
+}
+var readYText = (_decoder) => new YText;
+
+class YXmlTreeWalker {
+  constructor(root, f = () => true) {
+    this._filter = f;
+    this._root = root;
+    this._currentNode = root._start;
+    this._firstCall = true;
+    root.doc ?? warnPrematureAccess();
+  }
+  [Symbol.iterator]() {
+    return this;
+  }
+  next() {
+    let n = this._currentNode;
+    let type = n && n.content && n.content.type;
+    if (n !== null && (!this._firstCall || n.deleted || !this._filter(type))) {
+      do {
+        type = n.content.type;
+        if (!n.deleted && (type.constructor === YXmlElement || type.constructor === YXmlFragment) && type._start !== null) {
+          n = type._start;
+        } else {
+          while (n !== null) {
+            const nxt = n.next;
+            if (nxt !== null) {
+              n = nxt;
+              break;
+            } else if (n.parent === this._root) {
+              n = null;
+            } else {
+              n = n.parent._item;
+            }
+          }
+        }
+      } while (n !== null && (n.deleted || !this._filter(n.content.type)));
+    }
+    this._firstCall = false;
+    if (n === null) {
+      return { value: undefined, done: true };
+    }
+    this._currentNode = n;
+    return { value: n.content.type, done: false };
+  }
+}
+
+class YXmlFragment extends AbstractType {
+  constructor() {
+    super();
+    this._prelimContent = [];
+  }
+  get firstChild() {
+    const first = this._first;
+    return first ? first.content.getContent()[0] : null;
+  }
+  _integrate(y, item) {
+    super._integrate(y, item);
+    this.insert(0, this._prelimContent);
+    this._prelimContent = null;
+  }
+  _copy() {
+    return new YXmlFragment;
+  }
+  clone() {
+    const el = new YXmlFragment;
+    el.insert(0, this.toArray().map((item) => item instanceof AbstractType ? item.clone() : item));
+    return el;
+  }
+  get length() {
+    this.doc ?? warnPrematureAccess();
+    return this._prelimContent === null ? this._length : this._prelimContent.length;
+  }
+  createTreeWalker(filter) {
+    return new YXmlTreeWalker(this, filter);
+  }
+  querySelector(query) {
+    query = query.toUpperCase();
+    const iterator = new YXmlTreeWalker(this, (element) => element.nodeName && element.nodeName.toUpperCase() === query);
+    const next = iterator.next();
+    if (next.done) {
+      return null;
+    } else {
+      return next.value;
+    }
+  }
+  querySelectorAll(query) {
+    query = query.toUpperCase();
+    return from(new YXmlTreeWalker(this, (element) => element.nodeName && element.nodeName.toUpperCase() === query));
+  }
+  _callObserver(transaction, parentSubs) {
+    callTypeObservers(this, transaction, new YXmlEvent(this, parentSubs, transaction));
+  }
+  toString() {
+    return typeListMap(this, (xml) => xml.toString()).join("");
+  }
+  toJSON() {
+    return this.toString();
+  }
+  toDOM(_document = document, hooks = {}, binding) {
+    const fragment = _document.createDocumentFragment();
+    if (binding !== undefined) {
+      binding._createAssociation(fragment, this);
+    }
+    typeListForEach(this, (xmlType) => {
+      fragment.insertBefore(xmlType.toDOM(_document, hooks, binding), null);
+    });
+    return fragment;
+  }
+  insert(index, content) {
+    if (this.doc !== null) {
+      transact(this.doc, (transaction) => {
+        typeListInsertGenerics(transaction, this, index, content);
+      });
+    } else {
+      this._prelimContent.splice(index, 0, ...content);
+    }
+  }
+  insertAfter(ref, content) {
+    if (this.doc !== null) {
+      transact(this.doc, (transaction) => {
+        const refItem = ref && ref instanceof AbstractType ? ref._item : ref;
+        typeListInsertGenericsAfter(transaction, this, refItem, content);
+      });
+    } else {
+      const pc = this._prelimContent;
+      const index = ref === null ? 0 : pc.findIndex((el) => el === ref) + 1;
+      if (index === 0 && ref !== null) {
+        throw create3("Reference item not found");
+      }
+      pc.splice(index, 0, ...content);
+    }
+  }
+  delete(index, length = 1) {
+    if (this.doc !== null) {
+      transact(this.doc, (transaction) => {
+        typeListDelete(transaction, this, index, length);
+      });
+    } else {
+      this._prelimContent.splice(index, length);
+    }
+  }
+  toArray() {
+    return typeListToArray(this);
+  }
+  push(content) {
+    this.insert(this.length, content);
+  }
+  unshift(content) {
+    this.insert(0, content);
+  }
+  get(index) {
+    return typeListGet(this, index);
+  }
+  slice(start = 0, end = this.length) {
+    return typeListSlice(this, start, end);
+  }
+  forEach(f) {
+    typeListForEach(this, f);
+  }
+  _write(encoder) {
+    encoder.writeTypeRef(YXmlFragmentRefID);
+  }
+}
+var readYXmlFragment = (_decoder) => new YXmlFragment;
+
+class YXmlElement extends YXmlFragment {
+  constructor(nodeName = "UNDEFINED") {
+    super();
+    this.nodeName = nodeName;
+    this._prelimAttrs = new Map;
+  }
+  get nextSibling() {
+    const n = this._item ? this._item.next : null;
+    return n ? n.content.type : null;
+  }
+  get prevSibling() {
+    const n = this._item ? this._item.prev : null;
+    return n ? n.content.type : null;
+  }
+  _integrate(y, item) {
+    super._integrate(y, item);
+    this._prelimAttrs.forEach((value, key) => {
+      this.setAttribute(key, value);
+    });
+    this._prelimAttrs = null;
+  }
+  _copy() {
+    return new YXmlElement(this.nodeName);
+  }
+  clone() {
+    const el = new YXmlElement(this.nodeName);
+    const attrs = this.getAttributes();
+    forEach(attrs, (value, key) => {
+      el.setAttribute(key, value);
+    });
+    el.insert(0, this.toArray().map((v) => v instanceof AbstractType ? v.clone() : v));
+    return el;
+  }
+  toString() {
+    const attrs = this.getAttributes();
+    const stringBuilder = [];
+    const keys = [];
+    for (const key in attrs) {
+      keys.push(key);
+    }
+    keys.sort();
+    const keysLen = keys.length;
+    for (let i = 0;i < keysLen; i++) {
+      const key = keys[i];
+      stringBuilder.push(key + '="' + attrs[key] + '"');
+    }
+    const nodeName = this.nodeName.toLocaleLowerCase();
+    const attrsString = stringBuilder.length > 0 ? " " + stringBuilder.join(" ") : "";
+    return `<${nodeName}${attrsString}>${super.toString()}</${nodeName}>`;
+  }
+  removeAttribute(attributeName) {
+    if (this.doc !== null) {
+      transact(this.doc, (transaction) => {
+        typeMapDelete(transaction, this, attributeName);
+      });
+    } else {
+      this._prelimAttrs.delete(attributeName);
+    }
+  }
+  setAttribute(attributeName, attributeValue) {
+    if (this.doc !== null) {
+      transact(this.doc, (transaction) => {
+        typeMapSet(transaction, this, attributeName, attributeValue);
+      });
+    } else {
+      this._prelimAttrs.set(attributeName, attributeValue);
+    }
+  }
+  getAttribute(attributeName) {
+    return typeMapGet(this, attributeName);
+  }
+  hasAttribute(attributeName) {
+    return typeMapHas(this, attributeName);
+  }
+  getAttributes(snapshot) {
+    return snapshot ? typeMapGetAllSnapshot(this, snapshot) : typeMapGetAll(this);
+  }
+  toDOM(_document = document, hooks = {}, binding) {
+    const dom = _document.createElement(this.nodeName);
+    const attrs = this.getAttributes();
+    for (const key in attrs) {
+      const value = attrs[key];
+      if (typeof value === "string") {
+        dom.setAttribute(key, value);
+      }
+    }
+    typeListForEach(this, (yxml) => {
+      dom.appendChild(yxml.toDOM(_document, hooks, binding));
+    });
+    if (binding !== undefined) {
+      binding._createAssociation(dom, this);
+    }
+    return dom;
+  }
+  _write(encoder) {
+    encoder.writeTypeRef(YXmlElementRefID);
+    encoder.writeKey(this.nodeName);
+  }
+}
+var readYXmlElement = (decoder) => new YXmlElement(decoder.readKey());
+
+class YXmlEvent extends YEvent {
+  constructor(target, subs, transaction) {
+    super(target, transaction);
+    this.childListChanged = false;
+    this.attributesChanged = new Set;
+    subs.forEach((sub) => {
+      if (sub === null) {
+        this.childListChanged = true;
+      } else {
+        this.attributesChanged.add(sub);
+      }
+    });
+  }
+}
+
+class YXmlHook extends YMap {
+  constructor(hookName) {
+    super();
+    this.hookName = hookName;
+  }
+  _copy() {
+    return new YXmlHook(this.hookName);
+  }
+  clone() {
+    const el = new YXmlHook(this.hookName);
+    this.forEach((value, key) => {
+      el.set(key, value);
+    });
+    return el;
+  }
+  toDOM(_document = document, hooks = {}, binding) {
+    const hook = hooks[this.hookName];
+    let dom;
+    if (hook !== undefined) {
+      dom = hook.createDom(this);
+    } else {
+      dom = document.createElement(this.hookName);
+    }
+    dom.setAttribute("data-yjs-hook", this.hookName);
+    if (binding !== undefined) {
+      binding._createAssociation(dom, this);
+    }
+    return dom;
+  }
+  _write(encoder) {
+    encoder.writeTypeRef(YXmlHookRefID);
+    encoder.writeKey(this.hookName);
+  }
+}
+var readYXmlHook = (decoder) => new YXmlHook(decoder.readKey());
+
+class YXmlText extends YText {
+  get nextSibling() {
+    const n = this._item ? this._item.next : null;
+    return n ? n.content.type : null;
+  }
+  get prevSibling() {
+    const n = this._item ? this._item.prev : null;
+    return n ? n.content.type : null;
+  }
+  _copy() {
+    return new YXmlText;
+  }
+  clone() {
+    const text = new YXmlText;
+    text.applyDelta(this.toDelta());
+    return text;
+  }
+  toDOM(_document = document, hooks, binding) {
+    const dom = _document.createTextNode(this.toString());
+    if (binding !== undefined) {
+      binding._createAssociation(dom, this);
+    }
+    return dom;
+  }
+  toString() {
+    return this.toDelta().map((delta) => {
+      const nestedNodes = [];
+      for (const nodeName in delta.attributes) {
+        const attrs = [];
+        for (const key in delta.attributes[nodeName]) {
+          attrs.push({ key, value: delta.attributes[nodeName][key] });
+        }
+        attrs.sort((a, b) => a.key < b.key ? -1 : 1);
+        nestedNodes.push({ nodeName, attrs });
+      }
+      nestedNodes.sort((a, b) => a.nodeName < b.nodeName ? -1 : 1);
+      let str = "";
+      for (let i = 0;i < nestedNodes.length; i++) {
+        const node = nestedNodes[i];
+        str += `<${node.nodeName}`;
+        for (let j = 0;j < node.attrs.length; j++) {
+          const attr = node.attrs[j];
+          str += ` ${attr.key}="${attr.value}"`;
+        }
+        str += ">";
+      }
+      str += delta.insert;
+      for (let i = nestedNodes.length - 1;i >= 0; i--) {
+        str += `</${nestedNodes[i].nodeName}>`;
+      }
+      return str;
+    }).join("");
+  }
+  toJSON() {
+    return this.toString();
+  }
+  _write(encoder) {
+    encoder.writeTypeRef(YXmlTextRefID);
+  }
+}
+var readYXmlText = (decoder) => new YXmlText;
+
+class AbstractStruct {
+  constructor(id, length) {
+    this.id = id;
+    this.length = length;
+  }
+  get deleted() {
+    throw methodUnimplemented();
+  }
+  mergeWith(right) {
+    return false;
+  }
+  write(encoder, offset, encodingRef) {
+    throw methodUnimplemented();
+  }
+  integrate(transaction, offset) {
+    throw methodUnimplemented();
+  }
+}
+var structGCRefNumber = 0;
+
+class GC extends AbstractStruct {
+  get deleted() {
+    return true;
+  }
+  delete() {}
+  mergeWith(right) {
+    if (this.constructor !== right.constructor) {
+      return false;
+    }
+    this.length += right.length;
+    return true;
+  }
+  integrate(transaction, offset) {
+    if (offset > 0) {
+      this.id.clock += offset;
+      this.length -= offset;
+    }
+    addStruct(transaction.doc.store, this);
+  }
+  write(encoder, offset) {
+    encoder.writeInfo(structGCRefNumber);
+    encoder.writeLen(this.length - offset);
+  }
+  getMissing(transaction, store) {
+    return null;
+  }
+}
+
+class ContentBinary {
+  constructor(content) {
+    this.content = content;
+  }
+  getLength() {
+    return 1;
+  }
+  getContent() {
+    return [this.content];
+  }
+  isCountable() {
+    return true;
+  }
+  copy() {
+    return new ContentBinary(this.content);
+  }
+  splice(offset) {
+    throw methodUnimplemented();
+  }
+  mergeWith(right) {
+    return false;
+  }
+  integrate(transaction, item) {}
+  delete(transaction) {}
+  gc(store) {}
+  write(encoder, offset) {
+    encoder.writeBuf(this.content);
+  }
+  getRef() {
+    return 3;
+  }
+}
+var readContentBinary = (decoder) => new ContentBinary(decoder.readBuf());
+
+class ContentDeleted {
+  constructor(len) {
+    this.len = len;
+  }
+  getLength() {
+    return this.len;
+  }
+  getContent() {
+    return [];
+  }
+  isCountable() {
+    return false;
+  }
+  copy() {
+    return new ContentDeleted(this.len);
+  }
+  splice(offset) {
+    const right = new ContentDeleted(this.len - offset);
+    this.len = offset;
+    return right;
+  }
+  mergeWith(right) {
+    this.len += right.len;
+    return true;
+  }
+  integrate(transaction, item) {
+    addToDeleteSet(transaction.deleteSet, item.id.client, item.id.clock, this.len);
+    item.markDeleted();
+  }
+  delete(transaction) {}
+  gc(store) {}
+  write(encoder, offset) {
+    encoder.writeLen(this.len - offset);
+  }
+  getRef() {
+    return 1;
+  }
+}
+var readContentDeleted = (decoder) => new ContentDeleted(decoder.readLen());
+var createDocFromOpts = (guid, opts) => new Doc({ guid, ...opts, shouldLoad: opts.shouldLoad || opts.autoLoad || false });
+
+class ContentDoc {
+  constructor(doc) {
+    if (doc._item) {
+      console.error("This document was already integrated as a sub-document. You should create a second instance instead with the same guid.");
+    }
+    this.doc = doc;
+    const opts = {};
+    this.opts = opts;
+    if (!doc.gc) {
+      opts.gc = false;
+    }
+    if (doc.autoLoad) {
+      opts.autoLoad = true;
+    }
+    if (doc.meta !== null) {
+      opts.meta = doc.meta;
+    }
+  }
+  getLength() {
+    return 1;
+  }
+  getContent() {
+    return [this.doc];
+  }
+  isCountable() {
+    return true;
+  }
+  copy() {
+    return new ContentDoc(createDocFromOpts(this.doc.guid, this.opts));
+  }
+  splice(offset) {
+    throw methodUnimplemented();
+  }
+  mergeWith(right) {
+    return false;
+  }
+  integrate(transaction, item) {
+    this.doc._item = item;
+    transaction.subdocsAdded.add(this.doc);
+    if (this.doc.shouldLoad) {
+      transaction.subdocsLoaded.add(this.doc);
+    }
+  }
+  delete(transaction) {
+    if (transaction.subdocsAdded.has(this.doc)) {
+      transaction.subdocsAdded.delete(this.doc);
+    } else {
+      transaction.subdocsRemoved.add(this.doc);
+    }
+  }
+  gc(store) {}
+  write(encoder, offset) {
+    encoder.writeString(this.doc.guid);
+    encoder.writeAny(this.opts);
+  }
+  getRef() {
+    return 9;
+  }
+}
+var readContentDoc = (decoder) => new ContentDoc(createDocFromOpts(decoder.readString(), decoder.readAny()));
+
+class ContentEmbed {
+  constructor(embed) {
+    this.embed = embed;
+  }
+  getLength() {
+    return 1;
+  }
+  getContent() {
+    return [this.embed];
+  }
+  isCountable() {
+    return true;
+  }
+  copy() {
+    return new ContentEmbed(this.embed);
+  }
+  splice(offset) {
+    throw methodUnimplemented();
+  }
+  mergeWith(right) {
+    return false;
+  }
+  integrate(transaction, item) {}
+  delete(transaction) {}
+  gc(store) {}
+  write(encoder, offset) {
+    encoder.writeJSON(this.embed);
+  }
+  getRef() {
+    return 5;
+  }
+}
+var readContentEmbed = (decoder) => new ContentEmbed(decoder.readJSON());
+
+class ContentFormat {
+  constructor(key, value) {
+    this.key = key;
+    this.value = value;
+  }
+  getLength() {
+    return 1;
+  }
+  getContent() {
+    return [];
+  }
+  isCountable() {
+    return false;
+  }
+  copy() {
+    return new ContentFormat(this.key, this.value);
+  }
+  splice(_offset) {
+    throw methodUnimplemented();
+  }
+  mergeWith(_right) {
+    return false;
+  }
+  integrate(_transaction, item) {
+    const p = item.parent;
+    p._searchMarker = null;
+    p._hasFormatting = true;
+  }
+  delete(transaction) {}
+  gc(store) {}
+  write(encoder, offset) {
+    encoder.writeKey(this.key);
+    encoder.writeJSON(this.value);
+  }
+  getRef() {
+    return 6;
+  }
+}
+var readContentFormat = (decoder) => new ContentFormat(decoder.readKey(), decoder.readJSON());
+
+class ContentJSON {
+  constructor(arr) {
+    this.arr = arr;
+  }
+  getLength() {
+    return this.arr.length;
+  }
+  getContent() {
+    return this.arr;
+  }
+  isCountable() {
+    return true;
+  }
+  copy() {
+    return new ContentJSON(this.arr);
+  }
+  splice(offset) {
+    const right = new ContentJSON(this.arr.slice(offset));
+    this.arr = this.arr.slice(0, offset);
+    return right;
+  }
+  mergeWith(right) {
+    this.arr = this.arr.concat(right.arr);
+    return true;
+  }
+  integrate(transaction, item) {}
+  delete(transaction) {}
+  gc(store) {}
+  write(encoder, offset) {
+    const len = this.arr.length;
+    encoder.writeLen(len - offset);
+    for (let i = offset;i < len; i++) {
+      const c = this.arr[i];
+      encoder.writeString(c === undefined ? "undefined" : JSON.stringify(c));
+    }
+  }
+  getRef() {
+    return 2;
+  }
+}
+var readContentJSON = (decoder) => {
+  const len = decoder.readLen();
+  const cs = [];
+  for (let i = 0;i < len; i++) {
+    const c = decoder.readString();
+    if (c === "undefined") {
+      cs.push(undefined);
+    } else {
+      cs.push(JSON.parse(c));
+    }
+  }
+  return new ContentJSON(cs);
+};
+var isDevMode = getVariable("node_env") === "development";
+
+class ContentAny {
+  constructor(arr) {
+    this.arr = arr;
+    isDevMode && deepFreeze2(arr);
+  }
+  getLength() {
+    return this.arr.length;
+  }
+  getContent() {
+    return this.arr;
+  }
+  isCountable() {
+    return true;
+  }
+  copy() {
+    return new ContentAny(this.arr);
+  }
+  splice(offset) {
+    const right = new ContentAny(this.arr.slice(offset));
+    this.arr = this.arr.slice(0, offset);
+    return right;
+  }
+  mergeWith(right) {
+    this.arr = this.arr.concat(right.arr);
+    return true;
+  }
+  integrate(transaction, item) {}
+  delete(transaction) {}
+  gc(store) {}
+  write(encoder, offset) {
+    const len = this.arr.length;
+    encoder.writeLen(len - offset);
+    for (let i = offset;i < len; i++) {
+      const c = this.arr[i];
+      encoder.writeAny(c);
+    }
+  }
+  getRef() {
+    return 8;
+  }
+}
+var readContentAny = (decoder) => {
+  const len = decoder.readLen();
+  const cs = [];
+  for (let i = 0;i < len; i++) {
+    cs.push(decoder.readAny());
+  }
+  return new ContentAny(cs);
+};
+
+class ContentString {
+  constructor(str) {
+    this.str = str;
+  }
+  getLength() {
+    return this.str.length;
+  }
+  getContent() {
+    return this.str.split("");
+  }
+  isCountable() {
+    return true;
+  }
+  copy() {
+    return new ContentString(this.str);
+  }
+  splice(offset) {
+    const right = new ContentString(this.str.slice(offset));
+    this.str = this.str.slice(0, offset);
+    const firstCharCode = this.str.charCodeAt(offset - 1);
+    if (firstCharCode >= 55296 && firstCharCode <= 56319) {
+      this.str = this.str.slice(0, offset - 1) + "�";
+      right.str = "�" + right.str.slice(1);
+    }
+    return right;
+  }
+  mergeWith(right) {
+    this.str += right.str;
+    return true;
+  }
+  integrate(transaction, item) {}
+  delete(transaction) {}
+  gc(store) {}
+  write(encoder, offset) {
+    encoder.writeString(offset === 0 ? this.str : this.str.slice(offset));
+  }
+  getRef() {
+    return 4;
+  }
+}
+var readContentString = (decoder) => new ContentString(decoder.readString());
+var typeRefs = [
+  readYArray,
+  readYMap,
+  readYText,
+  readYXmlElement,
+  readYXmlFragment,
+  readYXmlHook,
+  readYXmlText
+];
+var YArrayRefID = 0;
+var YMapRefID = 1;
+var YTextRefID = 2;
+var YXmlElementRefID = 3;
+var YXmlFragmentRefID = 4;
+var YXmlHookRefID = 5;
+var YXmlTextRefID = 6;
+
+class ContentType {
+  constructor(type) {
+    this.type = type;
+  }
+  getLength() {
+    return 1;
+  }
+  getContent() {
+    return [this.type];
+  }
+  isCountable() {
+    return true;
+  }
+  copy() {
+    return new ContentType(this.type._copy());
+  }
+  splice(offset) {
+    throw methodUnimplemented();
+  }
+  mergeWith(right) {
+    return false;
+  }
+  integrate(transaction, item) {
+    this.type._integrate(transaction.doc, item);
+  }
+  delete(transaction) {
+    let item = this.type._start;
+    while (item !== null) {
+      if (!item.deleted) {
+        item.delete(transaction);
+      } else if (item.id.clock < (transaction.beforeState.get(item.id.client) || 0)) {
+        transaction._mergeStructs.push(item);
+      }
+      item = item.right;
+    }
+    this.type._map.forEach((item) => {
+      if (!item.deleted) {
+        item.delete(transaction);
+      } else if (item.id.clock < (transaction.beforeState.get(item.id.client) || 0)) {
+        transaction._mergeStructs.push(item);
+      }
+    });
+    transaction.changed.delete(this.type);
+  }
+  gc(store) {
+    let item = this.type._start;
+    while (item !== null) {
+      item.gc(store, true);
+      item = item.right;
+    }
+    this.type._start = null;
+    this.type._map.forEach((item) => {
+      while (item !== null) {
+        item.gc(store, true);
+        item = item.left;
+      }
+    });
+    this.type._map = new Map;
+  }
+  write(encoder, offset) {
+    this.type._write(encoder);
+  }
+  getRef() {
+    return 7;
+  }
+}
+var readContentType = (decoder) => new ContentType(typeRefs[decoder.readTypeRef()](decoder));
+var splitItem = (transaction, leftItem, diff) => {
+  const { client, clock } = leftItem.id;
+  const rightItem = new Item(createID(client, clock + diff), leftItem, createID(client, clock + diff - 1), leftItem.right, leftItem.rightOrigin, leftItem.parent, leftItem.parentSub, leftItem.content.splice(diff));
+  if (leftItem.deleted) {
+    rightItem.markDeleted();
+  }
+  if (leftItem.keep) {
+    rightItem.keep = true;
+  }
+  if (leftItem.redone !== null) {
+    rightItem.redone = createID(leftItem.redone.client, leftItem.redone.clock + diff);
+  }
+  leftItem.right = rightItem;
+  if (rightItem.right !== null) {
+    rightItem.right.left = rightItem;
+  }
+  transaction._mergeStructs.push(rightItem);
+  if (rightItem.parentSub !== null && rightItem.right === null) {
+    rightItem.parent._map.set(rightItem.parentSub, rightItem);
+  }
+  leftItem.length = diff;
+  return rightItem;
+};
+class Item extends AbstractStruct {
+  constructor(id, left, origin, right, rightOrigin, parent, parentSub, content) {
+    super(id, content.getLength());
+    this.origin = origin;
+    this.left = left;
+    this.right = right;
+    this.rightOrigin = rightOrigin;
+    this.parent = parent;
+    this.parentSub = parentSub;
+    this.redone = null;
+    this.content = content;
+    this.info = this.content.isCountable() ? BIT2 : 0;
+  }
+  set marker(isMarked) {
+    if ((this.info & BIT4) > 0 !== isMarked) {
+      this.info ^= BIT4;
+    }
+  }
+  get marker() {
+    return (this.info & BIT4) > 0;
+  }
+  get keep() {
+    return (this.info & BIT1) > 0;
+  }
+  set keep(doKeep) {
+    if (this.keep !== doKeep) {
+      this.info ^= BIT1;
+    }
+  }
+  get countable() {
+    return (this.info & BIT2) > 0;
+  }
+  get deleted() {
+    return (this.info & BIT3) > 0;
+  }
+  set deleted(doDelete) {
+    if (this.deleted !== doDelete) {
+      this.info ^= BIT3;
+    }
+  }
+  markDeleted() {
+    this.info |= BIT3;
+  }
+  getMissing(transaction, store) {
+    if (this.origin && this.origin.client !== this.id.client && this.origin.clock >= getState(store, this.origin.client)) {
+      return this.origin.client;
+    }
+    if (this.rightOrigin && this.rightOrigin.client !== this.id.client && this.rightOrigin.clock >= getState(store, this.rightOrigin.client)) {
+      return this.rightOrigin.client;
+    }
+    if (this.parent && this.parent.constructor === ID && this.id.client !== this.parent.client && this.parent.clock >= getState(store, this.parent.client)) {
+      return this.parent.client;
+    }
+    if (this.origin) {
+      this.left = getItemCleanEnd(transaction, store, this.origin);
+      this.origin = this.left.lastId;
+    }
+    if (this.rightOrigin) {
+      this.right = getItemCleanStart(transaction, this.rightOrigin);
+      this.rightOrigin = this.right.id;
+    }
+    if (this.left && this.left.constructor === GC || this.right && this.right.constructor === GC) {
+      this.parent = null;
+    } else if (!this.parent) {
+      if (this.left && this.left.constructor === Item) {
+        this.parent = this.left.parent;
+        this.parentSub = this.left.parentSub;
+      } else if (this.right && this.right.constructor === Item) {
+        this.parent = this.right.parent;
+        this.parentSub = this.right.parentSub;
+      }
+    } else if (this.parent.constructor === ID) {
+      const parentItem = getItem(store, this.parent);
+      if (parentItem.constructor === GC) {
+        this.parent = null;
+      } else {
+        this.parent = parentItem.content.type;
+      }
+    }
+    return null;
+  }
+  integrate(transaction, offset) {
+    if (offset > 0) {
+      this.id.clock += offset;
+      this.left = getItemCleanEnd(transaction, transaction.doc.store, createID(this.id.client, this.id.clock - 1));
+      this.origin = this.left.lastId;
+      this.content = this.content.splice(offset);
+      this.length -= offset;
+    }
+    if (this.parent) {
+      if (!this.left && (!this.right || this.right.left !== null) || this.left && this.left.right !== this.right) {
+        let left = this.left;
+        let o;
+        if (left !== null) {
+          o = left.right;
+        } else if (this.parentSub !== null) {
+          o = this.parent._map.get(this.parentSub) || null;
+          while (o !== null && o.left !== null) {
+            o = o.left;
+          }
+        } else {
+          o = this.parent._start;
+        }
+        const conflictingItems = new Set;
+        const itemsBeforeOrigin = new Set;
+        while (o !== null && o !== this.right) {
+          itemsBeforeOrigin.add(o);
+          conflictingItems.add(o);
+          if (compareIDs(this.origin, o.origin)) {
+            if (o.id.client < this.id.client) {
+              left = o;
+              conflictingItems.clear();
+            } else if (compareIDs(this.rightOrigin, o.rightOrigin)) {
+              break;
+            }
+          } else if (o.origin !== null && itemsBeforeOrigin.has(getItem(transaction.doc.store, o.origin))) {
+            if (!conflictingItems.has(getItem(transaction.doc.store, o.origin))) {
+              left = o;
+              conflictingItems.clear();
+            }
+          } else {
+            break;
+          }
+          o = o.right;
+        }
+        this.left = left;
+      }
+      if (this.left !== null) {
+        const right = this.left.right;
+        this.right = right;
+        this.left.right = this;
+      } else {
+        let r;
+        if (this.parentSub !== null) {
+          r = this.parent._map.get(this.parentSub) || null;
+          while (r !== null && r.left !== null) {
+            r = r.left;
+          }
+        } else {
+          r = this.parent._start;
+          this.parent._start = this;
+        }
+        this.right = r;
+      }
+      if (this.right !== null) {
+        this.right.left = this;
+      } else if (this.parentSub !== null) {
+        this.parent._map.set(this.parentSub, this);
+        if (this.left !== null) {
+          this.left.delete(transaction);
+        }
+      }
+      if (this.parentSub === null && this.countable && !this.deleted) {
+        this.parent._length += this.length;
+      }
+      addStruct(transaction.doc.store, this);
+      this.content.integrate(transaction, this);
+      addChangedTypeToTransaction(transaction, this.parent, this.parentSub);
+      if (this.parent._item !== null && this.parent._item.deleted || this.parentSub !== null && this.right !== null) {
+        this.delete(transaction);
+      }
+    } else {
+      new GC(this.id, this.length).integrate(transaction, 0);
+    }
+  }
+  get next() {
+    let n = this.right;
+    while (n !== null && n.deleted) {
+      n = n.right;
+    }
+    return n;
+  }
+  get prev() {
+    let n = this.left;
+    while (n !== null && n.deleted) {
+      n = n.left;
+    }
+    return n;
+  }
+  get lastId() {
+    return this.length === 1 ? this.id : createID(this.id.client, this.id.clock + this.length - 1);
+  }
+  mergeWith(right) {
+    if (this.constructor === right.constructor && compareIDs(right.origin, this.lastId) && this.right === right && compareIDs(this.rightOrigin, right.rightOrigin) && this.id.client === right.id.client && this.id.clock + this.length === right.id.clock && this.deleted === right.deleted && this.redone === null && right.redone === null && this.content.constructor === right.content.constructor && this.content.mergeWith(right.content)) {
+      const searchMarker = this.parent._searchMarker;
+      if (searchMarker) {
+        searchMarker.forEach((marker) => {
+          if (marker.p === right) {
+            marker.p = this;
+            if (!this.deleted && this.countable) {
+              marker.index -= this.length;
+            }
+          }
+        });
+      }
+      if (right.keep) {
+        this.keep = true;
+      }
+      this.right = right.right;
+      if (this.right !== null) {
+        this.right.left = this;
+      }
+      this.length += right.length;
+      return true;
+    }
+    return false;
+  }
+  delete(transaction) {
+    if (!this.deleted) {
+      const parent = this.parent;
+      if (this.countable && this.parentSub === null) {
+        parent._length -= this.length;
+      }
+      this.markDeleted();
+      addToDeleteSet(transaction.deleteSet, this.id.client, this.id.clock, this.length);
+      addChangedTypeToTransaction(transaction, parent, this.parentSub);
+      this.content.delete(transaction);
+    }
+  }
+  gc(store, parentGCd) {
+    if (!this.deleted) {
+      throw unexpectedCase();
+    }
+    this.content.gc(store);
+    if (parentGCd) {
+      replaceStruct(store, this, new GC(this.id, this.length));
+    } else {
+      this.content = new ContentDeleted(this.length);
+    }
+  }
+  write(encoder, offset) {
+    const origin = offset > 0 ? createID(this.id.client, this.id.clock + offset - 1) : this.origin;
+    const rightOrigin = this.rightOrigin;
+    const parentSub = this.parentSub;
+    const info = this.content.getRef() & BITS5 | (origin === null ? 0 : BIT8) | (rightOrigin === null ? 0 : BIT7) | (parentSub === null ? 0 : BIT6);
+    encoder.writeInfo(info);
+    if (origin !== null) {
+      encoder.writeLeftID(origin);
+    }
+    if (rightOrigin !== null) {
+      encoder.writeRightID(rightOrigin);
+    }
+    if (origin === null && rightOrigin === null) {
+      const parent = this.parent;
+      if (parent._item !== undefined) {
+        const parentItem = parent._item;
+        if (parentItem === null) {
+          const ykey = findRootTypeKey(parent);
+          encoder.writeParentInfo(true);
+          encoder.writeString(ykey);
+        } else {
+          encoder.writeParentInfo(false);
+          encoder.writeLeftID(parentItem.id);
+        }
+      } else if (parent.constructor === String) {
+        encoder.writeParentInfo(true);
+        encoder.writeString(parent);
+      } else if (parent.constructor === ID) {
+        encoder.writeParentInfo(false);
+        encoder.writeLeftID(parent);
+      } else {
+        unexpectedCase();
+      }
+      if (parentSub !== null) {
+        encoder.writeString(parentSub);
+      }
+    }
+    this.content.write(encoder, offset);
+  }
+}
+var readItemContent = (decoder, info) => contentRefs[info & BITS5](decoder);
+var contentRefs = [
+  () => {
+    unexpectedCase();
+  },
+  readContentDeleted,
+  readContentJSON,
+  readContentBinary,
+  readContentString,
+  readContentEmbed,
+  readContentFormat,
+  readContentType,
+  readContentAny,
+  readContentDoc,
+  () => {
+    unexpectedCase();
+  }
+];
+var structSkipRefNumber = 10;
+
+class Skip extends AbstractStruct {
+  get deleted() {
+    return true;
+  }
+  delete() {}
+  mergeWith(right) {
+    if (this.constructor !== right.constructor) {
+      return false;
+    }
+    this.length += right.length;
+    return true;
+  }
+  integrate(transaction, offset) {
+    unexpectedCase();
+  }
+  write(encoder, offset) {
+    encoder.writeInfo(structSkipRefNumber);
+    writeVarUint(encoder.restEncoder, this.length - offset);
+  }
+  getMissing(transaction, store) {
+    return null;
+  }
+}
+var glo = typeof globalThis !== "undefined" ? globalThis : typeof window !== "undefined" ? window : typeof global !== "undefined" ? global : {};
+var importIdentifier = "__ $YJS$ __";
+if (glo[importIdentifier] === true) {
+  console.error("Yjs was already imported. This breaks constructor checks and will lead to issues! - https://github.com/yjs/yjs/issues/438");
+}
+glo[importIdentifier] = true;
+
+// ../packages/notes/src/index.ts
+var TEXT_KEY = "content";
+var textOf = (doc) => doc.getText(TEXT_KEY);
+function docFrom(update) {
+  const doc = new Doc;
+  if (update && update.length)
+    applyUpdate(doc, update);
+  return doc;
+}
+function splitUpdate(update, maxPart) {
+  if (update.length <= maxPart)
+    return [update];
+  const parts = [];
+  for (let i = 0;i < update.length; i += maxPart)
+    parts.push(update.slice(i, i + maxPart));
+  return parts;
+}
+function joinParts(parts) {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0;
+  for (const p of parts) {
+    out.set(p, o);
+    o += p.length;
+  }
+  return out;
+}
+
+// src/core/sql.ts
+function bytes(value) {
+  if (value instanceof Uint8Array)
+    return value;
+  if (value instanceof ArrayBuffer)
+    return new Uint8Array(value);
+  throw new Error("not a blob");
+}
+
+// src/core/notes.ts
+var PART_MAX = 1024 * 1024;
+
+class NoteHost {
+  sql;
+  loaded = new Map;
+  clock = 0;
+  constructor(sql) {
+    this.sql = sql;
+  }
+  create(fileId, update, path) {
+    let doc;
+    try {
+      doc = docFrom(update);
+    } catch {
+      throw new SyncError("bad-request");
+    }
+    this.store(fileId, update);
+    this.remember(fileId, { doc, stored: 1, used: 0, cost: 0 });
+    return factsOf(path, textOf(doc).toString(), true);
+  }
+  text(fileId) {
+    return textOf(this.load(fileId).doc).toString();
+  }
+  state(fileId, stateVector) {
+    const { doc } = this.load(fileId);
+    let missing;
+    try {
+      missing = encodeStateAsUpdate(doc, stateVector);
+    } catch {
+      throw new SyncError("bad-request");
+    }
+    return { update: missing, sv: encodeStateVector(doc) };
+  }
+  apply(fileId, update, path, wasPrivate) {
+    const entry = this.load(fileId);
+    const textBefore = textOf(entry.doc).toString();
+    let changed = false;
+    const mark = () => changed = true;
+    entry.doc.on("update", mark);
+    try {
+      applyUpdate(entry.doc, update, "remote");
+    } catch {
+      this.forget(fileId);
+      throw new SyncError("bad-request");
+    } finally {
+      entry.doc.off("update", mark);
+    }
+    if (!changed)
+      return null;
+    try {
+      this.store(fileId, update);
+      entry.stored++;
+      if (entry.stored >= LIMITS.compactEvery)
+        this.compact(fileId, entry);
+    } catch (e) {
+      this.forget(fileId);
+      throw e;
+    }
+    const text = textOf(entry.doc).toString();
+    entry.cost = text.length * 2;
+    this.evict();
+    return { facts: text === textBefore ? null : factsOf(path, text, wasPrivate) };
+  }
+  forget(fileId) {
+    this.loaded.get(fileId)?.doc.destroy();
+    this.loaded.delete(fileId);
+  }
+  store(fileId, update) {
+    const next = (this.sql.all("SELECT MAX(upd) AS n FROM note_parts WHERE file_id = ?", fileId)[0]?.n ?? 0) + 1;
+    splitUpdate(update, PART_MAX).forEach((part, i) => this.sql.run("INSERT INTO note_parts (file_id, upd, part, data) VALUES (?, ?, ?, ?)", fileId, next, i, part));
+  }
+  compact(fileId, entry) {
+    const merged = encodeStateAsUpdate(entry.doc);
+    this.sql.tx(() => {
+      this.sql.run("DELETE FROM note_parts WHERE file_id = ?", fileId);
+      this.store(fileId, merged);
+    });
+    entry.stored = 1;
+  }
+  load(fileId) {
+    const hit = this.loaded.get(fileId);
+    if (hit) {
+      hit.used = ++this.clock;
+      return hit;
+    }
+    const rows = this.sql.all("SELECT upd, data FROM note_parts WHERE file_id = ? ORDER BY upd, part", fileId);
+    if (!rows.length)
+      throw new SyncError("not-found");
+    const doc = new Doc;
+    let stored = 0;
+    doc.transact(() => {
+      for (let i = 0;i < rows.length; ) {
+        const parts = [];
+        const upd = rows[i].upd;
+        for (;i < rows.length && rows[i].upd === upd; i++)
+          parts.push(bytes(rows[i].data));
+        stored++;
+        try {
+          applyUpdate(doc, joinParts(parts));
+        } catch {}
+      }
+    });
+    const entry = { doc, stored, used: 0, cost: textOf(doc).length * 2 };
+    this.remember(fileId, entry);
+    return entry;
+  }
+  remember(fileId, entry) {
+    entry.used = ++this.clock;
+    entry.cost ||= textOf(entry.doc).length * 2;
+    this.loaded.set(fileId, entry);
+    this.evict(fileId);
+  }
+  evict(keep) {
+    let total = 0;
+    for (const e of this.loaded.values())
+      total += e.cost;
+    while (total > LIMITS.noteMemoryBudget && this.loaded.size > 1) {
+      let oldest = null;
+      let min = Infinity;
+      for (const [id, e] of this.loaded)
+        if (id !== keep && e.used < min) {
+          min = e.used;
+          oldest = id;
+        }
+      if (!oldest)
+        return;
+      total -= this.loaded.get(oldest).cost;
+      this.forget(oldest);
+    }
+  }
+}
+function factsOf(path, text, fallback) {
+  const result = readFacts(path, text);
+  if (!result.ok)
+    return { private: fallback, facts: JSON.stringify({ error: result.error.error }) };
+  return { private: isPrivate(result.value.properties), facts: JSON.stringify(result.value) };
+}
+
+// src/core/people.ts
+class People {
+  sql;
+  now;
+  constructor(sql, now) {
+    this.sql = sql;
+    this.now = now;
+  }
+  isSetUp() {
+    return this.sql.all("SELECT 1 FROM meta WHERE key = 'setup'").length > 0;
+  }
+  setup(personName, deviceName, publicKey) {
+    return this.sql.tx(() => {
+      if (this.isSetUp())
+        throw new SyncError("already-set-up");
+      this.sql.run("INSERT INTO meta (key, value) VALUES ('setup', ?)", String(this.now()));
+      const personId = this.addPerson(personName, true);
+      return { personId, deviceId: this.addDevice(personId, deviceName, publicKey) };
+    });
+  }
+  invite(reader, kind, admin = false) {
+    if (kind === "person" && !reader.admin)
+      throw new SyncError("forbidden");
+    const code = randomId(18);
+    this.sql.run("INSERT INTO invites (code, kind, person_id, admin, created_by, expires) VALUES (?, ?, ?, ?, ?, ?)", code, kind, kind === "device" ? reader.person : null, admin && reader.admin ? 1 : 0, reader.person, this.now() + LIMITS.inviteMs);
+    return code;
+  }
+  claim(code, personName, deviceName, publicKey) {
+    return this.sql.tx(() => {
+      const invite = this.sql.all("SELECT kind, person_id, admin, expires, used FROM invites WHERE code = ?", code)[0];
+      if (!invite || invite.used || invite.expires < this.now())
+        throw new SyncError("invite-used");
+      this.sql.run("UPDATE invites SET used = 1 WHERE code = ?", code);
+      let personId = invite.person_id;
+      if (invite.kind === "person") {
+        if (!personName)
+          throw new SyncError("bad-request");
+        personId = this.addPerson(personName, !!invite.admin);
+      } else if (!personId || this.person(personId)?.removed)
+        throw new SyncError("invite-used");
+      return { personId, deviceId: this.addDevice(personId, deviceName, publicKey) };
+    });
+  }
+  device(deviceId) {
+    return this.sql.all("SELECT * FROM devices WHERE device_id = ?", deviceId)[0] ?? null;
+  }
+  person(personId) {
+    return this.sql.all("SELECT * FROM people WHERE person_id = ?", personId)[0] ?? null;
+  }
+  authorize(principal) {
+    const device = this.device(principal.device);
+    if (!device || device.person_id !== principal.person)
+      throw new SyncError("unauthorized");
+    const person = this.person(device.person_id);
+    if (device.revoked || !person || person.removed)
+      throw new SyncError("revoked");
+    return { person: person.person_id, admin: !!person.admin };
+  }
+  list() {
+    return {
+      people: this.sql.all("SELECT * FROM people ORDER BY created").map((p) => ({ personId: p.person_id, name: p.name, admin: !!p.admin, removed: !!p.removed })),
+      devices: this.sql.all("SELECT * FROM devices ORDER BY created").map((d) => ({ deviceId: d.device_id, personId: d.person_id, name: d.name, revoked: !!d.revoked }))
+    };
+  }
+  revokeDevice(reader, deviceId) {
+    const device = this.device(deviceId);
+    if (!device)
+      throw new SyncError("not-found");
+    if (device.person_id !== reader.person && !reader.admin)
+      throw new SyncError("forbidden");
+    this.sql.run("UPDATE devices SET revoked = 1 WHERE device_id = ?", deviceId);
+  }
+  remove(reader, personId) {
+    if (!reader.admin)
+      throw new SyncError("forbidden");
+    if (personId === reader.person)
+      throw new SyncError("forbidden");
+    if (!this.person(personId))
+      throw new SyncError("not-found");
+    this.sql.run("UPDATE people SET removed = 1 WHERE person_id = ?", personId);
+    this.sql.run("UPDATE devices SET revoked = 1 WHERE person_id = ?", personId);
+  }
+  others(personId) {
+    return this.sql.all("SELECT person_id FROM people WHERE removed = 0 AND person_id != ?", personId).map((r) => r.person_id);
+  }
+  readerFor(personId) {
+    const p = this.person(personId);
+    return p && !p.removed ? { person: p.person_id, admin: !!p.admin } : null;
+  }
+  addPerson(name, admin) {
+    const id = randomId(9);
+    this.sql.run("INSERT INTO people (person_id, name, admin, created) VALUES (?, ?, ?, ?)", id, name, admin ? 1 : 0, this.now());
+    return id;
+  }
+  addDevice(personId, name, publicKey) {
+    const id = randomId(9);
+    this.sql.run("INSERT INTO devices (device_id, person_id, name, public_key, created) VALUES (?, ?, ?, ?, ?)", id, personId, name, publicKey, this.now());
+    return id;
+  }
+}
+
+// ../packages/filters/src/expr.ts
+class FilterSyntaxError extends Error {
+}
+function lex(src) {
+  const out = [];
+  let i = 0;
+  while (i < src.length) {
+    const c = src[i];
+    if (/\s/.test(c)) {
+      i++;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      let s = "";
+      i++;
+      while (i < src.length && src[i] !== c) {
+        if (src[i] === "\\" && i + 1 < src.length)
+          i++;
+        s += src[i++];
+      }
+      if (src[i] !== c)
+        throw new FilterSyntaxError("unterminated string");
+      i++;
+      out.push({ t: "str", v: s });
+      continue;
+    }
+    if (/[0-9]/.test(c)) {
+      const m = /^[0-9]+(\.[0-9]+)?/.exec(src.slice(i));
+      out.push({ t: "num", v: Number(m[0]) });
+      i += m[0].length;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(c)) {
+      const m = /^[A-Za-z_$][A-Za-z0-9_$]*/.exec(src.slice(i));
+      out.push({ t: "id", v: m[0] });
+      i += m[0].length;
+      continue;
+    }
+    const two = src.slice(i, i + 2);
+    if (["&&", "||", "==", "!=", ">=", "<="].includes(two)) {
+      out.push({ t: "op", v: two });
+      i += 2;
+      continue;
+    }
+    if ("!<>+-().,[]".includes(c)) {
+      out.push({ t: "op", v: c });
+      i++;
+      continue;
+    }
+    throw new FilterSyntaxError(`unexpected "${c}"`);
+  }
+  return out;
+}
+var PRECEDENCE = { "||": 1, "&&": 2, "==": 3, "!=": 3, ">": 4, "<": 4, ">=": 4, "<=": 4, "+": 5, "-": 5 };
+function parseExpr(src) {
+  const tokens = lex(src);
+  let pos = 0;
+  const peek = () => tokens[pos];
+  const isOp = (v) => peek()?.t === "op" && peek().v === v;
+  const expect = (v) => {
+    if (!isOp(v))
+      throw new FilterSyntaxError(`expected "${v}"`);
+    pos++;
+  };
+  const args = () => {
+    expect("(");
+    const list = [];
+    if (!isOp(")")) {
+      do
+        list.push(binary(0));
+      while (isOp(",") && ++pos);
+    }
+    expect(")");
+    return list;
+  };
+  const primary = () => {
+    const tok = tokens[pos++];
+    if (!tok)
+      throw new FilterSyntaxError("unexpected end");
+    if (tok.t === "str" || tok.t === "num")
+      return { k: "lit", v: tok.v };
+    if (tok.t === "op" && tok.v === "(") {
+      const e = binary(0);
+      expect(")");
+      return e;
+    }
+    if (tok.t === "op" && tok.v === "[") {
+      const items = [];
+      if (!isOp("]")) {
+        do
+          items.push(binary(0));
+        while (isOp(",") && ++pos);
+      }
+      expect("]");
+      return { k: "list", items };
+    }
+    if (tok.t === "op" && tok.v === "!")
+      return { k: "not", e: postfix(primary()) };
+    if (tok.t === "op" && tok.v === "-") {
+      const e = postfix(primary());
+      return { k: "bin", op: "-", a: { k: "lit", v: 0 }, b: e };
+    }
+    if (tok.t === "id") {
+      if (tok.v === "true" || tok.v === "false")
+        return { k: "lit", v: tok.v === "true" };
+      if (tok.v === "null")
+        return { k: "lit", v: null };
+      if (isOp("("))
+        return { k: "call", fn: tok.v, args: args() };
+      return { k: "name", path: [tok.v] };
+    }
+    throw new FilterSyntaxError(`unexpected "${tok.v}"`);
+  };
+  const postfix = (e) => {
+    for (;; ) {
+      if (isOp(".")) {
+        pos++;
+        const id = tokens[pos++];
+        if (id?.t !== "id")
+          throw new FilterSyntaxError('expected a name after "."');
+        if (isOp("("))
+          e = { k: "method", target: e, name: id.v, args: args() };
+        else if (e.k === "name")
+          e = { k: "name", path: [...e.path, id.v] };
+        else
+          e = { k: "method", target: e, name: id.v, args: [] };
+      } else if (isOp("[") && e.k === "name") {
+        pos++;
+        const key = tokens[pos++];
+        if (key?.t !== "str")
+          throw new FilterSyntaxError("expected a quoted name in [ ]");
+        expect("]");
+        e = { k: "name", path: [...e.path, key.v] };
+      } else
+        return e;
+    }
+  };
+  const binary = (min) => {
+    let left = postfix(primary());
+    for (;; ) {
+      const tok = peek();
+      if (tok?.t !== "op" || !(tok.v in PRECEDENCE) || PRECEDENCE[tok.v] < min)
+        return left;
+      pos++;
+      const right = binary(PRECEDENCE[tok.v] + 1);
+      left = { k: "bin", op: tok.v, a: left, b: right };
+    }
+  };
+  const e = binary(0);
+  if (pos !== tokens.length)
+    throw new FilterSyntaxError("unexpected text after the expression");
+  return e;
+}
+function walk(e, visit) {
+  visit(e);
+  switch (e.k) {
+    case "list":
+      e.items.forEach((x) => walk(x, visit));
+      break;
+    case "call":
+      e.args.forEach((x) => walk(x, visit));
+      break;
+    case "method":
+      walk(e.target, visit);
+      e.args.forEach((x) => walk(x, visit));
+      break;
+    case "not":
+      walk(e.e, visit);
+      break;
+    case "bin":
+      walk(e.a, visit);
+      walk(e.b, visit);
+      break;
+  }
+}
+
+// ../packages/filters/src/evaluate.ts
+class FilterEvalError extends Error {
+}
+var DAY = 86400000;
+var isDate = (v) => typeof v === "object" && v !== null && !Array.isArray(v) && ("date" in v);
+var isFile = (v) => typeof v === "object" && v !== null && !Array.isArray(v) && ("file" in v);
+var baseName = (path) => path.slice(path.lastIndexOf("/") + 1);
+var stripExt = (name) => name.lastIndexOf(".") > 0 ? name.slice(0, name.lastIndexOf(".")) : name;
+var folderOf = (path) => path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+var extOf = (path) => {
+  const n = baseName(path);
+  return n.lastIndexOf(".") > 0 ? n.slice(n.lastIndexOf(".") + 1) : "";
+};
+function parseDate(text) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?/.exec(text.trim());
+  if (!m)
+    return null;
+  return Date.UTC(+m[1], +m[2] - 1, +m[3], +(m[4] ?? 0), +(m[5] ?? 0), +(m[6] ?? 0));
+}
+function addDuration(date, text, sign) {
+  const m = /^\s*(\d+)\s*([a-zA-Z]*)\s*$/.exec(text);
+  if (!m)
+    throw new FilterEvalError(`not a duration: "${text}"`);
+  const n = +m[1] * sign;
+  const unit = m[2];
+  const d = new Date(date);
+  if (/^(M|months?)$/.test(unit))
+    d.setUTCMonth(d.getUTCMonth() + n);
+  else if (/^(y|years?)$/i.test(unit))
+    d.setUTCFullYear(d.getUTCFullYear() + n);
+  else if (/^(w|weeks?)$/i.test(unit))
+    return date + n * 7 * DAY;
+  else if (/^(d|days?|)$/i.test(unit))
+    return date + n * DAY;
+  else if (/^(h|hours?)$/i.test(unit))
+    return date + n * 3600000;
+  else if (/^(m|minutes?)$/.test(unit))
+    return date + n * 60000;
+  else
+    throw new FilterEvalError(`unknown duration unit "${unit}"`);
+  return d.getTime();
+}
+function property(facts, name) {
+  const lower = name.toLowerCase();
+  for (const [k, v] of Object.entries(facts.properties))
+    if (k.toLowerCase() === lower)
+      return toValue(v);
+  return null;
+}
+function toValue(v) {
+  if (Array.isArray(v))
+    return v.map(toValue);
+  if (v === undefined)
+    return null;
+  if (typeof v === "string" || typeof v === "number" || typeof v === "boolean" || v === null)
+    return v;
+  return String(v);
+}
+function fileField(file, field) {
+  switch (field) {
+    case "name":
+      return baseName(file.path);
+    case "basename":
+      return stripExt(baseName(file.path));
+    case "path":
+      return file.path;
+    case "folder":
+      return folderOf(file.path);
+    case "ext":
+      return extOf(file.path);
+    case "size":
+      return file.size ?? null;
+    case "mtime":
+      return file.mtime === undefined ? null : { date: file.mtime };
+    case "tags":
+      return file.facts.tags;
+    case "links":
+      return file.facts.links;
+    case "embeds":
+      return file.facts.embeds;
+    case "properties":
+      return Object.keys(file.facts.properties);
+  }
+  throw new FilterEvalError(`unknown file field "${field}"`);
+}
+function linkMatches(target, path) {
+  const t = target.toLowerCase().replace(/^\.?\//, "");
+  const p = path.toLowerCase();
+  return t === p || t + ".md" === p || t === baseName(p) || t + ".md" === baseName(p);
+}
+var tagMatches = (have, want) => {
+  const h = have.toLowerCase().replace(/^#/, "");
+  const w = want.toLowerCase().replace(/^#/, "");
+  return h === w || h.startsWith(w + "/");
+};
+function eq(a, b) {
+  if (isDate(a) || isDate(b)) {
+    const x = asDate(a);
+    const y = asDate(b);
+    return x !== null && x === y;
+  }
+  if (Array.isArray(a) || Array.isArray(b))
+    return JSON.stringify(a) === JSON.stringify(b);
+  if (typeof a === "number" && typeof b === "string")
+    return a === Number(b);
+  if (typeof b === "number" && typeof a === "string")
+    return b === Number(a);
+  return a === b;
+}
+function asDate(v) {
+  if (isDate(v))
+    return v.date;
+  if (typeof v === "string")
+    return parseDate(v);
+  return null;
+}
+function compare(a, b) {
+  if (isDate(a) || isDate(b)) {
+    const x = asDate(a);
+    const y = asDate(b);
+    return x === null || y === null ? null : x - y;
+  }
+  if (typeof a === "number" && typeof b === "number")
+    return a - b;
+  if (typeof a === "string" && typeof b === "string")
+    return a < b ? -1 : a > b ? 1 : 0;
+  if (typeof a === "number" && typeof b === "string" && b.trim() !== "" && !isNaN(+b))
+    return a - +b;
+  if (typeof b === "number" && typeof a === "string" && a.trim() !== "" && !isNaN(+a))
+    return +a - b;
+  return null;
+}
+var truthy = (v) => Array.isArray(v) ? v.length > 0 : isDate(v) || isFile(v) ? true : v !== null && v !== false && v !== "" && v !== 0;
+var contains = (hay, needle) => {
+  if (Array.isArray(hay))
+    return hay.some((x) => typeof x === "string" && typeof needle === "string" ? x.toLowerCase() === needle.toLowerCase() : eq(x, needle));
+  if (typeof hay === "string" && typeof needle === "string")
+    return hay.toLowerCase().includes(needle.toLowerCase());
+  return false;
+};
+function evaluate(e, file, ctx) {
+  const ev = (x) => evaluate(x, file, ctx);
+  switch (e.k) {
+    case "lit":
+      return e.v;
+    case "list":
+      return e.items.map(ev);
+    case "name": {
+      const [head, ...rest] = e.path;
+      let subject = file;
+      let path = rest;
+      if (head === "this") {
+        if (!ctx.this)
+          return null;
+        subject = ctx.this;
+        if (!rest.length)
+          return { file: subject };
+      } else if (head !== "file" && head !== "note")
+        path = e.path;
+      if (head === "file" || head === "this" && rest[0] === "file") {
+        const fields = head === "file" ? rest : rest.slice(1);
+        if (!fields.length)
+          return { file: subject };
+        return fileField(subject, fields[0]);
+      }
+      if (head === "note" || head === "this")
+        return path.length ? property(subject.facts, path.join(".")) : null;
+      return property(subject.facts, path.join("."));
+    }
+    case "call":
+      return call(e.fn, e.args.map(ev), ctx);
+    case "method":
+      return method(e, file, ctx);
+    case "not":
+      return !truthy(ev(e.e));
+    case "bin": {
+      if (e.op === "&&")
+        return truthy(ev(e.a)) && truthy(ev(e.b));
+      if (e.op === "||")
+        return truthy(ev(e.a)) || truthy(ev(e.b));
+      const a = ev(e.a);
+      const b = ev(e.b);
+      if (e.op === "==")
+        return eq(a, b);
+      if (e.op === "!=")
+        return !eq(a, b);
+      if (e.op === "+" || e.op === "-") {
+        const sign = e.op === "+" ? 1 : -1;
+        const da = asDate(a);
+        if (isDate(a) && typeof b === "string")
+          return { date: addDuration(a.date, b, sign) };
+        if (da !== null && isDate(b))
+          return e.op === "-" ? da - b.date : null;
+        if (typeof a === "number" && typeof b === "number")
+          return a + sign * b;
+        if (e.op === "+" && typeof a === "string")
+          return a + String(b ?? "");
+        return null;
+      }
+      const c = compare(a, b);
+      if (c === null)
+        return false;
+      return e.op === ">" ? c > 0 : e.op === "<" ? c < 0 : e.op === ">=" ? c >= 0 : c <= 0;
+    }
+  }
+}
+function call(fn, args, ctx) {
+  const now = (ctx.now ?? Date.now()) + (ctx.zoneOffset ?? 0) * 60000;
+  switch (fn) {
+    case "today":
+      return { date: Math.floor(now / DAY) * DAY };
+    case "now":
+      return { date: now };
+    case "date": {
+      const d = typeof args[0] === "string" ? parseDate(args[0]) : null;
+      return d === null ? null : { date: d };
+    }
+    case "if":
+      return truthy(args[0]) ? args[1] ?? null : args[2] ?? null;
+  }
+  throw new FilterEvalError(`unknown function "${fn}"`);
+}
+function method(e, file, ctx) {
+  const args = e.args.map((x) => evaluate(x, file, ctx));
+  if (e.target.k === "name" && (e.target.path[0] === "file" || e.target.path[0] === "this" && e.target.path[1] === "file")) {
+    const subject = e.target.path[0] === "this" ? ctx.this : file;
+    if (!subject)
+      return false;
+    switch (e.name) {
+      case "hasTag":
+        return args.some((t) => typeof t === "string" && subject.facts.tags.some((have) => tagMatches(have, t)));
+      case "inFolder":
+        return args.some((f) => typeof f === "string" && (f === "" || subject.path.toLowerCase().startsWith(f.toLowerCase().replace(/\/$/, "") + "/")));
+      case "hasProperty":
+        return args.some((p) => typeof p === "string" && Object.keys(subject.facts.properties).some((k) => k.toLowerCase() === p.toLowerCase()));
+      case "hasLink":
+        return args.some((t) => {
+          const path = isFile(t) ? t.file.path : typeof t === "string" ? t : null;
+          return !!path && [...subject.facts.links, ...subject.facts.embeds].some((l) => linkMatches(l, path) || linkMatches(path, l));
+        });
+    }
+  }
+  const target = evaluate(e.target, file, ctx);
+  switch (e.name) {
+    case "contains":
+      return contains(target, args[0] ?? null);
+    case "containsAny":
+      return args.some((a) => contains(target, a));
+    case "containsAll":
+      return args.every((a) => contains(target, a));
+    case "startsWith":
+      return typeof target === "string" && typeof args[0] === "string" && target.toLowerCase().startsWith(args[0].toLowerCase());
+    case "endsWith":
+      return typeof target === "string" && typeof args[0] === "string" && target.toLowerCase().endsWith(args[0].toLowerCase());
+    case "isEmpty":
+      return !truthy(target);
+    case "lower":
+      return typeof target === "string" ? target.toLowerCase() : target;
+    case "length":
+      return Array.isArray(target) || typeof target === "string" ? target.length : null;
+  }
+  throw new FilterEvalError(`unknown method "${e.name}"`);
+}
+
+// ../packages/filters/src/index.ts
+var FUNCTIONS = new Set(["today", "now", "date", "if"]);
+var METHODS = new Set([
+  "hasTag",
+  "inFolder",
+  "hasProperty",
+  "hasLink",
+  "contains",
+  "containsAny",
+  "containsAll",
+  "startsWith",
+  "endsWith",
+  "isEmpty",
+  "lower",
+  "length"
+]);
+function parseFilter(source, use) {
+  try {
+    return { ok: true, value: build(source, use) };
+  } catch (e) {
+    return { ok: false, error: { error: e instanceof Error ? e.message : String(e) } };
+  }
+}
+function build(source, use) {
+  if (typeof source === "string") {
+    const expr = parseExpr(source);
+    check2(expr, use);
+    return { expr, source };
+  }
+  if (source && typeof source === "object" && !Array.isArray(source)) {
+    const keys = Object.keys(source);
+    if (keys.length !== 1 || !["and", "or", "not"].includes(keys[0]))
+      throw new FilterSyntaxError("a group must be one of and, or, not");
+    const list = source[keys[0]];
+    if (!Array.isArray(list))
+      throw new FilterSyntaxError(`"${keys[0]}" must hold a list`);
+    const items = list.map((x) => build(x, use));
+    return keys[0] === "and" ? { and: items } : keys[0] === "or" ? { or: items } : { not: items };
+  }
+  throw new FilterSyntaxError("a filter is an expression or an and/or/not group");
+}
+function check2(expr, use) {
+  walk(expr, (e) => {
+    if (e.k === "call" && !FUNCTIONS.has(e.fn))
+      throw new FilterSyntaxError(`unknown function "${e.fn}"`);
+    if (e.k === "method" && !METHODS.has(e.name))
+      throw new FilterSyntaxError(`unknown method "${e.name}"`);
+    if (e.k === "name" && e.path[0] === "formula")
+      throw new FilterSyntaxError("formulas are not supported");
+    if (use !== "rule")
+      return;
+    if (e.k === "name" && e.path[0] === "this")
+      throw new FilterSyntaxError('a sharing rule can only look at the file itself, not "this"');
+    if (e.k === "call" && (e.fn === "today" || e.fn === "now"))
+      throw new FilterSyntaxError("a sharing rule cannot depend on the date");
+    if (e.k === "method" && e.name === "hasLink")
+      throw new FilterSyntaxError("a sharing rule cannot depend on links to other files");
+  });
+}
+function matchesOrError(ast, file, ctx = {}) {
+  try {
+    return { ok: true, value: run(ast, file, ctx) };
+  } catch (e) {
+    return { ok: false, error: { error: e instanceof Error ? e.message : String(e) } };
+  }
+}
+function run(ast, file, ctx) {
+  if ("and" in ast)
+    return ast.and.every((x) => run(x, file, ctx));
+  if ("or" in ast)
+    return ast.or.some((x) => run(x, file, ctx));
+  if ("not" in ast)
+    return !ast.not.some((x) => run(x, file, ctx));
+  return truthy(evaluate(ast.expr, file, ctx));
+}
+
+// ../packages/access/src/index.ts
+function compileRule(rule) {
+  if (!(rule.level in LEVEL_ORDER))
+    return { ok: false, error: "unknown level" };
+  const parsed = parseFilter(rule.filter, "rule");
+  if (!parsed.ok)
+    return { ok: false, error: parsed.error.error };
+  return { ok: true, rule: { ...rule, ast: parsed.value } };
+}
+var loosest = (levels) => levels.reduce((a, b) => LEVEL_ORDER[a] >= LEVEL_ORDER[b] ? a : b, "hidden");
+function accessFor(person, file, rules, previous) {
+  if (file.scope === "person")
+    return file.owner === person ? "edit" : "hidden";
+  if (file.owner === person)
+    return "edit";
+  if ("error" in file.facts)
+    return previous ?? "hidden";
+  if (isPrivate(file.facts.properties))
+    return "hidden";
+  let level = "edit";
+  for (const rule of rules) {
+    if (rule.owner !== file.owner)
+      continue;
+    if (rule.who !== "everyone" && !rule.who.includes(person))
+      continue;
+    const match = matchesOrError(rule.ast, { path: file.path, facts: file.facts }, {});
+    if (!match.ok)
+      return "hidden";
+    if (match.value)
+      level = stricter(level, rule.level);
+  }
+  return level;
+}
+function attachmentAccess(person, file, rules, embedders, previous) {
+  const own = accessFor(person, file, rules, previous);
+  if (file.owner === person || embedders === null)
+    return own;
+  if (embedders.length === 0)
+    return stricter(own, previous ?? "hidden");
+  return stricter(own, loosest(embedders));
+}
+
+// src/core/sharing.ts
+class Sharing {
+  sql;
+  files;
+  people;
+  configDir;
+  now;
+  cache = new Map;
+  constructor(sql, files, people, configDir, now) {
+    this.sql = sql;
+    this.files = files;
+    this.people = people;
+    this.configDir = configDir;
+    this.now = now;
+  }
+  level(reader, row) {
+    const stored = row.scope === "person" || row.owner === reader.person ? null : this.sql.all("SELECT level FROM access WHERE file_id = ? AND person_id = ?", row.file_id, reader.person)[0]?.level ?? "hidden";
+    return levelFor(reader, row, this.configDir, stored);
+  }
+  rules(owner) {
+    let hit = this.cache.get(owner);
+    if (!hit) {
+      hit = this.sql.all("SELECT * FROM rules WHERE owner = ? ORDER BY ord", owner).map((r) => {
+        const c = compileRule({ id: r.rule_id, owner, filter: JSON.parse(r.filter), who: JSON.parse(r.who), level: r.level });
+        return c.ok ? c.rule : { id: r.rule_id, owner, filter: "", who: JSON.parse(r.who), level: "hidden", ast: { expr: { k: "lit", v: true }, source: "true" } };
+      });
+      this.cache.set(owner, hit);
+    }
+    return hit;
+  }
+  listRules(owner) {
+    return this.rules(owner).map(({ ast: _ast, ...rule }) => rule);
+  }
+  setRules(owner, rules) {
+    const compiled = rules.map((r) => compileRule({ ...r, owner, id: r.id || randomId(6) }));
+    if (compiled.some((c) => !c.ok))
+      throw new SyncError("bad-request");
+    this.sql.tx(() => {
+      this.sql.run("DELETE FROM rules WHERE owner = ?", owner);
+      compiled.forEach((c, ord) => {
+        if (!c.ok)
+          return;
+        this.sql.run("INSERT INTO rules (rule_id, owner, filter, who, level, ord) VALUES (?, ?, ?, ?, ?, ?)", c.rule.id, owner, JSON.stringify(c.rule.filter), JSON.stringify(c.rule.who), c.rule.level, ord);
+      });
+      this.cache.delete(owner);
+      for (const row of this.sql.all("SELECT * FROM files WHERE owner = ? AND deleted = 0 AND scope = 'vault'", owner)) {
+        this.recompute(row.file_id, owner);
+      }
+    });
+  }
+  recompute(fileId, editor, created = false) {
+    const row = getFile(this.sql, fileId);
+    if (!row || row.deleted || row.scope === "person")
+      return [];
+    if (created)
+      this.sql.run("UPDATE files SET created = ? WHERE file_id = ?", this.now(), fileId);
+    const tightened = [];
+    for (const person of this.people.others(row.owner)) {
+      const prev = this.row(fileId, person);
+      const target = this.target(person, row, prev?.level ?? null);
+      if (!prev) {
+        if (created)
+          this.write(fileId, person, "hidden", target === "hidden" ? null : target, target === "hidden" ? null : this.now() + LIMITS.holdMs, 0);
+        else {
+          this.write(fileId, person, target, null, null, 0);
+          if (target !== "hidden")
+            this.files.log(fileId, row.kind === "note" ? "note" : "put", row.path, null, person);
+        }
+        continue;
+      }
+      if (LEVEL_ORDER[target] < LEVEL_ORDER[prev.level]) {
+        this.write(fileId, person, target, null, null, 0);
+        if (target === "hidden")
+          this.files.log(fileId, "hidden", row.path, null, person);
+        tightened.push(person);
+      } else if (target === prev.level) {
+        if (prev.pending || prev.held)
+          this.write(fileId, person, prev.level, null, null, 0);
+      } else if (prev.held) {} else if (editor === row.owner || editor === null || prev.pending) {
+        this.write(fileId, person, prev.level, target, this.now() + LIMITS.loosenQuietMs, 0);
+      } else {
+        this.write(fileId, person, prev.level, null, null, 1);
+      }
+    }
+    if (row.kind === "note")
+      for (const pic of this.embeddedBy(row))
+        this.recompute(pic, null);
+    return tightened;
+  }
+  addPerson(person) {
+    const now = this.now();
+    for (const row of this.sql.all("SELECT * FROM files WHERE deleted = 0 AND scope = 'vault' AND owner != ?", person)) {
+      if (this.row(row.file_id, person))
+        continue;
+      const target = this.target(person, row, null);
+      const holdEnds = row.created + LIMITS.holdMs;
+      if (holdEnds > now && target !== "hidden")
+        this.write(row.file_id, person, "hidden", target, holdEnds, 0);
+      else
+        this.write(row.file_id, person, target, null, null, 0);
+    }
+  }
+  release(fileId, owner) {
+    const row = getFile(this.sql, fileId);
+    if (!row || row.owner !== owner)
+      throw new SyncError("forbidden");
+    this.sql.run("UPDATE access SET held = 0 WHERE file_id = ?", fileId);
+    this.recompute(fileId, owner);
+  }
+  tick() {
+    const due = this.sql.all("SELECT * FROM access WHERE loosen_at IS NOT NULL AND loosen_at <= ?", this.now());
+    let opened = 0;
+    for (const a of due) {
+      this.sql.tx(() => {
+        const row = getFile(this.sql, a.file_id);
+        if (!row || row.deleted) {
+          this.write(a.file_id, a.person_id, a.level, null, null, 0);
+          return;
+        }
+        const target = this.target(a.person_id, row, a.level);
+        this.write(a.file_id, a.person_id, target, null, null, 0);
+        if (target === "hidden" && a.level !== "hidden")
+          this.files.log(a.file_id, "hidden", row.path, null, a.person_id);
+        if (a.level === "hidden" && target !== "hidden") {
+          this.files.log(a.file_id, row.kind === "note" ? "note" : "put", row.path, null, a.person_id);
+          opened++;
+        }
+        if (row.kind === "note")
+          for (const pic of this.embeddedBy(row))
+            this.recompute(pic, null);
+      });
+    }
+    return opened;
+  }
+  nextDue() {
+    return this.sql.all("SELECT MIN(loosen_at) AS t FROM access WHERE loosen_at IS NOT NULL")[0]?.t ?? null;
+  }
+  setEmbeds(noteId, embeds) {
+    const before = this.embeddedByIds(noteId);
+    this.sql.run("DELETE FROM embeds WHERE note_id = ?", noteId);
+    for (const target of new Set(embeds.map(normaliseTarget)))
+      this.sql.run("INSERT INTO embeds (note_id, target) VALUES (?, ?)", noteId, target);
+    const after = this.embeddedByIds(noteId);
+    for (const id of after)
+      this.sql.run("UPDATE files SET embedded_ever = 1 WHERE file_id = ?", id);
+    for (const id of new Set([...before, ...after]))
+      this.recompute(id, null);
+  }
+  target(person, row, previous) {
+    const file = { path: row.path, owner: row.owner, scope: row.scope, facts: factsOf2(row) };
+    const rules = this.rules(row.owner);
+    if (row.kind === "note" || classifyPath(row.path, { configDir: this.configDir }) === "note")
+      return accessFor(person, file, rules, previous);
+    const embedders = this.embedders(row);
+    if (!embedders.length)
+      return attachmentAccess(person, file, rules, row.embedded_ever ? [] : null, previous);
+    const reader = this.people.readerFor(person);
+    const levels = embedders.map((n) => reader ? this.level(reader, n) : "hidden");
+    return attachmentAccess(person, file, rules, levels, previous);
+  }
+  embedders(row) {
+    return this.sql.all(`SELECT f.*, e.target FROM embeds e JOIN files f ON f.file_id = e.note_id WHERE f.deleted = 0 AND f.owner = ?
+				 AND (e.target = ? OR e.target = ?)`, row.owner, row.path.toLowerCase(), baseName2(row.path).toLowerCase()).filter((n) => this.resolve(n.target, row.owner).includes(row.file_id));
+  }
+  embeddedBy(note) {
+    return this.embeddedByIds(note.file_id);
+  }
+  embeddedByIds(noteId) {
+    const note = getFile(this.sql, noteId);
+    if (!note)
+      return [];
+    const targets = this.sql.all("SELECT target FROM embeds WHERE note_id = ?", noteId).map((r) => r.target);
+    return [...new Set(targets.flatMap((target) => this.resolve(target, note.owner)))];
+  }
+  resolve(target, owner) {
+    const exact = this.sql.all("SELECT file_id FROM files WHERE deleted = 0 AND kind = 'blob' AND owner = ? AND lower(path) = ? AND lower(path) NOT LIKE '%.md'", owner, target);
+    if (exact.length || target.includes("/"))
+      return exact.map((r) => r.file_id);
+    const named = this.sql.all("SELECT file_id, owner FROM files WHERE deleted = 0 AND (lower(path) = ? OR lower(path) LIKE ? ESCAPE '\\')", target, "%/" + target.replace(/[%_\\]/g, (c) => "\\" + c));
+    return named.length === 1 && named[0].owner === owner ? [named[0].file_id] : [];
+  }
+  row(fileId, person) {
+    return this.sql.all("SELECT * FROM access WHERE file_id = ? AND person_id = ?", fileId, person)[0] ?? null;
+  }
+  write(fileId, person, level, pending, loosenAt, held) {
+    this.sql.run(`INSERT INTO access (file_id, person_id, level, pending, loosen_at, held) VALUES (?, ?, ?, ?, ?, ?)
+			 ON CONFLICT (file_id, person_id) DO UPDATE SET level = excluded.level, pending = excluded.pending,
+			 loosen_at = excluded.loosen_at, held = excluded.held`, fileId, person, level, pending, loosenAt, held);
+  }
+}
+var baseName2 = (path) => path.slice(path.lastIndexOf("/") + 1);
+function factsOf2(row) {
+  if (!row.facts)
+    return row.kind === "note" ? { error: "unread" } : EMPTY_FACTS;
+  try {
+    const parsed = JSON.parse(row.facts);
+    return parsed;
+  } catch {
+    return { error: "unreadable" };
+  }
+}
+function normaliseTarget(target) {
+  return target.split("#")[0].split("|")[0].trim().replace(/^\.?\//, "").toLowerCase();
+}
+
+// src/core/schema.ts
+var MIGRATIONS = [
+  `
+	CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+	CREATE TABLE people (
+		person_id TEXT PRIMARY KEY, name TEXT NOT NULL, admin INTEGER NOT NULL DEFAULT 0,
+		removed INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL
+	);
+	CREATE TABLE devices (
+		device_id TEXT PRIMARY KEY, person_id TEXT NOT NULL, name TEXT NOT NULL, public_key TEXT NOT NULL,
+		revoked INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL
+	);
+	CREATE TABLE invites (
+		code TEXT PRIMARY KEY, kind TEXT NOT NULL, person_id TEXT, admin INTEGER NOT NULL DEFAULT 0,
+		created_by TEXT NOT NULL, expires INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE TABLE files (
+		file_id TEXT PRIMARY KEY, path TEXT NOT NULL, scope TEXT NOT NULL, owner TEXT NOT NULL, kind TEXT NOT NULL,
+		version INTEGER NOT NULL, hash TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0,
+		mtime INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0,
+		facts TEXT, path_key TEXT NOT NULL, embedded_ever INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE UNIQUE INDEX files_live_path ON files (path_key) WHERE deleted = 0;
+	CREATE TABLE file_chunks (file_id TEXT NOT NULL, version INTEGER NOT NULL, ord INTEGER NOT NULL, hash TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY (file_id, version, ord));
+	CREATE INDEX file_chunks_hash ON file_chunks (hash);
+	CREATE TABLE chunks (hash TEXT PRIMARY KEY, size INTEGER NOT NULL, created INTEGER NOT NULL);
+	CREATE TABLE log (
+		seq INTEGER PRIMARY KEY AUTOINCREMENT, file_id TEXT NOT NULL, action TEXT NOT NULL, path TEXT NOT NULL,
+		from_path TEXT, person TEXT, at INTEGER NOT NULL
+	);
+	CREATE INDEX log_file ON log (file_id, action);
+	CREATE TABLE note_parts (file_id TEXT NOT NULL, upd INTEGER NOT NULL, part INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (file_id, upd, part));
+	CREATE TABLE access (
+		file_id TEXT NOT NULL, person_id TEXT NOT NULL, level TEXT NOT NULL, pending TEXT, loosen_at INTEGER,
+		held INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (file_id, person_id)
+	);
+	CREATE INDEX access_loosen ON access (loosen_at) WHERE loosen_at IS NOT NULL;
+	CREATE TABLE rules (
+		rule_id TEXT NOT NULL, owner TEXT NOT NULL, filter TEXT NOT NULL, who TEXT NOT NULL, level TEXT NOT NULL,
+		ord INTEGER NOT NULL, PRIMARY KEY (owner, rule_id)
+	);
+	CREATE TABLE embeds (note_id TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY (note_id, target));
+	CREATE INDEX embeds_target ON embeds (target);
+	`
+];
+function migrate(sql) {
+  sql.run("CREATE TABLE IF NOT EXISTS _migrations (n INTEGER PRIMARY KEY)");
+  const done = new Set(sql.all("SELECT n FROM _migrations").map((r) => r.n));
+  MIGRATIONS.forEach((script, n) => {
+    if (done.has(n))
+      return;
+    sql.tx(() => {
+      for (const statement of script.split(";").map((s) => s.trim()).filter(Boolean))
+        sql.run(statement);
+      sql.run("INSERT INTO _migrations (n) VALUES (?)", n);
+    });
+  });
+}
+
+// src/core/vault.ts
+class VaultCore {
+  sql;
+  options;
+  people;
+  files;
+  notes;
+  sharing;
+  configDir;
+  constructor(sql, options) {
+    this.sql = sql;
+    this.options = options;
+    migrate(sql);
+    const now = options.now ?? Date.now;
+    this.configDir = options.configDir ?? ".obsidian";
+    this.people = new People(sql, now);
+    this.files = new Files(sql, this.configDir, now);
+    this.notes = new NoteHost(sql);
+    this.sharing = new Sharing(sql, this.files, this.people, this.configDir, now);
+    this.files.sharing = this.sharing;
+  }
+  tick() {
+    if (this.sharing.tick() > 0) {
+      this.enforceOpen();
+      this.announceHead();
+    }
+  }
+  nextDue() {
+    return this.sharing.nextDue();
+  }
+  setup(personName, deviceName, publicKey) {
+    return this.people.setup(personName, deviceName, publicKey);
+  }
+  claim(code, personName, deviceName, publicKey) {
+    return this.sql.tx(() => {
+      const joined = this.people.claim(code, personName, deviceName, publicKey);
+      this.sharing.addPerson(joined.personId);
+      return joined;
+    });
+  }
+  rules(p) {
+    return this.sharing.listRules(this.people.authorize(p).person);
+  }
+  setRules(p, rules) {
+    const reader = this.people.authorize(p);
+    this.sharing.setRules(reader.person, rules);
+    this.enforceOpen();
+    this.announceHead();
+  }
+  release(p, fileId) {
+    this.sharing.release(fileId, this.people.authorize(p).person);
+    this.announceHead();
+  }
+  deviceKey(deviceId) {
+    const d = this.people.device(deviceId);
+    return d && !d.revoked ? { publicKey: d.public_key, personId: d.person_id } : null;
+  }
+  invite(p, kind, admin) {
+    return this.people.invite(this.people.authorize(p), kind, admin);
+  }
+  listPeople(p) {
+    this.people.authorize(p);
+    return this.people.list();
+  }
+  revokeDevice(p, deviceId) {
+    this.people.revokeDevice(this.people.authorize(p), deviceId);
+    this.kick((c) => c.principal.device === deviceId);
+  }
+  removePerson(p, personId) {
+    const reader = this.people.authorize(p);
+    this.sql.tx(() => {
+      this.people.remove(reader, personId);
+      const rows = this.sql.all("SELECT * FROM files WHERE owner = ? AND deleted = 0", personId);
+      for (const row of rows) {
+        if (row.scope === "person") {
+          this.sql.run("UPDATE files SET deleted = 1, version = version + 1 WHERE file_id = ?", row.file_id);
+          this.files.log(row.file_id, "delete", row.path, null, personId);
+        } else {
+          this.sql.run("UPDATE files SET owner = ?, version = version + 1 WHERE file_id = ?", reader.person, row.file_id);
+          this.sql.run("DELETE FROM access WHERE file_id = ? AND person_id = ?", row.file_id, reader.person);
+          this.files.log(row.file_id, row.kind === "note" ? "note" : "put", row.path, null, reader.person);
+          this.sharing.recompute(row.file_id, null);
+        }
+      }
+      this.sql.run("DELETE FROM access WHERE person_id = ?", personId);
+    });
+    this.enforceOpen();
+    this.kick((c) => c.principal.person === personId);
+    this.announceHead();
+  }
+  missing(p, hashes) {
+    this.people.authorize(p);
+    return this.files.missing(hashes);
+  }
+  chunkPresent(p, hash, size) {
+    this.people.authorize(p);
+    this.files.chunkPresent(hash, size);
+  }
+  canReadChunk(p, hash) {
+    return this.files.canReadChunk(this.people.authorize(p), hash);
+  }
+  commit(p, ops, facts = []) {
+    const reader = this.people.authorize(p);
+    const results = this.files.commit(reader, ops, { create: (fileId, update, path) => this.notes.create(fileId, update, path) }, facts);
+    for (const [i, r] of results.entries()) {
+      const op = ops[i];
+      if (r.ok && op.op === "delete")
+        this.closeEverywhere(r.fileId, "deleted");
+    }
+    if (results.some((r) => r.ok))
+      this.announceHead();
+    return results;
+  }
+  changes(p, since) {
+    return this.files.changes(this.people.authorize(p), since);
+  }
+  snapshot(p) {
+    return this.files.snapshot(this.people.authorize(p));
+  }
+  file(p, fileId) {
+    return this.files.file(this.people.authorize(p), fileId);
+  }
+  noteState(p, fileId, sv) {
+    const reader = this.people.authorize(p);
+    this.readable(reader, fileId);
+    const state = this.notes.state(fileId, fromBase64(sv));
+    return { update: toBase64(state.update), sv: toBase64(state.sv) };
+  }
+  noteUpdate(p, fileId, update) {
+    const reader = this.people.authorize(p);
+    this.applyNoteUpdate(reader, fileId, fromBase64(update), null);
+  }
+  connected(conn) {
+    try {
+      this.people.authorize(conn.principal);
+    } catch {
+      conn.close(4001, "unauthorized");
+    }
+  }
+  message(conn, data) {
+    this.tick();
+    let reader;
+    try {
+      reader = this.people.authorize(conn.principal);
+    } catch {
+      conn.close(4003, "revoked");
+      return;
+    }
+    try {
+      if (typeof data === "string")
+        this.control(conn, reader, data);
+      else
+        this.frame(conn, reader, data);
+    } catch (e) {
+      const code = e instanceof SyncError ? e.code : "bad-request";
+      conn.send(JSON.stringify({ t: "error", code }));
+    }
+  }
+  control(conn, reader, text) {
+    const msg = parse(ClientMessage, safeJson(text));
+    if (!msg)
+      throw new SyncError("bad-request");
+    if (msg.t === "hello") {
+      if (msg.v !== PROTOCOL_VERSION) {
+        conn.close(4026, "outdated-client");
+        return;
+      }
+      const welcome = { t: "welcome", person: conn.principal.person, device: conn.principal.device, head: this.files.head() };
+      conn.send(JSON.stringify(welcome));
+      return;
+    }
+    if (msg.t === "close") {
+      conn.open.delete(msg.file);
+      conn.save();
+      return;
+    }
+    const level = this.readable(reader, msg.file);
+    const state = this.notes.state(msg.file, fromBase64(msg.sv));
+    conn.open.add(msg.file);
+    conn.save();
+    const opened = {
+      t: "opened",
+      file: msg.file,
+      update: toBase64(state.update),
+      sv: toBase64(state.sv),
+      level: level === "edit" ? "edit" : "read"
+    };
+    conn.send(JSON.stringify(opened));
+  }
+  frame(conn, reader, data) {
+    const frame = decodeFrame(data);
+    if (!frame || !conn.open.has(frame.file))
+      throw new SyncError("bad-request");
+    if (frame.type === FRAME.update) {
+      this.applyNoteUpdate(reader, frame.file, frame.payload, conn);
+      return;
+    }
+    this.readable(reader, frame.file);
+    const row = getFile(this.sql, frame.file);
+    const out = encodeFrame(frame);
+    for (const other of this.options.conns()) {
+      if (other === conn || !other.open.has(frame.file))
+        continue;
+      if (this.levelOf(other, row) !== "hidden")
+        other.send(out);
+    }
+  }
+  applyNoteUpdate(reader, fileId, update, from) {
+    const row = getFile(this.sql, fileId);
+    if (!row || row.kind !== "note" || row.deleted)
+      throw new SyncError("not-found");
+    const level = this.sharing.level(reader, row);
+    if (level === "hidden")
+      throw new SyncError("not-found");
+    if (level !== "edit")
+      throw new SyncError("forbidden");
+    const result = this.sql.tx(() => {
+      const applied = this.notes.apply(fileId, update, row.path, false);
+      if (!applied)
+        return null;
+      if (applied.facts) {
+        this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", applied.facts.facts, fileId);
+        const embedsBefore = embedsOf(row.facts ?? "{}");
+        this.sharing.recompute(fileId, reader.person);
+        const embeds = embedsOf(applied.facts.facts);
+        if (embeds.join(`
+`) !== embedsBefore.join(`
+`))
+          this.sharing.setEmbeds(fileId, embeds);
+      }
+      this.files.log(fileId, "note", row.path);
+      return true;
+    });
+    if (!result)
+      return;
+    const updated = getFile(this.sql, fileId);
+    const out = encodeFrame({ type: FRAME.update, file: fileId, payload: update });
+    for (const other of this.options.conns()) {
+      if (!other.open.has(fileId) || other === from)
+        continue;
+      if (this.levelOf(other, updated) === "hidden") {
+        other.open.delete(fileId);
+        other.save();
+        other.send(JSON.stringify({ t: "closed", file: fileId, reason: "hidden" }));
+      } else
+        other.send(out);
+    }
+    this.announceHead();
+  }
+  readable(reader, fileId) {
+    const row = getFile(this.sql, fileId);
+    if (!row || row.kind !== "note" || row.deleted)
+      throw new SyncError("not-found");
+    const level = this.sharing.level(reader, row);
+    if (level === "hidden")
+      throw new SyncError("not-found");
+    return level;
+  }
+  levelOf(conn, row) {
+    const reader = this.people.readerFor(conn.principal.person);
+    return reader ? this.sharing.level(reader, row) : "hidden";
+  }
+  closeEverywhere(fileId, reason) {
+    for (const c of this.options.conns()) {
+      if (!c.open.delete(fileId))
+        continue;
+      c.save();
+      c.send(JSON.stringify({ t: "closed", file: fileId, reason }));
+    }
+    this.notes.forget(fileId);
+  }
+  enforceOpen() {
+    for (const c of this.options.conns()) {
+      for (const fileId of [...c.open]) {
+        const row = getFile(this.sql, fileId);
+        if (row && !row.deleted && this.levelOf(c, row) !== "hidden")
+          continue;
+        c.open.delete(fileId);
+        c.save();
+        c.send(JSON.stringify({ t: "closed", file: fileId, reason: "hidden" }));
+      }
+    }
+  }
+  announceHead() {
+    const msg = JSON.stringify({ t: "head", head: this.files.head() });
+    for (const c of this.options.conns())
+      c.send(msg);
+  }
+  kick(match) {
+    for (const c of this.options.conns())
+      if (match(c))
+        c.close(4003, "revoked");
+  }
+}
+function safeJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+// src/worker/do.vault.ts
+class VaultRoom extends DurableObject {
+  core;
+  conns = new WeakMap;
+  constructor(ctx, env) {
+    super(ctx, env);
+    const storage = ctx.storage;
+    let depth = 0;
+    const sql = {
+      all: (query, ...params) => storage.sql.exec(query, ...params).toArray(),
+      run: (query, ...params) => void storage.sql.exec(query, ...params).toArray(),
+      tx(fn) {
+        if (depth > 0)
+          return fn();
+        depth++;
+        try {
+          return storage.transactionSync(fn);
+        } finally {
+          depth--;
+        }
+      }
+    };
+    this.core = new VaultCore(sql, { conns: () => ctx.getWebSockets().map((ws) => this.wrap(ws)) });
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(PING, PONG));
+  }
+  async call(method, args) {
+    const reply = callCore(this.core, method, args);
+    await this.schedule();
+    return reply;
+  }
+  async alarm() {
+    this.core.tick();
+    await this.schedule();
+  }
+  async schedule() {
+    const due = this.core.nextDue();
+    if (due === null)
+      return;
+    const current = await this.ctx.storage.getAlarm();
+    if (current === null || current > due)
+      await this.ctx.storage.setAlarm(due);
+  }
+  async fetch(request) {
+    const principal = JSON.parse(new URL(request.url).searchParams.get("principal") ?? "null");
+    if (!principal)
+      return new Response("no principal", { status: 400 });
+    const pair = new WebSocketPair;
+    const server = pair[1];
+    this.ctx.acceptWebSocket(server);
+    server.serializeAttachment({ principal, open: [] });
+    this.core.connected(this.wrap(server));
+    return new Response(null, { status: 101, webSocket: pair[0] });
+  }
+  async webSocketMessage(ws, message) {
+    this.core.message(this.wrap(ws), typeof message === "string" ? message : new Uint8Array(message));
+    await this.schedule();
+  }
+  webSocketClose(ws) {
+    this.conns.delete(ws);
+  }
+  webSocketError(ws) {
+    this.conns.delete(ws);
+  }
+  wrap(ws) {
+    const hit = this.conns.get(ws);
+    if (hit)
+      return hit;
+    const att = ws.deserializeAttachment();
+    const open = new Set(att.open);
+    const conn = {
+      principal: att.principal,
+      open,
+      send: (data) => {
+        try {
+          ws.send(data);
+        } catch {}
+      },
+      close: (code, reason) => ws.close(code, reason),
+      save: () => ws.serializeAttachment({ principal: att.principal, open: [...open] })
+    };
+    this.conns.set(ws, conn);
+    return conn;
+  }
+}
+
+// src/worker/entry.ts
+var entry_default = {
+  fetch(request, env) {
+    return fetch({ request, env });
+  }
+};
+export {
+  VaultRoom,
+  entry_default as default
+};

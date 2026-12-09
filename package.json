@@ -1,0 +1,22 @@
+{
+	"name": "project-oxidian-server",
+	"version": "0.1.0",
+	"private": true,
+	"description": "The sync server for Project Oxidian (Obsidian), on your own Cloudflare account.",
+	"scripts": {
+		"deploy": "wrangler deploy"
+	},
+	"devDependencies": {
+		"wrangler": "^4.50.0"
+	},
+	"cloudflare": {
+		"bindings": {
+			"CHUNKS": {
+				"description": "Where your files are stored (R2). Any name works; it only has to be unique in your account."
+			},
+			"VAULT": {
+				"description": "One Durable Object per vault: who may see what, and the live notes."
+			}
+		}
+	}
+}

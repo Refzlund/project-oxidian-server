@@ -1,0 +1,31 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "oxidian-sync",
+	"main": "worker.js",
+	"compatibility_date": "2026-06-28",
+	"durable_objects": {
+		"bindings": [
+			{
+				"name": "VAULT",
+				"class_name": "VaultRoom"
+			}
+		]
+	},
+	"migrations": [
+		{
+			"tag": "v1",
+			"new_sqlite_classes": [
+				"VaultRoom"
+			]
+		}
+	],
+	"r2_buckets": [
+		{
+			"binding": "CHUNKS",
+			"bucket_name": "oxidian-sync"
+		}
+	],
+	"observability": {
+		"enabled": true
+	}
+}
