@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.14. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.15. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   chunkMin: 512 * 1024,
@@ -1012,7 +1012,7 @@ var relaySignature = (key, body) => hmac(key, body);
 var PROTOCOL_VERSION = 1;
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.14";
+var SERVER_VERSION = "0.1.15";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 
@@ -2601,7 +2601,7 @@ async function route(request, platform) {
       if (!req.claimCode || !await platform.setup.check(req.claimCode))
         return fail("forbidden");
     }
-    const joined = await call("setup", req.personName, req.deviceName, req.publicKey);
+    const joined = await call("setup", req.personName, req.deviceName, req.publicKey, vaultId);
     if (!byKey && !await platform.setup.claim(req.claimCode, { vault: vaultId, publicKey: req.publicKey, ...joined })) {
       return fail("forbidden");
     }
@@ -2612,7 +2612,7 @@ async function route(request, platform) {
     return fail("not-found");
   if (method === "POST" && rest === "claim") {
     const req = await body(ClaimRequest);
-    return json(await call("claim", req.code, req.personName, req.deviceName, req.publicKey));
+    return json(await call("claim", req.code, req.personName, req.deviceName, req.publicKey, vaultId));
   }
   if (method === "POST" && rest === "session") {
     const req = await body(SessionRequest);
@@ -2696,7 +2696,9 @@ async function route(request, platform) {
     return json({ files: await call("heldFiles", p) });
   const versions = /^files\/([A-Za-z0-9_-]{1,64})\/versions$/.exec(rest);
   if (versions && method === "GET")
-    return json({ versions: await call("versions", p, versions[1]) });
+    return json(await call("versions", p, versions[1]));
+  if (method === "GET" && rest === "deleted")
+    return json({ files: await call("deletedFiles", p) });
   if (method === "POST" && rest === "widget") {
     const req = await body(WidgetRequest);
     return json(await call("widgetCommand", p, req.cmd));
@@ -2877,7 +2879,8 @@ var RPC_METHODS = [
   "unsubscribe",
   "setPushToken",
   "widgetCommand",
-  "versions"
+  "versions",
+  "deletedFiles"
 ];
 var OPEN = new Set(["setup", "claim", "deviceKey"]);
 var WIDGET = new Set(["subscribe", "subscription", "unsubscribe", "setPushToken", "widgetCommand"]);
@@ -9809,7 +9812,15 @@ class Files {
     if (row.owner !== reader.person)
       throw new SyncError("forbidden");
     const current = row.content_version ?? row.version;
-    return this.sql.all("SELECT version, hash, size, mtime, created, replaced FROM blob_versions WHERE file_id = ? AND hash != ? ORDER BY version DESC", fileId, "").map((v) => ({ ...v, current: v.version === current && !row.deleted, chunks: chunksOf(this.sql, fileId, v.version) }));
+    const versions = this.sql.all("SELECT version, hash, size, mtime, created, replaced FROM blob_versions WHERE file_id = ? AND hash != ? ORDER BY version DESC", fileId, "").map((v) => ({ ...v, current: v.version === current && !row.deleted, chunks: chunksOf(this.sql, fileId, v.version) }));
+    return { path: row.path, deleted: !!row.deleted, versions };
+  }
+  deletedFiles(reader) {
+    return this.sql.all(`SELECT f.file_id, f.path, bv.size, bv.replaced AS at FROM files f
+				 JOIN blob_versions bv ON bv.file_id = f.file_id AND bv.version = COALESCE(f.content_version, f.version)
+				 WHERE f.owner = ? AND f.deleted = 1 AND f.kind = 'blob' AND bv.hash != ''
+				   AND NOT EXISTS (SELECT 1 FROM files g WHERE g.deleted = 0 AND g.path_key = f.path_key AND g.file_id != f.file_id AND 0)
+				 ORDER BY bv.replaced DESC LIMIT 200`, reader.person).map((r) => ({ fileId: r.file_id, path: r.path, size: r.size, deleted: r.at }));
   }
   collect(keepMs, graceMs, max = 1000) {
     const now = this.now();
@@ -10760,6 +10771,7 @@ function migrate(sql) {
 var VERSION_KEEP_MS = 30 * 86400000;
 var CHUNK_GRACE_MS = 86400000;
 var GC_EVERY_MS = 86400000;
+var GC_RETRY_MS = 60000;
 var WAKE_GAP_MS = 15000;
 
 class VaultCore {
@@ -10816,22 +10828,31 @@ class VaultCore {
   versions(p, fileId) {
     return this.files.versions(this.people.authorize(p), fileId);
   }
+  deletedFiles(p) {
+    return this.files.deletedFiles(this.people.authorize(p));
+  }
   gcAt() {
-    if (!this.people.isSetUp())
+    if (!this.people.isSetUp() || !this.vaultId())
       return null;
-    const at = this.sql.all("SELECT value FROM meta WHERE key = 'gc_at'")[0]?.value;
-    if (at)
-      return Number(at);
-    const first = this.now() + GC_EVERY_MS;
-    this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('gc_at', ?)", String(first));
-    return first;
+    const meta = (key) => this.sql.all("SELECT value FROM meta WHERE key = ?", key)[0]?.value;
+    let at = meta("gc_at");
+    if (!at) {
+      at = String(this.now() + GC_EVERY_MS);
+      this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('gc_at', ?)", at);
+    }
+    const retry = meta("gc_retry_at");
+    const pending = this.sql.all("SELECT COUNT(*) AS n FROM gc_pending")[0].n > 0;
+    return pending && retry ? Math.min(Number(at), Number(retry)) : Number(at);
   }
   gcDue() {
     const at = this.gcAt();
     return at !== null && at <= this.now();
   }
   collectGarbage() {
-    this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('gc_at', ?)", String(this.now() + GC_EVERY_MS));
+    const meta = (key) => this.sql.all("SELECT value FROM meta WHERE key = ?", key)[0]?.value;
+    if (Number(meta("gc_at") ?? 0) <= this.now())
+      this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('gc_at', ?)", String(this.now() + GC_EVERY_MS));
+    this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('gc_retry_at', ?)", String(this.now() + GC_RETRY_MS));
     return this.files.collect(VERSION_KEEP_MS, CHUNK_GRACE_MS);
   }
   chunksDeleted(hashes) {
@@ -10893,10 +10914,14 @@ class VaultCore {
       this.wake(device_id);
     }
   }
-  setup(personName, deviceName, publicKey) {
+  setup(personName, deviceName, publicKey, vault) {
+    if (vault)
+      this.rememberVault(vault);
     return this.people.setup(personName, deviceName, publicKey);
   }
-  claim(code, personName, deviceName, publicKey) {
+  claim(code, personName, deviceName, publicKey, vault) {
+    if (vault)
+      this.rememberVault(vault);
     return this.sql.tx(() => {
       const joined = this.people.claim(code, personName, deviceName, publicKey);
       this.sharing.addPerson(joined.personId);
@@ -10999,6 +11024,7 @@ class VaultCore {
       for (const row of rows) {
         if (row.scope === "person") {
           this.sql.run("UPDATE files SET deleted = 1, version = version + 1 WHERE file_id = ?", row.file_id);
+          this.sql.run("UPDATE blob_versions SET replaced = ? WHERE file_id = ? AND replaced IS NULL", this.now(), row.file_id);
           this.files.log(row.file_id, "delete", row.path, null, personId);
         } else {
           const chain = JSON.stringify([...handedFrom(row), personId]);
