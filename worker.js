@@ -1,6 +1,10 @@
-// Oxidian sync server 0.1.19. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.20. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
+  liveBatchMs: 1500,
+  awarenessMs: 750,
+  markEveryMs: 30000,
+  noteLogMs: 30000,
   chunkMin: 512 * 1024,
   chunkAvg: 2 * 1024 * 1024,
   chunkMax: 16 * 1024 * 1024,
@@ -1041,7 +1045,7 @@ var relaySignature = (key, body) => hmac(key, body);
 var PROTOCOL_VERSION = 1;
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.19";
+var SERVER_VERSION = "0.1.20";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 
@@ -2362,6 +2366,10 @@ var TEXT_EXTENSIONS = new Set([
 ]);
 var DEVICE_FILES = new Set(["workspace.json", "workspace-mobile.json", "workspaces.json"]);
 var PLUGIN_CODE = new Set(["main.js", "manifest.json", "styles.css"]);
+function isPluginCode(path, configDir) {
+  const parts = path.split("/");
+  return parts[0] === configDir && (parts[1] === "plugins" && parts.length === 4 && PLUGIN_CODE.has(parts[3]) || parts.length === 2 && parts[1] === "community-plugins.json");
+}
 function extensionOf2(path) {
   const name = path.slice(path.lastIndexOf("/") + 1);
   const dot = name.lastIndexOf(".");
@@ -2378,6 +2386,8 @@ function classifyPath(path, ctx) {
     return "skipped";
   if (ctx.exclusions?.some((dir) => within(path, dir)))
     return "skipped";
+  if (ctx.deviceFiles?.some((dir) => within(path, dir)) && !isPluginCode(path, ctx.configDir))
+    return "device";
   if (parts[0] === ctx.configDir) {
     const rest = parts.slice(1);
     if (rest.length === 1 && DEVICE_FILES.has(rest[0]))
@@ -2692,6 +2702,8 @@ async function route(request, platform) {
     return json(await call("recovery", p));
   if (method === "GET" && rest === "notices")
     return json({ notices: await call("notices", p) });
+  if (method === "GET" && rest === "usage")
+    return json({ hours: await call("usage", p, Number(url.searchParams.get("hours") ?? 48)) });
   if (method === "POST" && rest === "notices/seen") {
     const req = await body(SeenRequest);
     await call("seeNotices", p, req.id);
@@ -2964,7 +2976,8 @@ var RPC_METHODS = [
   "deletedFiles",
   "noteVersions",
   "noteVersion",
-  "restoreNote"
+  "restoreNote",
+  "usage"
 ];
 var OPEN = new Set(["setup", "claim", "deviceKey", "removal"]);
 var WIDGET = new Set(["subscribe", "subscription", "unsubscribe", "setPushToken", "widgetCommand"]);
@@ -2972,6 +2985,7 @@ function callCore(core, method, args) {
   if (!RPC_METHODS.includes(method))
     return { ok: false, code: "bad-request" };
   try {
+    core.meter.request();
     core.tick();
     if (!OPEN.has(method) && !WIDGET.has(method))
       core.requireFull(args[0]);
@@ -3761,7 +3775,8 @@ class Subscriptions {
     if (!facts)
       return null;
     const now = this.ports.now();
-    const m = matchesOrError(sub.ast, { path: row.path, facts, size: row.size, mtime: row.mtime }, { now, zoneOffset: offsetOf(sub.spec, now) });
+    const path = this.ports.path?.(sub.row.person_id, row) ?? row.path;
+    const m = matchesOrError(sub.ast, { path, facts, size: row.size, mtime: row.mtime }, { now, zoneOffset: offsetOf(sub.spec, now) });
     if (!m.ok || !m.value)
       return null;
     const props = {};
@@ -3770,7 +3785,7 @@ class Subscriptions {
       if (found !== undefined)
         props[p] = facts.properties[found];
     }
-    const item = { fileId: row.file_id, path: row.path, mtime: row.mtime, props };
+    const item = { fileId: row.file_id, path, mtime: row.mtime, props };
     if (sub.spec.text && row.kind === "note") {
       const text = this.ports.text(row.file_id);
       if (text.length <= SUB_TEXT_MAX)
@@ -10036,7 +10051,7 @@ class Files {
       throw new SyncError("forbidden");
     const current = row.content_version ?? row.version;
     const versions = this.sql.all("SELECT version, hash, size, mtime, created, replaced FROM blob_versions WHERE file_id = ? AND hash != ? ORDER BY version DESC", fileId, "").map((v) => ({ ...v, current: v.version === current && !row.deleted, chunks: chunksOf(this.sql, fileId, v.version) })).filter((v) => v.current || !row.history_from || v.created >= row.history_from);
-    return { path: row.path, deleted: !!row.deleted, versions };
+    return { path: row.deleted ? row.path : this.shownPath(reader, row), deleted: !!row.deleted, versions };
   }
   deletedFiles(reader) {
     const notes = this.sql.all(`SELECT f.file_id, f.path, nv.size, nv.created AS at FROM files f
@@ -10089,7 +10104,7 @@ class Files {
     const level = row ? this.sharing.level(reader, row) : "hidden";
     if (!row || level === "hidden")
       throw new SyncError("not-found");
-    return toMeta(this.sql, row, level);
+    return this.meta(reader, row, level);
   }
   commit(reader, ops, notes, facts = [], hold = null) {
     this.hold = hold;
@@ -10117,7 +10132,7 @@ class Files {
       const level = this.sharing.level(reader, row);
       if (level === "hidden")
         continue;
-      const file = toMeta(this.sql, row, level);
+      const file = this.meta(reader, row, level);
       if (r.action === "rename")
         entries.push({ seq: r.seq, action: "rename", file, from: r.from_path ?? "" });
       else
@@ -10128,7 +10143,7 @@ class Files {
   }
   snapshot(reader) {
     const head = this.head();
-    const files = this.sql.all("SELECT * FROM files WHERE deleted = 0").map((row) => ({ row, level: this.sharing.level(reader, row) })).filter((x) => x.level !== "hidden").map((x) => toMeta(this.sql, x.row, x.level));
+    const files = this.sql.all("SELECT * FROM files WHERE deleted = 0").map((row) => ({ row, level: this.sharing.level(reader, row) })).filter((x) => x.level !== "hidden").map((x) => this.meta(reader, x.row, x.level));
     return { files, head };
   }
   onLog = null;
@@ -10163,12 +10178,70 @@ class Files {
       throw new SyncError("forbidden");
     return cls;
   }
-  taken(reader, key) {
-    const row = this.sql.all("SELECT * FROM files WHERE path_key = ? AND deleted = 0", key)[0];
-    if (!row)
+  taken(reader, key, path) {
+    for (const row of this.sql.all("SELECT * FROM files WHERE path_key = ? AND deleted = 0", key)) {
+      const level = this.sharing.level(reader, row);
+      if (level !== "hidden")
+        throw new SyncError("path-taken", undefined, this.meta(reader, row, level));
+    }
+    const plain = withoutOwner(path);
+    if (plain === null)
       return;
-    const level = this.sharing.level(reader, row);
-    throw new SyncError("path-taken", undefined, level === "hidden" ? undefined : toMeta(this.sql, row, level));
+    for (const row of this.sql.all("SELECT * FROM files WHERE path_key = ? AND deleted = 0", pathKey(plain, "vault", reader.person))) {
+      const level = this.sharing.level(reader, row);
+      if (level !== "hidden" && this.shownPath(reader, row).toLowerCase() === path.toLowerCase())
+        throw new SyncError("path-taken", undefined, this.meta(reader, row, level));
+    }
+  }
+  meta(reader, row, level) {
+    const meta = toMeta(this.sql, row, level);
+    return row.deleted ? meta : { ...meta, path: this.shownPath(reader, row) };
+  }
+  shownPath(reader, row) {
+    const all = this.sql.all("SELECT rowid AS rid, * FROM files WHERE path_key = ? AND deleted = 0", row.path_key);
+    if (all.length < 2)
+      return row.path;
+    const seen = all.filter((r) => r.file_id === row.file_id || this.sharing.level(reader, r) !== "hidden");
+    if (seen.length < 2)
+      return row.path;
+    seen.sort((a, b) => (a.owner === reader.person ? 0 : 1) - (b.owner === reader.person ? 0 : 1) || a.rid - b.rid);
+    if (seen[0].file_id === row.file_id)
+      return row.path;
+    const name = this.sql.all("SELECT name FROM people WHERE person_id = ?", row.owner)[0]?.name ?? "someone";
+    const rest = seen.slice(1).filter((r) => r.owner === row.owner);
+    let n = Math.max(0, rest.findIndex((r) => r.file_id === row.file_id));
+    for (let tries = 0;tries < 50; tries++, n++) {
+      const shown = withOwner(row.path, n > 0 ? `${name} ${n + 1}` : name);
+      const holders = this.sql.all("SELECT * FROM files WHERE path_key = ? AND deleted = 0", pathKey(shown, row.scope, row.owner));
+      if (!holders.some((h) => this.sharing.level(reader, h) !== "hidden"))
+        return shown;
+    }
+    return withOwner(row.path, `${name} ${row.file_id.slice(0, 6)}`);
+  }
+  clashKeys(path, scope, owner) {
+    const plain = withoutOwner(path);
+    return plain === null ? [pathKey(path, scope, owner)] : [pathKey(path, scope, owner), pathKey(plain, scope, owner)];
+  }
+  touchClashes(fileId, keys, person) {
+    const row = getFile(this.sql, fileId);
+    const all = row ? [...keys, ...this.clashKeys(row.path, row.scope, row.owner)] : keys;
+    for (const key of new Set(all)) {
+      for (const other of this.sql.all("SELECT * FROM files WHERE path_key = ? AND deleted = 0 AND file_id != ?", key, fileId)) {
+        this.log(other.file_id, "rename", other.path, other.path, person);
+      }
+    }
+  }
+  clashWitnesses(row, key) {
+    const keys = new Set([key, ...this.clashKeys(row.path, row.scope, row.owner)]);
+    const others = [...keys].flatMap((k) => this.sql.all("SELECT * FROM files WHERE path_key = ? AND deleted = 0 AND file_id != ?", k, row.file_id));
+    if (!others.length)
+      return [];
+    const people = this.sql.all("SELECT person_id, admin FROM people WHERE removed = 0");
+    return people.map((p) => ({ person: p.person_id, admin: !!p.admin })).filter((reader) => this.sharing.level(reader, row) !== "hidden" && others.some((o) => this.sharing.level(reader, o) !== "hidden")).map((r) => r.person);
+  }
+  tellWitnesses(fileId, key, people) {
+    for (const person of people)
+      this.touchClashes(fileId, [key], person);
   }
   editable(reader, fileId, base) {
     const row = getFile(this.sql, fileId);
@@ -10198,7 +10271,7 @@ class Files {
       if (op.base !== null)
         throw new SyncError("bad-request");
       const key = pathKey(op.path, scope, reader.person);
-      this.taken(reader, key);
+      this.taken(reader, key, op.path);
       fileId = randomId(12);
       version = 1;
       this.sql.run("INSERT INTO files (file_id, path, scope, owner, kind, version, hash, size, mtime, path_key, content_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)", fileId, op.path, scope, reader.person, "blob", version, op.hash, op.size, op.mtime, key);
@@ -10213,7 +10286,7 @@ class Files {
         this.sharing.recompute(fileId, reader.person);
     } else {
       const row = this.editable(reader, op.fileId, op.base ?? -1);
-      if (row.kind !== "blob" || row.path !== op.path)
+      if (row.kind !== "blob" || row.path !== op.path && this.shownPath(reader, row) !== op.path)
         throw new SyncError("bad-request");
       fileId = row.file_id;
       version = row.version + 1;
@@ -10226,7 +10299,10 @@ class Files {
       }
     }
     op.chunks.forEach((c, ord) => this.sql.run("INSERT INTO file_chunks (file_id, version, ord, hash, size) VALUES (?, ?, ?, ?, ?)", fileId, version, ord, c.hash, c.size));
-    this.log(fileId, "put", op.path);
+    const stored = getFile(this.sql, fileId);
+    this.log(fileId, "put", stored.path);
+    if (!op.fileId)
+      this.tellWitnesses(fileId, stored.path_key, this.clashWitnesses(stored, stored.path_key));
     return { ok: true, fileId, version };
   }
   createNote(reader, op, notes) {
@@ -10235,12 +10311,13 @@ class Files {
       throw new SyncError("bad-request");
     const scope = scopeOf(cls);
     const key = pathKey(op.path, scope, reader.person);
-    this.taken(reader, key);
+    this.taken(reader, key, op.path);
     const fileId = randomId(12);
     this.sql.run("INSERT INTO files (file_id, path, scope, owner, kind, version, mtime, path_key) VALUES (?, ?, ?, ?, ?, 1, ?, ?)", fileId, op.path, scope, reader.person, "note", op.mtime, key);
     const facts = notes.create(fileId, op.segments?.length ? op.segments.map(fromBase64) : [fromBase64(op.update)], op.path);
     this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", facts.facts, fileId);
     this.log(fileId, "note", op.path);
+    this.tellWitnesses(fileId, key, this.clashWitnesses(getFile(this.sql, fileId), key));
     this.holdNew(fileId, scope);
     this.sharing.recompute(fileId, reader.person, true);
     this.sharing.setEmbeds(fileId, embedsOf(facts.facts), reader.person);
@@ -10248,9 +10325,11 @@ class Files {
   }
   remove(reader, op) {
     const row = this.editable(reader, op.fileId, op.base);
+    const witnesses = this.clashWitnesses(row, row.path_key);
     this.sql.run("UPDATE files SET deleted = 1, version = version + 1 WHERE file_id = ?", row.file_id);
     this.sql.run("UPDATE blob_versions SET replaced = ? WHERE file_id = ? AND replaced IS NULL", this.now(), row.file_id);
     this.log(row.file_id, "delete", row.path);
+    this.tellWitnesses(row.file_id, row.path_key, witnesses);
     if (row.kind === "note" || row.path.toLowerCase().endsWith(".md"))
       this.sharing.setEmbeds(row.file_id, [], reader.person);
     return { ok: true, fileId: row.file_id, version: row.version + 1 };
@@ -10264,12 +10343,27 @@ class Files {
       throw new SyncError("forbidden");
     const key = pathKey(op.to, row.scope, row.owner);
     if (key !== row.path_key)
-      this.taken(reader, key);
+      this.taken(reader, key, op.to);
+    const leaving = key !== row.path_key ? this.clashWitnesses(row, row.path_key) : [];
     this.sql.run("UPDATE files SET path = ?, path_key = ?, version = version + 1 WHERE file_id = ?", op.to, key, row.file_id);
     this.log(row.file_id, "rename", op.to, row.path);
+    if (key !== row.path_key) {
+      this.tellWitnesses(row.file_id, row.path_key, leaving);
+      this.tellWitnesses(row.file_id, key, this.clashWitnesses(getFile(this.sql, row.file_id), key));
+    }
     this.sharing.recompute(row.file_id, reader.person);
     return { ok: true, fileId: row.file_id, version: row.version + 1 };
   }
+}
+function withOwner(path, name) {
+  const slash = path.lastIndexOf("/");
+  const dot = path.lastIndexOf(".");
+  const cut = dot > slash + 1 ? dot : path.length;
+  return `${path.slice(0, cut)} (${name.replace(/[\\/:*?"<>|()]/g, "")})${path.slice(cut)}`;
+}
+function withoutOwner(path) {
+  const m = path.match(/^(.*) \([^()/]+\)(\.[^./]+)?$/);
+  return m ? m[1] + (m[2] ?? "") : null;
 }
 function embedsOf(facts) {
   try {
@@ -10291,6 +10385,7 @@ function bytes(value) {
 
 // src/core/notes.ts
 var PART_MAX = 1024 * 1024;
+var TAIL_MAX = 64 * 1024;
 
 class NoteHost {
   sql;
@@ -10341,8 +10436,8 @@ class NoteHost {
       return null;
     try {
       options.check?.(textOf(entry.doc).toString());
-      this.store(fileId, update);
-      entry.stored++;
+      if (this.store(fileId, update, true))
+        entry.stored++;
       if (entry.stored >= LIMITS.compactEvery)
         this.compact(fileId, entry);
     } catch (e) {
@@ -10377,9 +10472,26 @@ class NoteHost {
     this.forget(key);
     this.sql.run("DELETE FROM note_parts WHERE file_id = ?", key);
   }
-  store(fileId, update) {
-    const next = (this.sql.all("SELECT MAX(upd) AS n FROM note_parts WHERE file_id = ?", fileId)[0]?.n ?? 0) + 1;
-    splitUpdate(update, PART_MAX).forEach((part, i) => this.sql.run("INSERT INTO note_parts (file_id, upd, part, data) VALUES (?, ?, ?, ?)", fileId, next, i, part));
+  store(fileId, update, gather = false) {
+    const last = this.sql.all("SELECT MAX(upd) AS n FROM note_parts WHERE file_id = ?", fileId)[0]?.n ?? 0;
+    if (gather && last > 0 && update.length < TAIL_MAX) {
+      const rows = this.sql.all("SELECT part, data FROM note_parts WHERE file_id = ? AND upd = ?", fileId, last);
+      if (rows.length === 1 && rows[0].part === 0) {
+        const tail = bytes(rows[0].data);
+        if (tail.length + update.length <= TAIL_MAX) {
+          let merged = null;
+          try {
+            merged = mergeUpdates([tail, update]);
+          } catch {}
+          if (merged) {
+            this.sql.run("UPDATE note_parts SET data = ? WHERE file_id = ? AND upd = ? AND part = 0", merged, fileId, last);
+            return false;
+          }
+        }
+      }
+    }
+    splitUpdate(update, PART_MAX).forEach((part, i) => this.sql.run("INSERT INTO note_parts (file_id, upd, part, data) VALUES (?, ?, ?, ?)", fileId, last + 1, i, part));
+    return true;
   }
   compact(fileId, entry) {
     const merged = encodeStateAsUpdate(entry.doc);
@@ -10648,6 +10760,7 @@ function splitPoint(text, first) {
 var NOTE_VERSION_EVERY_MS = 10 * 60000;
 var NOTE_VERSION_MIN_GAP_MS = 60000;
 var NOTE_SOURCE_QUIET_MS = 2 * 60000;
+var SOURCE_WRITE_MS = 30000;
 var NOTE_CUT_MIN = 200;
 var NOTE_CUT_SHARE = 0.3;
 var NOTE_CUT_ALWAYS = 1000;
@@ -10670,17 +10783,35 @@ class NoteHistory {
       return true;
     if (age < NOTE_VERSION_MIN_GAP_MS)
       return false;
-    const prev = this.sql.all("SELECT source, at FROM note_sources WHERE file_id = ?", fileId)[0];
+    const prev = this.lastSource(fileId);
     if (prev && prev.source !== source && this.now() - prev.at >= NOTE_SOURCE_QUIET_MS)
       return true;
     const { removed, base } = cut();
     return removed >= NOTE_CUT_ALWAYS || removed >= NOTE_CUT_MIN && removed >= base * NOTE_CUT_SHARE;
   }
   changedBy(fileId, source) {
-    const prev = this.sql.all("SELECT source, at FROM note_sources WHERE file_id = ?", fileId)[0];
-    if (prev && prev.source === source && this.now() - prev.at < 30000)
+    const now = this.now();
+    const stored = this.sql.all("SELECT source, at FROM note_sources WHERE file_id = ?", fileId)[0];
+    const last = this.recent.get(fileId) ?? stored;
+    let write = !stored || now - stored.at >= SOURCE_WRITE_MS;
+    if (!write && last && last.source !== source) {
+      const switched = this.switchedAt.get(fileId);
+      write = switched === undefined || now - switched >= SOURCE_WRITE_MS;
+      if (write)
+        this.switchedAt.set(fileId, now);
+    }
+    if (!write) {
+      if (this.recent.has(fileId) || stored?.source !== source)
+        this.recent.set(fileId, { source, at: now });
       return;
-    this.sql.run("INSERT OR REPLACE INTO note_sources (file_id, source, at) VALUES (?, ?, ?)", fileId, source, this.now());
+    }
+    this.recent.delete(fileId);
+    this.sql.run("INSERT OR REPLACE INTO note_sources (file_id, source, at) VALUES (?, ?, ?)", fileId, source, now);
+  }
+  switchedAt = new Map;
+  recent = new Map;
+  lastSource(fileId) {
+    return this.recent.get(fileId) ?? this.sql.all("SELECT source, at FROM note_sources WHERE file_id = ?", fileId)[0];
   }
   keep(fileId, text, by) {
     const latest = this.sql.all("SELECT MAX(n) AS n FROM note_versions WHERE file_id = ?", fileId)[0]?.n ?? null;
@@ -10735,6 +10866,8 @@ class NoteHistory {
   }
   dropFile(fileId) {
     this.sql.run("DELETE FROM note_sources WHERE file_id = ?", fileId);
+    this.recent.delete(fileId);
+    this.switchedAt.delete(fileId);
     this.sql.run("DELETE FROM note_version_parts WHERE file_id = ?", fileId);
     this.sql.run("DELETE FROM note_versions WHERE file_id = ?", fileId);
   }
@@ -11026,15 +11159,19 @@ class Sharing {
           this.write(fileId, person, "hidden", target, this.now() + LIMITS.holdMs, 0);
         } else {
           this.write(fileId, person, target, null, null, 0);
-          if (target !== "hidden")
+          if (target !== "hidden") {
             this.files.log(fileId, row.kind === "note" ? "note" : "put", row.path, null, person);
+            this.files.touchClashes(fileId, [row.path_key], person);
+          }
         }
         continue;
       }
       if (LEVEL_ORDER[target] < LEVEL_ORDER[prev.level]) {
         this.write(fileId, person, target, null, null, 0);
-        if (target === "hidden")
+        if (target === "hidden") {
           this.files.log(fileId, "hidden", row.path, null, person);
+          this.files.touchClashes(fileId, [row.path_key], person);
+        }
         tightened.push(person);
       } else if (target === prev.level) {
         if (prev.pending || prev.held)
@@ -11096,10 +11233,13 @@ class Sharing {
         const fresh = this.target(a.person_id, row, a.level);
         const target = a.pending && LEVEL_ORDER[a.pending] < LEVEL_ORDER[fresh] ? a.pending : fresh;
         this.write(a.file_id, a.person_id, target, null, null, 0);
-        if (target === "hidden" && a.level !== "hidden")
+        if (target === "hidden" && a.level !== "hidden") {
           this.files.log(a.file_id, "hidden", row.path, null, a.person_id);
+          this.files.touchClashes(a.file_id, [row.path_key], a.person_id);
+        }
         if (a.level === "hidden" && target !== "hidden") {
           this.files.log(a.file_id, row.kind === "note" ? "note" : "put", row.path, null, a.person_id);
+          this.files.touchClashes(a.file_id, [row.path_key], a.person_id);
           opened++;
         }
         if (row.kind === "note")
@@ -11361,6 +11501,12 @@ var MIGRATIONS = [
     addColumn(sql, "devices", "notice_seen", "INTEGER NOT NULL DEFAULT 0");
     addColumn(sql, "devices", "revoked_by", "TEXT");
     addColumn(sql, "devices", "revoked_at", "INTEGER");
+  },
+  (sql) => {
+    sql.run("DROP INDEX IF EXISTS files_live_path");
+    sql.run("CREATE INDEX IF NOT EXISTS files_live_path_key ON files (path_key) WHERE deleted = 0");
+    addColumn(sql, "files", "log_due", "INTEGER");
+    sql.run("CREATE TABLE IF NOT EXISTS meter (hour INTEGER PRIMARY KEY, requests INTEGER NOT NULL, messages INTEGER NOT NULL, writes INTEGER NOT NULL)");
   }
 ];
 function addColumn(sql, table, column, type) {
@@ -11385,6 +11531,82 @@ function migrate(sql) {
   });
 }
 
+// src/core/meter.ts
+var HOUR = 3600000;
+var FLUSH_MS = 60000;
+var KEEP_HOURS = 24 * 14;
+
+class Meter {
+  sql;
+  now;
+  hour = -1;
+  counts = { requests: 0, messages: 0, writes: 0 };
+  flushedAt = 0;
+  constructor(sql, now) {
+    this.sql = sql;
+    this.now = now;
+  }
+  request() {
+    this.roll();
+    this.counts.requests++;
+    this.maybeFlush();
+  }
+  message() {
+    this.roll();
+    this.counts.messages++;
+    this.maybeFlush();
+  }
+  write(rows = 1) {
+    this.counts.writes += rows;
+  }
+  counted(sql) {
+    return {
+      all: (q, ...p) => sql.all(q, ...p),
+      run: (q, ...p) => {
+        const rows = sql.run(q, ...p);
+        this.write(typeof rows === "number" ? rows : 1);
+        return rows;
+      },
+      tx: (fn) => sql.tx(fn)
+    };
+  }
+  report(hours = 48) {
+    this.roll();
+    const since = Math.floor(this.now() / HOUR) * HOUR - (hours - 1) * HOUR;
+    const rows = this.sql.all("SELECT hour, requests, messages, writes FROM meter WHERE hour >= ? ORDER BY hour DESC", since);
+    const byHour = new Map(rows.map((r) => [r.hour, { ...r }]));
+    const cur = byHour.get(this.hour) ?? { hour: this.hour, requests: 0, messages: 0, writes: 0 };
+    cur.requests += this.counts.requests;
+    cur.messages += this.counts.messages;
+    cur.writes += this.counts.writes;
+    byHour.set(this.hour, cur);
+    return [...byHour.values()].sort((a, b) => b.hour - a.hour).map((r) => ({ ...r, billable: Math.ceil(r.requests + r.messages / 20) }));
+  }
+  flush() {
+    const { requests, messages, writes } = this.counts;
+    if (this.hour < 0 || !requests && !messages && !writes)
+      return;
+    this.counts = { requests: 0, messages: 0, writes: 0 };
+    this.flushedAt = this.now();
+    this.sql.run(`INSERT INTO meter (hour, requests, messages, writes) VALUES (?, ?, ?, ?)
+			 ON CONFLICT (hour) DO UPDATE SET requests = requests + excluded.requests, messages = messages + excluded.messages,
+			 writes = writes + excluded.writes`, this.hour, requests, messages, writes + 1);
+  }
+  roll() {
+    const hour = Math.floor(this.now() / HOUR) * HOUR;
+    if (hour === this.hour)
+      return;
+    this.flush();
+    if (this.hour >= 0)
+      this.sql.run("DELETE FROM meter WHERE hour < ?", hour - KEEP_HOURS * HOUR);
+    this.hour = hour;
+  }
+  maybeFlush() {
+    if (this.now() - this.flushedAt >= FLUSH_MS)
+      this.flush();
+  }
+}
+
 // src/core/vault.ts
 var VERSION_KEEP_MS = 30 * 86400000;
 var CHUNK_GRACE_MS = 86400000;
@@ -11393,7 +11615,6 @@ var GC_RETRY_MS = 60000;
 var WAKE_GAP_MS = 15000;
 
 class VaultCore {
-  sql;
   options;
   people;
   files;
@@ -11404,12 +11625,16 @@ class VaultCore {
   subs;
   configDir;
   now;
-  constructor(sql, options) {
-    this.sql = sql;
+  meter;
+  sql;
+  constructor(raw, options) {
     this.options = options;
-    migrate(sql);
+    migrate(raw);
     const now = options.now ?? Date.now;
     this.now = now;
+    this.meter = new Meter(raw, now);
+    const sql = this.meter.counted(raw);
+    this.sql = sql;
     this.configDir = options.configDir ?? ".obsidian";
     this.people = new People(sql, now);
     this.files = new Files(sql, this.configDir, now);
@@ -11429,7 +11654,11 @@ class VaultCore {
         return this.sharing.level(reader, row);
       },
       text: (fileId) => this.segments.text(fileId),
-      now
+      now,
+      path: (person, row) => {
+        const reader = this.people.readerFor(person);
+        return reader ? this.files.shownPath(reader, row) : row.path;
+      }
     });
     this.files.onLog = (fileId) => this.subs.touched(fileId);
   }
@@ -11438,21 +11667,25 @@ class VaultCore {
       this.enforceOpen();
       this.announceHead();
     }
+    if (this.logDueNotes() > 0)
+      this.announceHead();
     this.subs.tick();
     this.deliverSubs();
     this.sendDueWakes();
   }
   nextDue() {
     const wake = this.sql.all("SELECT MIN(wake_due) AS t FROM devices WHERE wake_due IS NOT NULL")[0]?.t ?? null;
-    const due = [this.sharing.nextDue(), this.subs.nextDue(), wake, this.gcAt()].filter((t) => t !== null);
+    const logDue = this.sql.all("SELECT MIN(log_due) AS t FROM files WHERE log_due IS NOT NULL")[0]?.t ?? null;
+    const due = [this.sharing.nextDue(), this.subs.nextDue(), wake, this.gcAt(), logDue].filter((t) => t !== null);
     return due.length ? Math.min(...due) : null;
   }
   versions(p, fileId) {
     return this.files.versions(this.people.authorize(p), fileId);
   }
   noteVersions(p, fileId) {
-    const row = this.ownNote(this.people.authorize(p), fileId, true);
-    return { path: row.path, versions: this.history.list(fileId) };
+    const reader = this.people.authorize(p);
+    const row = this.ownNote(reader, fileId, true);
+    return { path: row.deleted ? row.path : this.files.shownPath(reader, row), versions: this.history.list(fileId) };
   }
   noteVersion(p, fileId, n) {
     this.ownNote(this.people.authorize(p), fileId, true);
@@ -11545,8 +11778,12 @@ class VaultCore {
   chunksDeleted(hashes) {
     this.files.chunksDeleted(hashes);
   }
+  vaultKnown = false;
   rememberVault(vault) {
+    if (this.vaultKnown)
+      return;
     this.sql.run("INSERT OR IGNORE INTO meta (key, value) VALUES ('vault', ?)", vault);
+    this.vaultKnown = true;
   }
   vaultId() {
     return this.sql.all("SELECT value FROM meta WHERE key = 'vault'")[0]?.value ?? null;
@@ -11697,6 +11934,10 @@ class VaultCore {
   requireAdmin(p) {
     if (!this.people.authorize(p).admin)
       throw new SyncError("forbidden");
+  }
+  usage(p, hours = 48) {
+    this.requireAdmin(p);
+    return this.meter.report(Math.min(Math.max(1, Math.floor(hours)), 24 * 14));
   }
   invitePreview(p) {
     if (!this.people.authorize(p).admin)
@@ -11850,6 +12091,8 @@ class VaultCore {
         c.send(msg);
   }
   noteFactsChanged(reader, row, facts) {
+    if (facts.facts === row.facts)
+      return;
     this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", facts.facts, row.file_id);
     const embedsBefore = embedsOf(row.facts ?? "{}");
     this.sharing.recompute(row.file_id, reader.person);
@@ -11869,6 +12112,7 @@ class VaultCore {
     }
   }
   message(conn, data) {
+    this.meter.message();
     this.tick();
     let reader;
     try {
@@ -12000,6 +12244,7 @@ class VaultCore {
     if (level !== "edit")
       throw new SyncError("forbidden");
     let split = null;
+    let logged = true;
     const changed = [];
     let result;
     try {
@@ -12048,7 +12293,7 @@ class VaultCore {
             break;
           }
         }
-        this.files.log(fileId, "note", row.path);
+        logged = this.logNote(fileId, row.path);
         return true;
       });
     } catch (e) {
@@ -12073,7 +12318,32 @@ class VaultCore {
     }
     if (split)
       this.announceLayout(fileId, split);
-    this.announceHead();
+    if (logged)
+      this.announceHead();
+  }
+  logNote(fileId, path) {
+    const wait = this.options.noteLogMs ?? LIMITS.noteLogMs;
+    const last = this.sql.all("SELECT at FROM log WHERE file_id = ? AND action = 'note' AND person IS NULL ORDER BY seq DESC LIMIT 1", fileId)[0]?.at;
+    if (wait <= 0 || last === undefined || this.now() - last >= wait) {
+      this.files.log(fileId, "note", path);
+      if (this.sql.all("SELECT log_due AS d FROM files WHERE file_id = ?", fileId)[0]?.d != null)
+        this.sql.run("UPDATE files SET log_due = NULL WHERE file_id = ?", fileId);
+      return true;
+    }
+    const pending = this.sql.all("SELECT log_due AS d FROM files WHERE file_id = ?", fileId)[0]?.d;
+    if (pending == null)
+      this.sql.run("UPDATE files SET log_due = ? WHERE file_id = ?", last + wait, fileId);
+    this.subs.touched(fileId);
+    return false;
+  }
+  logDueNotes() {
+    const due = this.sql.all("SELECT file_id, path, deleted FROM files WHERE log_due IS NOT NULL AND log_due <= ?", this.now());
+    for (const f of due) {
+      if (!f.deleted)
+        this.files.log(f.file_id, "note", f.path);
+      this.sql.run("UPDATE files SET log_due = NULL WHERE file_id = ?", f.file_id);
+    }
+    return due.length;
   }
   mark(p, n) {
     this.people.authorize(p);
@@ -12152,7 +12422,11 @@ class VaultRoom extends DurableObject {
     let depth = 0;
     const sql = {
       all: (query, ...params) => storage.sql.exec(query, ...params).toArray(),
-      run: (query, ...params) => void storage.sql.exec(query, ...params).toArray(),
+      run: (query, ...params) => {
+        const cursor = storage.sql.exec(query, ...params);
+        cursor.toArray();
+        return cursor.rowsWritten;
+      },
       tx(fn) {
         if (depth > 0)
           return fn();
@@ -12177,6 +12451,7 @@ class VaultRoom extends DurableObject {
     return reply;
   }
   async alarm() {
+    this.core.meter.request();
     this.core.tick();
     const vault = this.core.gcDue() ? this.core.vaultId() : null;
     if (vault) {
@@ -12194,13 +12469,16 @@ class VaultRoom extends DurableObject {
     if (due === null)
       return;
     const current = await this.ctx.storage.getAlarm();
-    if (current === null || current > due)
+    if (current === null || current > due) {
       await this.ctx.storage.setAlarm(due);
+      this.core.meter.write();
+    }
   }
   async fetch(request) {
     const principal = JSON.parse(new URL(request.url).searchParams.get("principal") ?? "null");
     if (!principal)
       return new Response("no principal", { status: 400 });
+    this.core.meter.request();
     const pair = new WebSocketPair;
     const server = pair[1];
     this.ctx.acceptWebSocket(server);
