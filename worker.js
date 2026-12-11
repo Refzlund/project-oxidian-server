@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.25. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.26. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   liveBatchMs: 1500,
@@ -1218,7 +1218,7 @@ var relaySignature = (key, body) => hmac(key, body);
 var PROTOCOL_VERSION = 1;
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.25";
+var SERVER_VERSION = "0.1.26";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 
@@ -2861,7 +2861,7 @@ async function route(request, platform) {
   if (!p)
     return fail("unauthorized");
   if (method === "POST" && rest === "ticket") {
-    await call("listPeople", p);
+    await call("device", p);
     return json({ ticket: await issueToken(secret, p, "t", LIMITS.ticketMs) });
   }
   if (method === "POST" && rest === "invites") {
@@ -11063,12 +11063,14 @@ function isElement(value) {
   if (typeof value !== "object" || value === null || Array.isArray(value))
     return false;
   const el = value;
-  const known = ["rectangle", "ellipse", "diamond", "frame", "text", "image", "icon", "chart", "line", "arrow", "stroke"];
+  const known = ["rectangle", "ellipse", "diamond", "frame", "text", "image", "icon", "chart", "plot", "line", "arrow", "stroke"];
   if (typeof el.id !== "string" || !el.id || !known.includes(el.type))
     return false;
   for (const key of ["x", "y", "w", "h"])
     if (typeof el[key] !== "number" || !Number.isFinite(el[key]))
       return false;
+  if (el.type === "plot" && typeof el.plot !== "string")
+    return false;
   if (el.type === "chart" && (typeof el.chart !== "object" || el.chart === null || Array.isArray(el.chart)))
     return false;
   if (el.type === "line" || el.type === "arrow" || el.type === "stroke") {
@@ -13377,7 +13379,8 @@ class VaultCore {
         if (c.principal.device !== device)
           continue;
         c.send(msg);
-        sent = true;
+        if (!this.people.limited(device))
+          sent = true;
       }
       if (sent || woken.has(device) || !this.options.push)
         continue;
@@ -13420,7 +13423,7 @@ class VaultCore {
     const notice = this.people.lastNotice(joined.personId);
     if (notice && notice.deviceId === joined.deviceId) {
       const msg = JSON.stringify({ t: "notice", notice });
-      for (const c of this.options.conns())
+      for (const c of this.fullConns())
         if (c.principal.person === joined.personId && c.principal.device !== joined.deviceId)
           c.send(msg);
     }
@@ -13909,7 +13912,7 @@ class VaultCore {
     if (!row)
       return;
     const msg = JSON.stringify({ t: "layout", file: fileId, layout: layout.layout, keys: layout.keys });
-    for (const c of this.options.conns())
+    for (const c of this.fullConns())
       if (c.open.has(fileId) && this.levelOf(c, row) !== "hidden")
         c.send(msg);
   }
@@ -13928,11 +13931,12 @@ class VaultCore {
   connected(conn) {
     try {
       this.people.authorize(conn.principal);
-      if (this.people.limited(conn.principal.device))
-        conn.close(4003, "forbidden");
     } catch {
       conn.close(4001, "unauthorized");
     }
+  }
+  fullConns() {
+    return [...this.options.conns()].filter((c) => !this.people.limited(c.principal.device));
   }
   message(conn, data) {
     this.meter.message();
@@ -14047,7 +14051,7 @@ class VaultCore {
     this.readable(reader, fileId);
     const row = getFile(this.sql, fileId);
     const out = encodeFrame(frame);
-    for (const other of this.options.conns()) {
+    for (const other of this.fullConns()) {
       if (other === conn || !other.open.has(fileId))
         continue;
       if (this.levelOf(other, row) !== "hidden")
@@ -14128,7 +14132,7 @@ class VaultCore {
       return;
     const updated = getFile(this.sql, fileId);
     const outs = changed.map(([key, update]) => encodeFrame({ type: FRAME.update, file: key, payload: update }));
-    for (const other of this.options.conns()) {
+    for (const other of this.fullConns()) {
       if (!other.open.has(fileId) || other === from)
         continue;
       if (this.levelOf(other, updated) === "hidden") {
@@ -14195,7 +14199,7 @@ class VaultCore {
     return reader ? this.sharing.level(reader, row) : "hidden";
   }
   closeEverywhere(fileId, reason) {
-    for (const c of this.options.conns()) {
+    for (const c of this.fullConns()) {
       if (!c.open.delete(fileId))
         continue;
       c.save();
@@ -14204,7 +14208,7 @@ class VaultCore {
     this.segments.forget(fileId);
   }
   enforceOpen() {
-    for (const c of this.options.conns()) {
+    for (const c of this.fullConns()) {
       for (const fileId of [...c.open]) {
         const row = getFile(this.sql, fileId);
         if (row && !row.deleted && this.levelOf(c, row) !== "hidden")
@@ -14218,7 +14222,7 @@ class VaultCore {
   announceHead() {
     this.deliverSubs();
     const msg = JSON.stringify({ t: "head", head: this.files.head() });
-    for (const c of this.options.conns())
+    for (const c of this.fullConns())
       c.send(msg);
   }
   kick(match) {
