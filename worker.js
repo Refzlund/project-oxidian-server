@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.23. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.24. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   liveBatchMs: 1500,
@@ -1121,7 +1121,9 @@ var SubscriptionAnswerSchema = object({
   id: string(),
   version: number(),
   items: array(SubscriptionItemSchema),
-  cursor: optional(string())
+  cursor: optional(string()),
+  since: optional(number()),
+  removed: optional(array(string()))
 });
 var CommandResultSchema = object({ fileId: string() });
 var AddNoteResultSchema = object({ fileId: string(), path: string() });
@@ -1216,7 +1218,7 @@ var relaySignature = (key, body) => hmac(key, body);
 var PROTOCOL_VERSION = 1;
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.23";
+var SERVER_VERSION = "0.1.24";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 
@@ -2973,8 +2975,11 @@ async function route(request, platform) {
     return json(await call("subscribe", p, req.sub));
   }
   const sub = /^subscriptions\/([A-Za-z0-9_-]{1,64})$/.exec(rest);
-  if (sub && method === "GET")
-    return json(await call("subscription", p, sub[1], url.searchParams.get("cursor") ?? ""));
+  if (sub && method === "GET") {
+    const since = url.searchParams.get("since");
+    const sinceVersion = since !== null && /^\d{1,12}$/.test(since) ? Number(since) : undefined;
+    return json(await call("subscription", p, sub[1], url.searchParams.get("cursor") ?? "", sinceVersion));
+  }
   if (sub && method === "DELETE") {
     await call("unsubscribe", p, sub[1]);
     return json({ ok: true });
@@ -3229,11 +3234,39 @@ function callCore(core, method, args) {
 }
 
 // src/core/push.ts
+var DEFAULT_RELAY = "https://push.oxidian.app";
+var OFF = new Set(["off", "false", "none", "no", "0", "disabled"]);
+function relayAddress(setting) {
+  const value = setting?.trim() ?? "";
+  if (value === "")
+    return DEFAULT_RELAY;
+  if (OFF.has(value.toLowerCase()))
+    return null;
+  return relaySettingProblem(setting) ? null : value.replace(/\/+$/, "");
+}
+function relaySettingProblem(setting) {
+  const value = setting?.trim() ?? "";
+  if (value === "" || OFF.has(value.toLowerCase()))
+    return null;
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return `PUSH_RELAY "${value}" is not an address; push is off. Use an https:// address, or "off".`;
+  }
+  const local = url.hostname === "localhost" || url.hostname === "127.0.0.1";
+  if (url.protocol === "https:" || url.protocol === "http:" && local)
+    return null;
+  return `PUSH_RELAY "${value}" must be an https:// address; push is off.`;
+}
+var LOG_EVERY_MS = 10 * 60000;
+
 class RelayClient {
   sql;
   relayUrl;
   fetcher;
   now;
+  loggedAt = -Infinity;
   constructor(sql, relayUrl, fetcher = (i, init) => fetch(i, init), now = Date.now) {
     this.sql = sql;
     this.relayUrl = relayUrl;
@@ -3256,10 +3289,21 @@ class RelayClient {
       }
       if (res.status === 401)
         this.sql.run("DELETE FROM meta WHERE key = 'relay'");
-      return res.ok ? "sent" : "failed";
-    } catch {
+      if (res.ok)
+        return "sent";
+      this.report(`the relay answered ${res.status} to a wake`);
+      return "failed";
+    } catch (e) {
+      this.report(e instanceof Error ? e.message : String(e));
       return "failed";
     }
+  }
+  report(what) {
+    const now = this.now();
+    if (now - this.loggedAt < LOG_EVERY_MS)
+      return;
+    this.loggedAt = now;
+    console.warn(`[oxidian-server] push relay ${this.relayUrl}: ${what}. Phones still fetch every 15 minutes and when opened.`);
   }
   async registration() {
     const stored = this.sql.all("SELECT value FROM meta WHERE key = 'relay'")[0];
@@ -3874,6 +3918,10 @@ function parseReminder(text) {
   return { kind: "before", minutes: +before[1] * UNIT_MINUTES[before[2].replace(/s$/, "")] };
 }
 var pluralOk = (n, unit) => n >= 1 && n <= 9999 && n === 1 === !unit.endsWith("s");
+var BUILT_IN_DEFAULTS = {
+  timed: [{ kind: "before", minutes: 10 }],
+  allDay: [{ kind: "dayAt", days: 0, at: ALL_DAY_REMINDER_TIME }]
+};
 // ../packages/calendar/src/event.ts
 var PROP = {
   start: "Start",
@@ -3886,7 +3934,6 @@ var PROP = {
   repeatOf: "Repeat Of",
   reminders: "Reminders",
   location: "Location",
-  calendar: "Calendar",
   color: "Color",
   zone: "Time Zone",
   ink: "Ink"
@@ -3905,26 +3952,6 @@ function listOf(value) {
     return [];
   const items = Array.isArray(value) ? value : [value];
   return items.filter((x) => x !== null && x !== undefined).map((x) => x instanceof Date ? x.toISOString().slice(0, 10) : String(x).trim()).filter(Boolean);
-}
-// ../packages/calendar/src/names.ts
-var FORBIDDEN = /[\\/:*?"<>|#^[\]]/g;
-var cleanName = (title) => title.replace(FORBIDDEN, " ").replace(/\s+/g, " ").trim().replace(/^\.+/, "").slice(0, 180);
-function nameForEvent(title, day, minutes, taken) {
-  const clean = cleanName(title);
-  if (!clean) {
-    const base = `Event ${day}${minutes === null ? "" : ` ${clock(minutes).replace(":", ".")}`}`;
-    return { name: unique(base, taken), title };
-  }
-  if (!taken(clean))
-    return { name: clean, title: clean === title ? null : title };
-  return { name: unique(`${clean} ${day}`, taken), title };
-}
-function unique(base, taken) {
-  if (!taken(base))
-    return base;
-  for (let n = 2;; n++)
-    if (!taken(`${base} ${n}`))
-      return `${base} ${n}`;
 }
 // ../packages/calendar/src/property-names.ts
 var FIELDS = Object.keys(PROP);
@@ -3988,69 +4015,122 @@ function namesEntriesOf(value) {
 
 // ../packages/calendar/src/calendars.ts
 var CALENDARS_NOTE = "Calendar/Calendars.md";
+var DEFAULT_COLOR = "#4f6bed";
 var DEFAULT_SETTINGS = {
-  calendars: [{ name: "Main", color: "#4f6bed", reminders: null }],
   folders: ["Calendar"],
   newEventsFolder: "Calendar/Entries",
   inkFolder: "Calendar/Ink",
+  defaultReminders: { timed: null, allDay: null },
+  defaultColor: DEFAULT_COLOR,
+  colorBy: null,
   propertyNames: {}
 };
 var SETTINGS_PROP = {
-  calendars: "Calendars",
   folders: "Calendar Folders",
   newEventsFolder: "New Events Folder",
   inkFolder: "Ink Folder",
-  propertyNames: "Property Names"
+  defaultReminders: "Default Reminders",
+  defaultAllDayReminders: "Default All-Day Reminders",
+  defaultColor: "Default Color",
+  colorBy: "Color By",
+  propertyNames: "Property Names",
+  legacyCalendars: "Calendars"
 };
-var PALETTE = ["#4f6bed", "#2e7d32", "#e8710a", "#d81b60", "#8e24aa", "#00897b", "#f4511e", "#3949ab", "#7cb342", "#c0ca33"];
-function colorFor(name) {
-  let h = 0;
-  for (const ch of name)
-    h = h * 31 + ch.charCodeAt(0) >>> 0;
-  return PALETTE[h % PALETTE.length];
+function hexColor(text) {
+  const t = text.trim();
+  if (/^#?[0-9a-f]{6}$/i.test(t) || /^#?[0-9a-f]{3}$/i.test(t))
+    return t.startsWith("#") ? t.toLowerCase() : `#${t.toLowerCase()}`;
+  return null;
 }
-function parseCalendar(text) {
-  const items = text.split(",").map((s) => s.trim()).filter(Boolean);
-  if (!items.length)
+function colorText(value) {
+  if (typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 999999)
+    return String(value).padStart(6, "0");
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+function remindersList(properties, key) {
+  const value = prop(properties, key);
+  if (value === undefined || value === null)
     return null;
-  const [name, ...rest] = items;
-  let color = colorFor(name);
-  const reminders = [];
-  const extra = [];
-  let none = false;
-  for (const item of rest) {
-    if (/^#?[0-9a-f]{6}$/i.test(item) || /^#[0-9a-f]{3}$/i.test(item)) {
-      color = item.startsWith("#") ? item : `#${item}`;
-      continue;
-    }
+  const items = listOf(value);
+  const out = [];
+  for (const item of items) {
     const r = parseReminder(item);
     if (r === "none")
-      none = true;
-    else if (r)
-      reminders.push(r);
-    else
-      extra.push(item);
+      return [];
+    if (r)
+      out.push(r);
   }
-  return { name, color, reminders: none ? [] : reminders.length ? reminders : null, ...extra.length ? { extra } : {} };
+  return items.length ? out.length ? out : null : [];
+}
+function legacyCalendars(properties) {
+  return listOf(prop(properties, SETTINGS_PROP.legacyCalendars)).map((line) => {
+    let color = null;
+    const reminders = [];
+    let none = false;
+    for (const item of line.split(",").slice(1).map((s) => s.trim()).filter(Boolean)) {
+      const hex = hexColor(item);
+      if (hex) {
+        color = hex;
+        continue;
+      }
+      const r = parseReminder(item);
+      if (r === "none")
+        none = true;
+      else if (r)
+        reminders.push(r);
+    }
+    return { color, reminders: none ? [] : reminders.length ? reminders : null };
+  });
+}
+function legacyReminders(calendars, allDay) {
+  if (calendars.every((c) => c.reminders === null))
+    return null;
+  const builtIn = allDay ? BUILT_IN_DEFAULTS.allDay : BUILT_IN_DEFAULTS.timed;
+  const lists = calendars.map((c) => (c.reminders ?? builtIn).map((r) => JSON.stringify(r)));
+  return (calendars[0].reminders ?? builtIn).filter((_, i) => lists.every((list) => list.includes(lists[0][i])));
 }
 function readCalendarSettings(properties) {
   if (!properties)
     return DEFAULT_SETTINGS;
-  const calendars = listOf(prop(properties, SETTINGS_PROP.calendars)).map(parseCalendar).filter((c) => !!c);
-  const str = (key, fallback) => {
+  const str = (key) => {
     const v = prop(properties, key);
-    return typeof v === "string" && v.trim() ? v.trim().replace(/^\[\[|\]\]$/g, "") : fallback;
+    return typeof v === "string" && v.trim() ? v.trim().replace(/^\[\[|\]\]$/g, "") : null;
   };
+  const legacy = legacyCalendars(properties);
+  const timed = remindersList(properties, SETTINGS_PROP.defaultReminders);
+  const allDay = remindersList(properties, SETTINGS_PROP.defaultAllDayReminders);
+  const hasOwnDefaults = prop(properties, SETTINGS_PROP.defaultReminders) !== undefined || prop(properties, SETTINGS_PROP.defaultAllDayReminders) !== undefined;
+  const color = colorText(prop(properties, SETTINGS_PROP.defaultColor));
+  const folders = listOf(prop(properties, SETTINGS_PROP.folders)).map((f) => f.replace(/^\/+|\/+$/g, "")).filter(Boolean);
   return {
-    calendars: calendars.length ? calendars : DEFAULT_SETTINGS.calendars,
-    folders: (() => {
-      const list = listOf(prop(properties, SETTINGS_PROP.folders)).map((f) => f.replace(/^\/+|\/+$/g, "")).filter(Boolean);
-      return list.length ? list : DEFAULT_SETTINGS.folders;
-    })(),
-    newEventsFolder: str(SETTINGS_PROP.newEventsFolder, DEFAULT_SETTINGS.newEventsFolder),
-    inkFolder: str(SETTINGS_PROP.inkFolder, DEFAULT_SETTINGS.inkFolder),
+    folders: folders.length ? folders : DEFAULT_SETTINGS.folders,
+    newEventsFolder: str(SETTINGS_PROP.newEventsFolder) ?? DEFAULT_SETTINGS.newEventsFolder,
+    inkFolder: str(SETTINGS_PROP.inkFolder) ?? DEFAULT_SETTINGS.inkFolder,
+    defaultReminders: hasOwnDefaults || !legacy.length ? { timed, allDay } : { timed: legacyReminders(legacy, false), allDay: legacyReminders(legacy, true) },
+    defaultColor: (color && hexColor(color)) ?? legacy[0]?.color ?? DEFAULT_COLOR,
+    colorBy: str(SETTINGS_PROP.colorBy),
     propertyNames: parseNamesEntries(namesEntriesOf(prop(properties, SETTINGS_PROP.propertyNames)))
   };
+}
+// ../packages/calendar/src/names.ts
+var FORBIDDEN = /[\\/:*?"<>|#^[\]]/g;
+var cleanName = (title) => title.replace(FORBIDDEN, " ").replace(/\s+/g, " ").trim().replace(/^\.+/, "").slice(0, 180);
+function nameForEvent(title, day, minutes, taken) {
+  const clean = cleanName(title);
+  if (!clean) {
+    const base = `Event ${day}${minutes === null ? "" : ` ${clock(minutes).replace(":", ".")}`}`;
+    return { name: unique(base, taken), title };
+  }
+  if (!taken(clean))
+    return { name: clean, title: clean === title ? null : title };
+  return { name: unique(`${clean} ${day}`, taken), title };
+}
+function unique(base, taken) {
+  if (!taken(base))
+    return base;
+  for (let n = 2;; n++)
+    if (!taken(`${base} ${n}`))
+      return `${base} ${n}`;
 }
 // ../packages/calendar/src/quick-add.ts
 var TIME = String.raw`(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)?`;
@@ -4191,12 +4271,14 @@ var SUB_TEXT_MAX = 64 * 1024;
 var INK_TEXT_MAX = 256 * 1024;
 var PAGE_BYTES = 900 * 1024;
 var SUBS_PER_DEVICE = 50;
+var REMOVED_KEEP = 2000;
 
 class Subscriptions {
   sql;
   ports;
   compiled = new Map;
   loaded = false;
+  removedKeep = REMOVED_KEEP;
   pending = new Map;
   constructor(sql, ports) {
     this.sql = sql;
@@ -4216,9 +4298,10 @@ class Subscriptions {
       const old = this.sql.all("SELECT version FROM subscriptions WHERE device_id = ? AND sub_id = ?", device, spec.id)[0];
       this.sql.run("DELETE FROM sub_items WHERE device_id = ? AND sub_id = ?", device, spec.id);
       this.sql.run("DELETE FROM sub_deps WHERE device_id = ? AND sub_id = ?", device, spec.id);
-      this.sql.run(`INSERT INTO subscriptions (device_id, sub_id, person_id, spec, recheck_at, version) VALUES (?, ?, ?, ?, ?, ?)
+      this.sql.run(`INSERT INTO subscriptions (device_id, sub_id, person_id, spec, recheck_at, version, floor, stamped) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 				 ON CONFLICT (device_id, sub_id) DO UPDATE SET person_id = excluded.person_id, spec = excluded.spec,
-				 recheck_at = excluded.recheck_at, version = excluded.version`, device, spec.id, reader.person, JSON.stringify(spec), recheck, (old?.version ?? 0) + 1);
+				 recheck_at = excluded.recheck_at, version = excluded.version, floor = excluded.floor, stamped = excluded.stamped`, device, spec.id, reader.person, JSON.stringify(spec), recheck, (old?.version ?? 0) + 1, (old?.version ?? 0) + 1, (old?.version ?? 0) + 1);
+      this.sql.run("DELETE FROM sub_removed WHERE device_id = ? AND sub_id = ?", device, spec.id);
       this.compiled.delete(key(device, spec.id));
       const sub = this.load(device, spec.id);
       for (const row of this.sql.all("SELECT * FROM files WHERE deleted = 0 AND scope = 'vault' OR (deleted = 0 AND owner = ?)", reader.person)) {
@@ -4232,6 +4315,7 @@ class Subscriptions {
   unregister(device, subId) {
     this.sql.run("DELETE FROM sub_items WHERE device_id = ? AND sub_id = ?", device, subId);
     this.sql.run("DELETE FROM sub_deps WHERE device_id = ? AND sub_id = ?", device, subId);
+    this.sql.run("DELETE FROM sub_removed WHERE device_id = ? AND sub_id = ?", device, subId);
     this.sql.run("DELETE FROM subscriptions WHERE device_id = ? AND sub_id = ?", device, subId);
     this.compiled.delete(key(device, subId));
   }
@@ -4240,10 +4324,15 @@ class Subscriptions {
     for (const r of rows)
       this.unregister(r.device_id, r.sub_id);
   }
-  answer(reader, device, subId, cursor) {
+  answer(reader, device, subId, cursor, since) {
     const sub = this.load(device, subId);
     if (!sub || sub.row.person_id !== reader.person)
       throw new SyncError("not-found");
+    if (since !== undefined && !cursor) {
+      const changes = this.changesSince(sub, since);
+      if (changes)
+        return changes;
+    }
     let from = 0;
     if (cursor) {
       const m = /^(\d{1,12})\.(\d{1,9})$/.exec(cursor);
@@ -4267,6 +4356,25 @@ class Subscriptions {
     const answer = { id: subId, version: sub.row.version, items };
     if (at < all.length)
       answer.cursor = `${sub.row.version}.${at}`;
+    return answer;
+  }
+  changesSince(sub, since) {
+    const { row, spec } = sub;
+    if (!Number.isInteger(since) || since < row.floor || since > row.version || spec.sort || spec.limit)
+      return null;
+    if (row.stamped !== row.version)
+      return null;
+    const answer = { id: row.sub_id, version: row.version, since, items: [], removed: [] };
+    if (since === row.version)
+      return answer;
+    let bytes = 0;
+    for (const r of this.sql.all("SELECT item FROM sub_items WHERE device_id = ? AND sub_id = ? AND ver > ?", row.device_id, row.sub_id, since)) {
+      bytes += r.item.length;
+      if (bytes > PAGE_BYTES)
+        return null;
+      answer.items.push(JSON.parse(r.item));
+    }
+    answer.removed = this.sql.all("SELECT file_id FROM sub_removed WHERE device_id = ? AND sub_id = ? AND ver > ?", row.device_id, row.sub_id, since).map((r) => r.file_id);
     return answer;
   }
   touched(fileId) {
@@ -4370,6 +4478,7 @@ class Subscriptions {
     else
       change.removed.push(fileId);
     this.bump(sub);
+    this.stampFile(sub, fileId, found !== null);
   }
   change(sub) {
     const k = key(sub.row.device_id, sub.row.sub_id);
@@ -4381,8 +4490,14 @@ class Subscriptions {
     return c;
   }
   bump(sub) {
+    const unrecorded = sub.row.stamped !== sub.row.version;
     sub.row.version++;
-    this.sql.run("UPDATE subscriptions SET version = ? WHERE device_id = ? AND sub_id = ?", sub.row.version, sub.row.device_id, sub.row.sub_id);
+    sub.row.stamped = sub.row.version;
+    if (unrecorded) {
+      sub.row.floor = sub.row.version;
+      this.sql.run("DELETE FROM sub_removed WHERE device_id = ? AND sub_id = ?", sub.row.device_id, sub.row.sub_id);
+    }
+    this.sql.run("UPDATE subscriptions SET version = ?, stamped = ?, floor = ? WHERE device_id = ? AND sub_id = ?", sub.row.version, sub.row.version, sub.row.floor, sub.row.device_id, sub.row.sub_id);
     const c = this.change(sub);
     c.version = sub.row.version;
     const last = new Map;
@@ -4391,6 +4506,22 @@ class Subscriptions {
     c.changed = [...last.values()].filter((i) => !c.added.some((a) => a.fileId === i.fileId));
     c.added = [...new Map(c.added.map((i) => [i.fileId, i])).values()];
     c.removed = [...new Set(c.removed)].filter((id) => !c.added.some((a) => a.fileId === id));
+  }
+  stampFile(sub, fileId, present) {
+    const { device_id: device, sub_id: subId, version } = sub.row;
+    if (present) {
+      this.sql.run("UPDATE sub_items SET ver = ? WHERE device_id = ? AND sub_id = ? AND file_id = ?", version, device, subId, fileId);
+      this.sql.run("DELETE FROM sub_removed WHERE device_id = ? AND sub_id = ? AND file_id = ?", device, subId, fileId);
+      return;
+    }
+    this.sql.run("INSERT INTO sub_removed (device_id, sub_id, file_id, ver) VALUES (?, ?, ?, ?) ON CONFLICT (device_id, sub_id, file_id) DO UPDATE SET ver = excluded.ver", device, subId, fileId, version);
+    const kept = this.sql.all("SELECT COUNT(*) AS n FROM sub_removed WHERE device_id = ? AND sub_id = ?", device, subId)[0].n;
+    if (kept <= this.removedKeep)
+      return;
+    const cut = this.sql.all("SELECT ver FROM sub_removed WHERE device_id = ? AND sub_id = ? ORDER BY ver DESC LIMIT 1 OFFSET ?", device, subId, this.removedKeep)[0].ver;
+    this.sql.run("DELETE FROM sub_removed WHERE device_id = ? AND sub_id = ? AND ver <= ?", device, subId, cut);
+    sub.row.floor = Math.max(sub.row.floor, cut);
+    this.sql.run("UPDATE subscriptions SET floor = ? WHERE device_id = ? AND sub_id = ?", sub.row.floor, device, subId);
   }
   evaluate(sub, row) {
     if (row.deleted)
@@ -12901,6 +13032,19 @@ var MIGRATIONS = [
 			owner TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, target_key TEXT NOT NULL, level TEXT NOT NULL,
 			scope TEXT NOT NULL DEFAULT '', moving INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (owner, kind, target_key, scope)
 		)`);
+  },
+  (sql) => {
+    addColumn(sql, "sub_items", "ver", "INTEGER NOT NULL DEFAULT 0");
+    addColumn(sql, "subscriptions", "floor", "INTEGER NOT NULL DEFAULT 0");
+    sql.run("UPDATE subscriptions SET floor = version");
+    sql.run(`CREATE TABLE IF NOT EXISTS sub_removed (
+			device_id TEXT NOT NULL, sub_id TEXT NOT NULL, file_id TEXT NOT NULL, ver INTEGER NOT NULL,
+			PRIMARY KEY (device_id, sub_id, file_id)
+		)`);
+  },
+  (sql) => {
+    addColumn(sql, "subscriptions", "stamped", "INTEGER NOT NULL DEFAULT 0");
+    sql.run("UPDATE subscriptions SET stamped = version, floor = MAX(floor, version)");
   }
 ];
 function addColumn(sql, table, column, type) {
@@ -13213,8 +13357,8 @@ class VaultCore {
   subscribe(p, spec) {
     return this.subs.register(this.people.authorize(p), p.device, spec);
   }
-  subscription(p, subId, cursor) {
-    return this.subs.answer(this.people.authorize(p), p.device, subId, cursor || undefined);
+  subscription(p, subId, cursor, since) {
+    return this.subs.answer(this.people.authorize(p), p.device, subId, cursor || undefined, since);
   }
   unsubscribe(p, subId) {
     this.people.authorize(p);
@@ -14117,7 +14261,11 @@ class VaultRoom extends DurableObject {
         }
       }
     };
-    const relay = env.PUSH_RELAY ? new RelayClient(sql, env.PUSH_RELAY.replace(/\/$/, "")) : null;
+    const relayProblem = relaySettingProblem(env.PUSH_RELAY);
+    if (relayProblem)
+      console.error(`[oxidian-server] ${relayProblem}`);
+    const relayUrl = relayAddress(env.PUSH_RELAY);
+    const relay = relayUrl ? new RelayClient(sql, relayUrl) : null;
     this.core = new VaultCore(sql, {
       conns: () => ctx.getWebSockets().map((ws) => this.wrap(ws)),
       push: relay ? (device, token) => ctx.waitUntil(relay.wake(device, token)) : undefined

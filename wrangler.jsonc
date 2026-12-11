@@ -27,8 +27,5 @@
 	],
 	"observability": {
 		"enabled": true
-	},
-	"vars": {
-		"OXIDIAN_REPO": "Refzlund/project-oxidian-server"
 	}
 }
