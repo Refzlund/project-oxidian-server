@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.24. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.25. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   liveBatchMs: 1500,
@@ -1218,7 +1218,7 @@ var relaySignature = (key, body) => hmac(key, body);
 var PROTOCOL_VERSION = 1;
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.24";
+var SERVER_VERSION = "0.1.25";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 
@@ -13150,7 +13150,7 @@ var VERSION_KEEP_MS = 30 * 86400000;
 var CHUNK_GRACE_MS = 86400000;
 var GC_EVERY_MS = 86400000;
 var GC_RETRY_MS = 60000;
-var WAKE_GAP_MS = 15000;
+var WAKE_GAP_MS = 7500;
 var COMMAND_KEEP_MS = 7 * 86400000;
 var FIND_MAX = 200;
 function isPrivateRow(row) {

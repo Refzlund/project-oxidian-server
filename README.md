@@ -36,4 +36,4 @@ every 15 minutes and whenever the app is opened. A failed wake is logged in the 
 10 minutes.
 
 This repository is generated from the Project Oxidian sources; changes here are overwritten by the next release.
-Server 0.1.24.
+Server 0.1.25.
