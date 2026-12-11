@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.26. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.27. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   liveBatchMs: 1500,
@@ -1218,7 +1218,7 @@ var relaySignature = (key, body) => hmac(key, body);
 var PROTOCOL_VERSION = 1;
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.26";
+var SERVER_VERSION = "0.1.27";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 
@@ -3230,6 +3230,12 @@ function callCore(core, method, args) {
       return { ok: false, code: e.message };
     console.error("vault call failed", method, e);
     return { ok: false, code: "bad-request" };
+  } finally {
+    try {
+      core.deliverSubs();
+    } catch (e) {
+      console.error("delivering subscription changes failed", method, e);
+    }
   }
 }
 
@@ -13961,6 +13967,7 @@ class VaultCore {
       const file = frame && frame.type !== FRAME.awareness ? fileOfKey(frame.file) : undefined;
       conn.send(JSON.stringify({ t: "error", code, ...file ? { file } : {} }));
     }
+    this.deliverSubs();
   }
   control(conn, reader, text) {
     const msg = parse(ClientMessage, safeJson(text));
