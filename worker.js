@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.27. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.29. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   liveBatchMs: 1500,
@@ -28,6 +28,7 @@ var LIMITS = {
   noteMemoryBudget: 32 * 1024 * 1024,
   compactEvery: 200,
   inviteMs: 24 * 3600000,
+  personInviteMs: 7 * 24 * 3600000,
   batchMs: 1000,
   deleteBrakeShare: 0.5,
   deleteBrakeMin: 20
@@ -979,13 +980,17 @@ var ClaimRequest = object({
   code: string(),
   personName: optional(name),
   deviceName: name,
-  publicKey: b64
+  publicKey: b64,
+  phone: optional(boolean())
 });
 var InviteRequest = object({
   kind: picklist(["person", "device", "widget"]),
   admin: optional(boolean()),
-  folders: optional(pipe(array(pipe(string(), minLength(1), maxLength(500))), minLength(1), maxLength(20)))
+  folders: optional(pipe(array(pipe(string(), minLength(1), maxLength(500))), minLength(1), maxLength(20))),
+  personId: optional(id),
+  vaultName: optional(pipe(string(), minLength(1), maxLength(120)))
 });
+var CancelInviteRequest = object({ code: pipe(string(), minLength(1), maxLength(64)) });
 var SessionRequest = object({
   deviceId: id,
   at: count,
@@ -1033,6 +1038,7 @@ var RuleSchema = object({
   level: picklist(["hidden", "read", "edit"])
 });
 var RulesRequest = object({ rules: pipe(array(RuleSchema), maxLength(200)) });
+var NoteHeadsRequest = object({ ids: pipe(array(id), minLength(1), maxLength(200)) });
 var PathSettingRequest = object({
   kind: picklist(["file", "folder"]),
   target: union([id, path]),
@@ -1213,14 +1219,50 @@ async function hmac(key, message) {
   return toBase64Url(new Uint8Array(await crypto.subtle.sign("HMAC", k, utf8.encode(message))));
 }
 var relaySignature = (key, body) => hmac(key, body);
+// ../packages/protocol/src/join.ts
+var JOIN_FILE = ".oxidian/join.json";
+var VAULT = /^[A-Za-z0-9-][A-Za-z0-9_-]{0,63}$/;
+var CODE = /^[A-Za-z0-9_-]{8,64}$/;
+var cleanServer = (server) => {
+  const s = server.trim().replace(/\/+$/, "");
+  try {
+    const url = new URL(s);
+    if (url.protocol !== "https:" && url.protocol !== "http:" || url.pathname !== "/" || url.search || url.hash)
+      return null;
+    return url.origin;
+  } catch {
+    return null;
+  }
+};
+function joinTarget(server, vault, code) {
+  const origin = cleanServer(server);
+  return origin && VAULT.test(vault) && CODE.test(code) ? { server: origin, vault, code } : null;
+}
+var joinUrl = (t) => `${t.server}/join/${encodeURIComponent(t.vault)}/${encodeURIComponent(t.code)}`;
+function installerFileName(t) {
+  const url = new URL(t.server);
+  return `Oxidian setup ~${url.protocol.slice(0, -1)}~${url.host.replace(":", "+")}~${t.vault}~${t.code}.exe`;
+}
+function appJoinLink(t, vaultName) {
+  return `oxidian://join?${new URLSearchParams({ s: t.server, v: t.vault, c: t.code, n: vaultName })}`;
+}
+function vaultFolderName(name) {
+  const tidy = name.replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().replace(/^\.+/, "");
+  const cleaned = Array.from(tidy).slice(0, 80).join("").replace(/[. ]+$/, "");
+  return !cleaned || /^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i.test(cleaned) ? "Vault" : cleaned;
+}
 
 // ../packages/protocol/src/index.ts
 var PROTOCOL_VERSION = 1;
+var OXIDIAN_PLUGIN_ID = "project-oxidian";
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.27";
+var SERVER_VERSION = "0.1.29";
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
+var INSTALLER_ASSET = "oxidian-setup.exe";
+var COMPANION_REPO = "Refzlund/oxidian-companion";
+var COMPANION_APK_URL = `https://github.com/${COMPANION_REPO}/releases/latest/download/oxidian-companion.apk`;
 
 // ../packages/content/src/chunker.ts
 var DEFAULT_CHUNKING = { min: LIMITS.chunkMin, avg: LIMITS.chunkAvg, max: LIMITS.chunkMax };
@@ -2493,6 +2535,23 @@ function readFacts(path, text) {
   r.push(text);
   return r.end(true).facts;
 }
+// ../packages/metadata/src/head.ts
+function frontmatterBlock(text) {
+  const open = /^---[ \t]*\r?\n/.exec(text);
+  if (!open)
+    return "";
+  let at = open[0].length;
+  for (;; ) {
+    const nl = text.indexOf(`
+`, at);
+    const end = nl < 0 ? text.length : nl;
+    if (FM_CLOSE.test(text.slice(at, end).replace(/\r$/, "")))
+      return text.slice(0, nl < 0 ? text.length : nl + 1);
+    if (nl < 0)
+      return "";
+    at = nl + 1;
+  }
+}
 
 // ../packages/metadata/src/index.ts
 var TRUE_STRINGS = new Set(["true", "yes", "1"]);
@@ -2739,591 +2798,6 @@ h1{font-size:1.6rem}.button{display:inline-block;background:#7c3aed;color:#fff;p
 @media (prefers-color-scheme:dark){body{background:#1e1e1e;color:#ddd}.small{color:#aaa}code{background:#2d2640}}
 </style></head><body><h1>Oxidian sync</h1>${body}</body></html>`;
 }
-// src/http/router.ts
-var json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json", "x-oxidian-protocol": String(PROTOCOL_VERSION) } });
-var fail = (code) => json({ error: code }, statusFor(code));
-var ROUTE = /^\/api\/vaults\/([A-Za-z0-9-][A-Za-z0-9_-]{0,63})\/(.+)$/;
-async function handle(request, platform) {
-  if (request.method === "OPTIONS")
-    return new Response(null, { status: 204, headers: CORS });
-  let response;
-  try {
-    response = await route(request, platform);
-  } catch (e) {
-    if (e instanceof SyncError && e.code === "changed")
-      response = json({ error: e.code, current: e.detail ?? {} }, statusFor(e.code));
-    else if (e instanceof SyncError)
-      response = fail(e.code);
-    else {
-      console.error(e);
-      response = fail("bad-request");
-    }
-  }
-  if (!response || response.status === 101)
-    return response;
-  for (const [k, v] of Object.entries(CORS))
-    response.headers.set(k, v);
-  return response;
-}
-var CORS = {
-  "access-control-allow-origin": "*",
-  "access-control-allow-methods": "GET,POST,PUT,DELETE,OPTIONS",
-  "access-control-allow-headers": "authorization,content-type,x-oxidian-protocol"
-};
-async function route(request, platform) {
-  const url = new URL(request.url);
-  if (url.pathname === "/api/health") {
-    const repo = platform.repo && /^[\w.-]+\/[\w.-]+$/.test(platform.repo) ? platform.repo : undefined;
-    return json({ ok: true, protocol: PROTOCOL_VERSION, version: SERVER_VERSION, autoUpdate: await platform.setup.autoUpdate(), ...repo ? { repo } : {} });
-  }
-  if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/setup")) {
-    const state = await platform.setup.pageOpened();
-    return new Response(setupPage(url.origin, state, platform.setup.open(state)), {
-      headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }
-    });
-  }
-  const secret = platform.secret || await platform.setup.secret();
-  const m = ROUTE.exec(url.pathname);
-  if (!m)
-    return fail("not-found");
-  const [, vaultId, rest] = m;
-  const vault = platform.vault(vaultId);
-  const client = request.headers.get("x-oxidian-protocol");
-  if (client && Number(client) !== PROTOCOL_VERSION)
-    return fail("outdated-client");
-  const method = request.method;
-  const call = async (name, ...args) => {
-    const reply = await vault.call(name, args);
-    if (!reply.ok)
-      throw new SyncError(reply.code, undefined, reply.detail);
-    return reply.value;
-  };
-  const body = async (schema) => {
-    const value = parse(schema, await request.json().catch(() => null));
-    if (!value)
-      throw new SyncError("bad-request");
-    return value;
-  };
-  if (method === "POST" && rest === "setup") {
-    const req = await body(SetupRequest);
-    const byKey = !!platform.setupKey && !!req.setupKey && timingSafeEqual(req.setupKey, platform.setupKey);
-    if (!byKey) {
-      const again = await platform.setup.retried(vaultId, req.publicKey);
-      if (again) {
-        await platform.vaults.add(vaultId);
-        return json(again);
-      }
-      if (!req.claimCode || !await platform.setup.check(req.claimCode))
-        return fail("forbidden");
-    }
-    const joined = await call("setup", req.personName, req.deviceName, req.publicKey, vaultId);
-    if (!byKey && !await platform.setup.claim(req.claimCode, { vault: vaultId, publicKey: req.publicKey, ...joined })) {
-      return fail("forbidden");
-    }
-    await platform.vaults.add(vaultId);
-    return json(joined);
-  }
-  if (!await platform.vaults.has(vaultId))
-    return fail("not-found");
-  if (method === "POST" && rest === "claim") {
-    const req = await body(ClaimRequest);
-    const recoveryHash = await sha256(utf8.encode(req.code));
-    return json(await call("claim", req.code, req.personName, req.deviceName, req.publicKey, vaultId, recoveryHash));
-  }
-  if (method === "POST" && rest === "session") {
-    const req = await body(SessionRequest);
-    if (Math.abs(Date.now() - req.at) > LIMITS.clockSkewMs)
-      return fail("unauthorized");
-    const key = await call("deviceKey", req.deviceId);
-    if (!key) {
-      const removed = await call("removal", req.deviceId);
-      if (removed && await verifyEd25519(removed.publicKey, sessionChallenge(vaultId, req.deviceId, req.at), req.signature)) {
-        return json({ error: "revoked", removed: { at: removed.at, by: removed.by, byRecovery: removed.byRecovery } }, statusFor("revoked"));
-      }
-      return fail("unauthorized");
-    }
-    const ok = await verifyEd25519(key.publicKey, sessionChallenge(vaultId, req.deviceId, req.at), req.signature);
-    if (!ok)
-      return fail("unauthorized");
-    const who = { vault: vaultId, person: key.personId, device: req.deviceId };
-    return json({ token: await issueToken(secret, who, "s", LIMITS.sessionMs), expires: Date.now() + LIMITS.sessionMs, ...who });
-  }
-  if (method === "GET" && rest === "socket") {
-    const who = await verifyToken(secret, url.searchParams.get("ticket") ?? "", "t", vaultId);
-    if (!who)
-      return fail("unauthorized");
-    if (request.headers.get("upgrade")?.toLowerCase() !== "websocket")
-      return fail("bad-request");
-    return platform.upgrade(request, vaultId, who);
-  }
-  const auth = request.headers.get("authorization") ?? "";
-  const p = auth.startsWith("Bearer ") ? await verifyToken(secret, auth.slice(7), "s", vaultId) : null;
-  if (!p)
-    return fail("unauthorized");
-  if (method === "POST" && rest === "ticket") {
-    await call("device", p);
-    return json({ ticket: await issueToken(secret, p, "t", LIMITS.ticketMs) });
-  }
-  if (method === "POST" && rest === "invites") {
-    const req = await body(InviteRequest);
-    return json({ code: await call("invite", p, req.kind, req.admin, req.folders) });
-  }
-  if (method === "POST" && rest === "recovery") {
-    const code = randomId(24);
-    const made = await call("setRecovery", p, await sha256(utf8.encode(code)));
-    return json({ code, ...made });
-  }
-  if (method === "GET" && rest === "recovery")
-    return json(await call("recovery", p));
-  if (method === "GET" && rest === "notices")
-    return json({ notices: await call("notices", p) });
-  if (method === "GET" && rest === "usage")
-    return json({ hours: await call("usage", p, Number(url.searchParams.get("hours") ?? 48)) });
-  if (method === "POST" && rest === "notices/seen") {
-    const req = await body(SeenRequest);
-    await call("seeNotices", p, req.id);
-    return json({ ok: true });
-  }
-  if (method === "POST" && rest === "recovery/cancel") {
-    await call("cancelRecovery", p);
-    return json({ ok: true });
-  }
-  if (method === "GET" && rest === "people")
-    return json(await call("listPeople", p));
-  if (method === "POST" && rest === "people/remove") {
-    const req = await body(RemovePersonRequest);
-    await call("removePerson", p, req.personId);
-    return json({ ok: true });
-  }
-  if (method === "POST" && rest === "devices/revoke") {
-    const req = await body(RevokeDeviceRequest);
-    await call("revokeDevice", p, req.deviceId);
-    return json({ ok: true });
-  }
-  if (method === "POST" && rest === "chunks/missing") {
-    const req = await body(MissingRequest);
-    return json({ missing: await call("missing", p, req.hashes) });
-  }
-  const chunk = /^chunks\/([0-9a-f]{64})$/.exec(rest);
-  if (chunk && method === "PUT")
-    return putChunk(request, platform, vaultId, chunk[1], p, call);
-  if (chunk && method === "GET") {
-    if (!await call("canReadChunk", p, chunk[1]))
-      return fail("not-found");
-    const data = await platform.blobs.get(`${vaultId}/${chunk[1]}`);
-    if (!data)
-      return fail("not-found");
-    return new Response(data, { headers: { "content-type": "application/octet-stream" } });
-  }
-  if (method === "POST" && rest === "commit") {
-    const req = await body(CommitRequest);
-    for (const op of req.ops)
-      if (op.op === "put" && await contentHash(op.chunks) !== op.hash)
-        return fail("bad-hash");
-    const facts = await Promise.all(req.ops.map((op) => wholeFileFacts(platform, vaultId, op)));
-    return json({ results: await call("commit", p, req.ops, facts, req.marker ?? 0) });
-  }
-  if (method === "GET" && rest === "changes") {
-    const since = Number(url.searchParams.get("since") ?? 0);
-    if (!Number.isInteger(since) || since < 0)
-      return fail("bad-request");
-    return json(await call("changes", p, since));
-  }
-  if (method === "GET" && rest === "snapshot")
-    return json(await call("snapshot", p));
-  if (method === "GET" && rest === "invites/preview")
-    return json(await call("invitePreview", p));
-  if (method === "GET" && rest === "held")
-    return json({ files: await call("heldFiles", p) });
-  if (method === "GET" && rest === "sharing")
-    return json(await call("sharingTree", p));
-  if (method === "GET" && rest === "sharing/settings")
-    return json({ settings: await call("pathSettings", p) });
-  if (method === "POST" && rest === "sharing/settings") {
-    const req = await body(PathSettingRequest);
-    await call("setPathSetting", p, req.kind, req.target, req.level);
-    return json({ ok: true });
-  }
-  const noteVersions = /^notes\/([A-Za-z0-9_-]{1,64})\/versions(?:\/(\d{1,9})(\/restore)?)?$/.exec(rest);
-  if (noteVersions) {
-    const [, id, n, restore] = noteVersions;
-    if (method === "GET" && !n)
-      return json(await call("noteVersions", p, id));
-    if (method === "GET" && n && !restore)
-      return json(await call("noteVersion", p, id, Number(n)));
-    if (method === "POST" && n && restore)
-      return json(await call("restoreNote", p, id, Number(n)));
-    return fail("bad-request");
-  }
-  const versions = /^files\/([A-Za-z0-9_-]{1,64})\/versions$/.exec(rest);
-  if (versions && method === "GET")
-    return json(await call("versions", p, versions[1]));
-  if (method === "GET" && rest === "deleted")
-    return json({ files: await call("deletedFiles", p) });
-  if (method === "POST" && rest === "widget") {
-    const req = await body(WidgetRequest);
-    return json(await call("widgetCommand", p, req.cmd));
-  }
-  if (method === "POST" && rest === "server/auto-update") {
-    const req = await body(AutoUpdateRequest);
-    await call("requireAdmin", p);
-    await platform.setup.setAutoUpdate(req.on);
-    return json({ ok: true, autoUpdate: req.on });
-  }
-  if (method === "POST" && rest === "subscriptions") {
-    const req = await body(SubscribeRequest);
-    return json(await call("subscribe", p, req.sub));
-  }
-  const sub = /^subscriptions\/([A-Za-z0-9_-]{1,64})$/.exec(rest);
-  if (sub && method === "GET") {
-    const since = url.searchParams.get("since");
-    const sinceVersion = since !== null && /^\d{1,12}$/.test(since) ? Number(since) : undefined;
-    return json(await call("subscription", p, sub[1], url.searchParams.get("cursor") ?? "", sinceVersion));
-  }
-  if (sub && method === "DELETE") {
-    await call("unsubscribe", p, sub[1]);
-    return json({ ok: true });
-  }
-  if (method === "POST" && rest === "push-token") {
-    const req = await body(PushTokenRequest);
-    await call("setPushToken", p, req.token);
-    return json({ ok: true });
-  }
-  if (method === "POST" && rest === "mark") {
-    const req = await body(MarkRequest);
-    await call("mark", p, req.n);
-    return json({ ok: true });
-  }
-  if (method === "GET" && rest === "rules")
-    return json({ rules: await call("rules", p) });
-  if (method === "GET" && rest === "notes/find") {
-    const q = url.searchParams.get("q") ?? "";
-    if (q.length > 200)
-      return fail("bad-request");
-    return json(await call("findNotes", p, q));
-  }
-  if (method === "POST" && rest === "devices/folders") {
-    const req = await body(WidgetFoldersRequest);
-    return json(await call("setWidgetFolders", p, req.deviceId, req.folders));
-  }
-  if (method === "GET" && rest === "device")
-    return json(await call("device", p));
-  if (method === "POST" && rest === "device/unpair") {
-    await call("unpair", p);
-    return json({ ok: true });
-  }
-  if (method === "POST" && rest === "reminder-status") {
-    const req = await body(ReminderStatusRequest);
-    await call("reportReminders", p, req.on, req.plannedUntil);
-    return json({ ok: true });
-  }
-  if (method === "GET" && rest === "reminder-status")
-    return json(await call("reminderStatus", p));
-  if (method === "POST" && rest === "rules") {
-    const req = await body(RulesRequest);
-    await call("setRules", p, req.rules);
-    return json({ ok: true });
-  }
-  const release = /^files\/([A-Za-z0-9_-]+)\/release$/.exec(rest);
-  if (release && method === "POST") {
-    await call("release", p, release[1]);
-    return json({ ok: true });
-  }
-  const file = /^files\/([A-Za-z0-9_-]+)$/.exec(rest);
-  if (file && method === "GET")
-    return json(await call("file", p, file[1]));
-  const layout = /^notes\/([A-Za-z0-9_-]+)\/layout$/.exec(rest);
-  if (layout && method === "GET")
-    return json(await call("noteLayout", p, layout[1]));
-  if (layout && method === "POST") {
-    const req = await body(LayoutRequest);
-    return json(await call("proposeLayout", p, layout[1], req.base, req.replace, req.svs, req.segments));
-  }
-  const note = /^notes\/([A-Za-z0-9_-]+(?:~\d{1,9})?)$/.exec(rest);
-  if (note && method === "GET")
-    return json(await call("noteState", p, note[1], url.searchParams.get("sv") ?? ""));
-  if (note && method === "POST") {
-    const req = await body(NoteUpdateRequest);
-    await call("noteUpdate", p, note[1], req.update);
-    return json({ ok: true });
-  }
-  return fail("not-found");
-}
-async function putChunk(request, platform, vaultId, hash, p, call) {
-  const length = Number(request.headers.get("content-length") ?? NaN);
-  if (length > LIMITS.chunkMax)
-    return fail("too-large");
-  const bytes = new Uint8Array(await request.arrayBuffer());
-  if (bytes.length > LIMITS.chunkMax)
-    return fail("too-large");
-  if (await sha256(bytes) !== hash)
-    return fail("bad-hash");
-  const missing = await call("missing", p, [hash]);
-  if (missing.length) {
-    await platform.blobs.put(`${vaultId}/${hash}`, bytes);
-    await call("chunkPresent", p, hash, bytes.length);
-  }
-  return json({ ok: true });
-}
-async function wholeFileFacts(platform, vaultId, op) {
-  if (op.op !== "put" || classifyPath(op.path, { configDir: ".obsidian" }) !== "note")
-    return null;
-  const reader = createFactsReader(op.path);
-  const decoder = new TextDecoder;
-  for (const chunk of op.chunks) {
-    const data = await platform.blobs.get(`${vaultId}/${chunk.hash}`);
-    if (!data)
-      return { private: true, facts: JSON.stringify({ error: "missing" }) };
-    if (data instanceof Uint8Array)
-      reader.push(decoder.decode(data, { stream: true }));
-    else
-      for await (const piece of data)
-        reader.push(decoder.decode(piece, { stream: true }));
-  }
-  reader.push(decoder.decode());
-  const { facts } = reader.end(true);
-  if (!facts.ok)
-    return { private: true, facts: JSON.stringify({ error: facts.error.error }) };
-  return { private: isPrivate(facts.value.properties), facts: JSON.stringify(facts.value) };
-}
-
-// src/worker/fetch.ts
-var setupCache = null;
-function serverSetup(env) {
-  setupCache ??= new ServerSetup({
-    async get() {
-      const obj = await env.CHUNKS.get("_server/state.json");
-      return obj ? { value: await obj.text(), etag: obj.etag } : null;
-    },
-    async putIf(value, etag) {
-      if (etag === null) {
-        if (await env.CHUNKS.head("_server/state.json"))
-          return false;
-        await env.CHUNKS.put("_server/state.json", value);
-        return true;
-      }
-      return await env.CHUNKS.put("_server/state.json", value, { onlyIf: { etagMatches: etag } }) !== null;
-    }
-  });
-  return setupCache;
-}
-function platform(env) {
-  return {
-    vault: (id) => {
-      const stub = env.VAULT.getByName(id);
-      return { call: (method, args) => stub.call(method, args) };
-    },
-    blobs: {
-      async put(key, bytes) {
-        await env.CHUNKS.put(key, bytes);
-      },
-      async get(key) {
-        const obj = await env.CHUNKS.get(key);
-        return obj ? new Uint8Array(await obj.arrayBuffer()) : null;
-      }
-    },
-    vaults: {
-      has: async (id) => await env.CHUNKS.head(`_vaults/${id}`) !== null,
-      add: async (id) => void await env.CHUNKS.put(`_vaults/${id}`, "1")
-    },
-    setup: serverSetup(env),
-    secret: env.SESSION_SECRET || undefined,
-    setupKey: env.SETUP_KEY,
-    repo: env.OXIDIAN_REPO || undefined,
-    upgrade(request, vaultId, principal) {
-      const url = new URL("https://vault.internal/socket");
-      url.searchParams.set("principal", JSON.stringify(principal));
-      return env.VAULT.getByName(vaultId).fetch(new Request(url, { headers: { upgrade: "websocket" } }));
-    }
-  };
-}
-async function fetch2(event) {
-  return handle(event.request, platform(event.env));
-}
-
-// src/worker/do.vault.ts
-import { DurableObject } from "cloudflare:workers";
-
-// src/core/rpc.ts
-var RPC_METHODS = [
-  "setup",
-  "claim",
-  "deviceKey",
-  "removal",
-  "invite",
-  "invitePreview",
-  "setRecovery",
-  "recovery",
-  "cancelRecovery",
-  "notices",
-  "seeNotices",
-  "requireAdmin",
-  "listPeople",
-  "revokeDevice",
-  "removePerson",
-  "missing",
-  "chunkPresent",
-  "canReadChunk",
-  "commit",
-  "mark",
-  "changes",
-  "snapshot",
-  "file",
-  "noteState",
-  "noteUpdate",
-  "noteLayout",
-  "proposeLayout",
-  "rules",
-  "setRules",
-  "release",
-  "heldFiles",
-  "pathSettings",
-  "setPathSetting",
-  "sharingTree",
-  "subscribe",
-  "subscription",
-  "unsubscribe",
-  "setPushToken",
-  "widgetCommand",
-  "versions",
-  "deletedFiles",
-  "noteVersions",
-  "noteVersion",
-  "restoreNote",
-  "usage",
-  "findNotes",
-  "setWidgetFolders",
-  "device",
-  "unpair",
-  "reportReminders",
-  "reminderStatus"
-];
-var OPEN = new Set(["setup", "claim", "deviceKey", "removal"]);
-var WIDGET = new Set([
-  "subscribe",
-  "subscription",
-  "unsubscribe",
-  "setPushToken",
-  "widgetCommand",
-  "findNotes",
-  "device",
-  "unpair",
-  "reportReminders"
-]);
-function callCore(core, method, args) {
-  if (!RPC_METHODS.includes(method))
-    return { ok: false, code: "bad-request" };
-  try {
-    core.meter.request();
-    core.tick();
-    if (!OPEN.has(method) && !WIDGET.has(method))
-      core.requireFull(args[0]);
-    const vault = args[0]?.vault;
-    if (typeof vault === "string")
-      core.rememberVault(vault);
-    const fn = core[method];
-    return { ok: true, value: fn.apply(core, args) ?? null };
-  } catch (e) {
-    if (e instanceof SyncError)
-      return e.code === "changed" ? { ok: false, code: e.code, detail: e.detail } : { ok: false, code: e.code };
-    if (e instanceof Error && isErrorCode(e.message))
-      return { ok: false, code: e.message };
-    console.error("vault call failed", method, e);
-    return { ok: false, code: "bad-request" };
-  } finally {
-    try {
-      core.deliverSubs();
-    } catch (e) {
-      console.error("delivering subscription changes failed", method, e);
-    }
-  }
-}
-
-// src/core/push.ts
-var DEFAULT_RELAY = "https://push.oxidian.app";
-var OFF = new Set(["off", "false", "none", "no", "0", "disabled"]);
-function relayAddress(setting) {
-  const value = setting?.trim() ?? "";
-  if (value === "")
-    return DEFAULT_RELAY;
-  if (OFF.has(value.toLowerCase()))
-    return null;
-  return relaySettingProblem(setting) ? null : value.replace(/\/+$/, "");
-}
-function relaySettingProblem(setting) {
-  const value = setting?.trim() ?? "";
-  if (value === "" || OFF.has(value.toLowerCase()))
-    return null;
-  let url;
-  try {
-    url = new URL(value);
-  } catch {
-    return `PUSH_RELAY "${value}" is not an address; push is off. Use an https:// address, or "off".`;
-  }
-  const local = url.hostname === "localhost" || url.hostname === "127.0.0.1";
-  if (url.protocol === "https:" || url.protocol === "http:" && local)
-    return null;
-  return `PUSH_RELAY "${value}" must be an https:// address; push is off.`;
-}
-var LOG_EVERY_MS = 10 * 60000;
-
-class RelayClient {
-  sql;
-  relayUrl;
-  fetcher;
-  now;
-  loggedAt = -Infinity;
-  constructor(sql, relayUrl, fetcher = (i, init) => fetch(i, init), now = Date.now) {
-    this.sql = sql;
-    this.relayUrl = relayUrl;
-    this.fetcher = fetcher;
-    this.now = now;
-  }
-  async wake(device, token) {
-    try {
-      const reg = await this.registration();
-      const wake = { serverId: reg.serverId, device, token, at: this.now() };
-      const body = JSON.stringify(wake);
-      const res = await this.fetcher(`${this.relayUrl}/wake`, {
-        method: "POST",
-        headers: { "content-type": "application/json", "x-oxidian-signature": await relaySignature(reg.key, body) },
-        body
-      });
-      if (res.status === 410) {
-        this.sql.run("UPDATE devices SET push_token = NULL WHERE device_id = ? AND push_token = ?", device, token);
-        return "gone";
-      }
-      if (res.status === 401)
-        this.sql.run("DELETE FROM meta WHERE key = 'relay'");
-      if (res.ok)
-        return "sent";
-      this.report(`the relay answered ${res.status} to a wake`);
-      return "failed";
-    } catch (e) {
-      this.report(e instanceof Error ? e.message : String(e));
-      return "failed";
-    }
-  }
-  report(what) {
-    const now = this.now();
-    if (now - this.loggedAt < LOG_EVERY_MS)
-      return;
-    this.loggedAt = now;
-    console.warn(`[oxidian-server] push relay ${this.relayUrl}: ${what}. Phones still fetch every 15 minutes and when opened.`);
-  }
-  async registration() {
-    const stored = this.sql.all("SELECT value FROM meta WHERE key = 'relay'")[0];
-    if (stored)
-      return JSON.parse(stored.value);
-    const res = await this.fetcher(`${this.relayUrl}/register`, { method: "POST" });
-    if (!res.ok)
-      throw new Error(`relay registration failed (${res.status})`);
-    const reg = await res.json();
-    this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('relay', ?)", JSON.stringify(reg));
-    return reg;
-  }
-}
-
 // ../packages/filters/src/expr.ts
 class FilterSyntaxError extends Error {
 }
@@ -12256,6 +11730,7 @@ class NoteHistory {
 
 // src/core/people.ts
 var RECOVERY = "rh:";
+var INVITE_ID = "i";
 var CALENDAR_FOLDER = "Calendar";
 
 class People {
@@ -12277,17 +11752,65 @@ class People {
       return { personId, deviceId: this.addDevice(personId, deviceName, publicKey) };
     });
   }
-  invite(reader, kind, admin = false, folders) {
+  invite(reader, kind, admin = false, folders, forPerson, vaultName) {
     if (kind === "person" && !reader.admin)
       throw new SyncError("forbidden");
     const scope = kind === "widget" ? widgetFolders(folders) : null;
     if (kind === "widget" && !scope)
       throw new SyncError("bad-request");
+    let personId = null;
+    if (kind !== "person") {
+      personId = forPerson ?? reader.person;
+      if (personId !== reader.person && !reader.admin)
+        throw new SyncError("forbidden");
+      const person = this.person(personId);
+      if (!person || person.removed)
+        throw new SyncError("not-found");
+    }
     const code = randomId(18);
-    this.sql.run("INSERT INTO invites (code, kind, person_id, admin, created_by, expires) VALUES (?, ?, ?, ?, ?, ?)", code, kind, kind === "person" ? null : reader.person, admin && reader.admin ? 1 : 0, reader.person, this.now() + LIMITS.inviteMs);
-    if (scope)
-      this.sql.run("UPDATE invites SET folders = ? WHERE code = ?", JSON.stringify(scope), code);
+    this.sql.run("INSERT INTO invites (code, kind, person_id, admin, created_by, expires, created, folders, vault_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", code, kind, personId, kind === "person" && admin && reader.admin ? 1 : 0, reader.person, this.now() + (kind === "person" ? LIMITS.personInviteMs : LIMITS.inviteMs), this.now(), scope ? JSON.stringify(scope) : null, vaultName?.trim() || null);
     return code;
+  }
+  openInvites(reader) {
+    return this.sql.all(`SELECT rowid AS id, code, kind, person_id, created_by, expires, created FROM invites
+				 WHERE kind != 'recovery' AND used = 0 AND expires >= ? AND (? = 1 OR created_by = ?) ORDER BY created`, this.now(), reader.admin ? 1 : 0, reader.person).map((r) => {
+      const open = { id: INVITE_ID + r.id, kind: r.kind, personId: r.person_id, expires: r.expires, created: r.created ?? 0 };
+      if (r.created_by === reader.person)
+        open.code = r.code;
+      return open;
+    });
+  }
+  cancelInvite(reader, codeOrId) {
+    const byId = /^i\d{1,15}$/.test(codeOrId);
+    const row = this.sql.all(`SELECT rowid AS id, created_by FROM invites WHERE ${byId ? "rowid" : "code"} = ? AND kind != 'recovery' AND used = 0`, byId ? Number(codeOrId.slice(INVITE_ID.length)) : codeOrId)[0];
+    if (!row)
+      throw new SyncError("not-found");
+    if (row.created_by !== reader.person && !reader.admin)
+      throw new SyncError("forbidden");
+    this.sql.run("DELETE FROM invites WHERE rowid = ?", row.id);
+  }
+  peek(code) {
+    const r = this.sql.all("SELECT kind, person_id, created_by, expires, used, vault_name FROM invites WHERE code = ? AND kind IN ('person', 'device')", code)[0];
+    if (!r || r.used || r.expires < this.now() || this.person(r.created_by)?.removed)
+      return null;
+    const person = r.person_id ? this.person(r.person_id) : null;
+    if (r.person_id && (!person || person.removed))
+      return null;
+    const info = {
+      kind: r.kind,
+      by: this.person(r.created_by)?.name ?? "",
+      vaultName: r.vault_name ?? "Vault",
+      expires: r.expires
+    };
+    if (person) {
+      info.personName = person.name;
+      info.personId = person.person_id;
+    }
+    return info;
+  }
+  seen(deviceId) {
+    const now = this.now();
+    this.sql.run("UPDATE devices SET last_seen = ? WHERE device_id = ? AND (last_seen IS NULL OR last_seen < ?)", now, deviceId, now - 60000);
   }
   setRecovery(reader, hash) {
     return this.sql.tx(() => {
@@ -12303,25 +11826,36 @@ class People {
   }
   notices(personId, deviceId) {
     const seen = this.sql.all("SELECT notice_seen AS n FROM devices WHERE device_id = ?", deviceId)[0]?.n ?? 0;
-    return this.sql.all("SELECT id, kind, device_id, device_name, at FROM notices WHERE person_id = ? AND id > ? AND device_id != ? ORDER BY id LIMIT 50", personId, seen, deviceId).map((r) => ({ id: r.id, kind: "recovery-used", deviceId: r.device_id, deviceName: r.device_name, at: r.at }));
+    return this.sql.all("SELECT id, kind, device_id, device_name, at, by_person FROM notices WHERE person_id = ? AND id > ? AND device_id != ? ORDER BY id LIMIT 50", personId, seen, deviceId).map((r) => this.notice(r));
+  }
+  notice(r) {
+    const n = { id: r.id, kind: r.kind === "device-joined" ? "device-joined" : "recovery-used", deviceId: r.device_id, deviceName: r.device_name, at: r.at };
+    if (r.by_person)
+      n.by = this.person(r.by_person)?.name ?? "";
+    return n;
   }
   seeNotices(deviceId, id) {
     this.sql.run("UPDATE devices SET notice_seen = MAX(notice_seen, ?) WHERE device_id = ?", id, deviceId);
   }
   lastNotice(personId) {
-    const r = this.sql.all("SELECT id, device_id, device_name, at FROM notices WHERE person_id = ? ORDER BY id DESC LIMIT 1", personId)[0];
-    return r ? { id: r.id, kind: "recovery-used", deviceId: r.device_id, deviceName: r.device_name, at: r.at } : null;
+    const r = this.sql.all("SELECT id, kind, device_id, device_name, at, by_person FROM notices WHERE person_id = ? ORDER BY id DESC LIMIT 1", personId)[0];
+    return r ? this.notice(r) : null;
   }
   cancelRecovery(reader) {
     this.sql.run("DELETE FROM invites WHERE kind = 'recovery' AND person_id = ?", reader.person);
   }
-  claim(code, personName, deviceName, publicKey, recoveryHash) {
+  claim(code, personName, deviceName, publicKey, recoveryHash, phone = false) {
     return this.sql.tx(() => {
-      const invite = this.sql.all("SELECT kind, person_id, admin, expires, used, folders FROM invites WHERE code = ? AND kind != 'recovery'", code)[0] ?? (recoveryHash && /^[0-9a-f]{64}$/.test(recoveryHash) ? this.sql.all("SELECT kind, person_id, admin, expires, used, folders FROM invites WHERE code = ? AND kind = 'recovery'", RECOVERY + recoveryHash)[0] : undefined);
+      const columns = "kind, person_id, admin, expires, used, folders, created_by, vault_name";
+      const invite = this.sql.all(`SELECT ${columns} FROM invites WHERE code = ? AND kind != 'recovery'`, code)[0] ?? (recoveryHash && /^[0-9a-f]{64}$/.test(recoveryHash) ? this.sql.all(`SELECT ${columns} FROM invites WHERE code = ? AND kind = 'recovery'`, RECOVERY + recoveryHash)[0] : undefined);
       if (invite?.kind === "recovery")
         code = RECOVERY + recoveryHash;
       if (!invite || invite.used || invite.expires < this.now())
         throw new SyncError("invite-used");
+      if (invite.kind !== "recovery" && this.person(invite.created_by)?.removed)
+        throw new SyncError("invite-used");
+      if (phone && invite.kind !== "person" && invite.kind !== "device")
+        throw new SyncError("bad-request");
       this.sql.run("UPDATE invites SET used = 1 WHERE code = ?", code);
       let personId = invite.person_id;
       if (invite.kind === "person") {
@@ -12331,12 +11865,19 @@ class People {
       } else if (!personId || this.person(personId)?.removed)
         throw new SyncError("invite-used");
       const deviceId = this.addDevice(personId, deviceName, publicKey);
-      if (invite.kind === "recovery")
-        this.sql.run("INSERT INTO notices (person_id, kind, device_id, device_name, at) VALUES (?, 'recovery-used', ?, ?, ?)", personId, deviceId, deviceName, this.now());
+      const madeByOther = invite.kind !== "person" && invite.kind !== "recovery" && invite.created_by !== personId;
+      if (invite.kind === "recovery" || madeByOther)
+        this.sql.run("INSERT INTO notices (person_id, kind, device_id, device_name, at, by_person) VALUES (?, ?, ?, ?, ?, ?)", personId, invite.kind === "recovery" ? "recovery-used" : "device-joined", deviceId, deviceName, this.now(), madeByOther ? invite.created_by : null);
       const name = this.person(personId).name;
       if (invite.kind === "widget") {
         this.sql.run("UPDATE devices SET kind = 'widget', folders = ? WHERE device_id = ?", invite.folders, deviceId);
         return { personId, deviceId, folders: this.folders(deviceId) ?? [], personName: name };
+      }
+      if (phone) {
+        this.sql.run("UPDATE devices SET kind = 'widget', folders = ? WHERE device_id = ?", JSON.stringify(widgetFolders([CALENDAR_FOLDER])), deviceId);
+        const vaultCode = randomId(18);
+        this.sql.run("INSERT INTO invites (code, kind, person_id, admin, created_by, expires, created, vault_name) VALUES (?, 'device', ?, 0, ?, ?, ?, ?)", vaultCode, personId, invite.kind === "person" ? personId : invite.created_by, this.now() + LIMITS.inviteMs, this.now(), invite.vault_name);
+        return { personId, deviceId, folders: this.folders(deviceId) ?? [], personName: name, vaultCode };
       }
       return { personId, deviceId, personName: name };
     });
@@ -12387,6 +11928,8 @@ class People {
         const device = { deviceId: d.device_id, personId: d.person_id, name: d.name, revoked: !!d.revoked, kind: folders ? "widget" : "full" };
         if (folders)
           device.folders = folders;
+        if (d.last_seen)
+          device.lastSeen = d.last_seen;
         return device;
       })
     };
@@ -12416,6 +11959,7 @@ class People {
       throw new SyncError("not-found");
     this.sql.run("UPDATE people SET removed = 1 WHERE person_id = ?", personId);
     this.sql.run("UPDATE devices SET revoked = 1 WHERE person_id = ?", personId);
+    this.sql.run("DELETE FROM invites WHERE created_by = ? AND used = 0 AND kind != 'recovery'", personId);
   }
   others(personId) {
     return this.sql.all("SELECT person_id FROM people WHERE removed = 0 AND person_id != ?", personId).map((r) => r.person_id);
@@ -13053,6 +12597,11 @@ var MIGRATIONS = [
   (sql) => {
     addColumn(sql, "subscriptions", "stamped", "INTEGER NOT NULL DEFAULT 0");
     sql.run("UPDATE subscriptions SET stamped = version, floor = MAX(floor, version)");
+  },
+  (sql) => {
+    addColumn(sql, "invites", "vault_name", "TEXT");
+    addColumn(sql, "notices", "by_person", "TEXT");
+    addColumn(sql, "devices", "last_seen", "INTEGER");
   }
 ];
 function addColumn(sql, table, column, type) {
@@ -13154,6 +12703,7 @@ class Meter {
 }
 
 // src/core/vault.ts
+var OXIDIAN_CODE_FILES = ["main.js", "manifest.json", "styles.css"];
 var VERSION_KEEP_MS = 30 * 86400000;
 var CHUNK_GRACE_MS = 86400000;
 var GC_EVERY_MS = 86400000;
@@ -13418,11 +12968,11 @@ class VaultCore {
       this.rememberVault(vault);
     return this.people.setup(personName, deviceName, publicKey);
   }
-  claim(code, personName, deviceName, publicKey, vault, recoveryHash) {
+  claim(code, personName, deviceName, publicKey, vault, recoveryHash, phone) {
     if (vault)
       this.rememberVault(vault);
     const joined = this.sql.tx(() => {
-      const j = this.people.claim(code, personName, deviceName, publicKey, recoveryHash);
+      const j = this.people.claim(code, personName, deviceName, publicKey, recoveryHash, phone === true);
       this.sharing.addPerson(j.personId);
       return j;
     });
@@ -13452,6 +13002,17 @@ class VaultCore {
     this.sharing.setPathSetting(reader.person, kind, target, level);
     this.enforceOpen();
     this.announceHead();
+  }
+  noteHeads(p, fileIds) {
+    const reader = this.people.authorize(p);
+    const heads = [];
+    for (const fileId of fileIds) {
+      const row = getFile(this.sql, fileId);
+      if (!row || row.deleted || row.kind !== "note" || this.sharing.level(reader, row) === "hidden")
+        continue;
+      heads.push({ fileId, version: row.version, head: frontmatterBlock(this.segments.text(fileId)) });
+    }
+    return heads;
   }
   sharingTree(p) {
     const reader = this.people.authorize(p);
@@ -13497,6 +13058,9 @@ class VaultCore {
   deviceKey(deviceId) {
     const d = this.people.device(deviceId);
     return d && !d.revoked ? { publicKey: d.public_key, personId: d.person_id } : null;
+  }
+  signedIn(deviceId) {
+    this.people.seen(deviceId);
   }
   requireFull(p) {
     this.people.authorize(p);
@@ -13774,8 +13338,26 @@ class VaultCore {
       throw new SyncError("forbidden");
     return this.sharing.previewNewcomer();
   }
-  invite(p, kind, admin, folders) {
-    return this.people.invite(this.people.authorize(p), kind, admin, folders);
+  invite(p, kind, admin, folders, personId, vaultName) {
+    return this.people.invite(this.people.authorize(p), kind, admin, folders, personId, vaultName);
+  }
+  openInvites(p) {
+    return this.people.openInvites(this.people.authorize(p));
+  }
+  cancelInvite(p, code) {
+    this.people.cancelInvite(this.people.authorize(p), code);
+  }
+  peekInvite(code) {
+    return typeof code === "string" ? this.people.peek(code) : null;
+  }
+  joinPluginFile(code, name) {
+    if (!this.peekInvite(code) || !OXIDIAN_CODE_FILES.includes(name))
+      return null;
+    const path = `${this.configDir}/plugins/${OXIDIAN_PLUGIN_ID}/${name}`;
+    const row = this.sql.all("SELECT * FROM files WHERE path_key = ? AND deleted = 0", pathKey(path, "vault", ""))[0];
+    if (!row || row.kind !== "blob")
+      return null;
+    return { chunks: chunksOf(this.sql, row.file_id, row.content_version ?? row.version), size: row.size };
   }
   setRecovery(p, hash) {
     if (!/^[0-9a-f]{64}$/.test(hash))
@@ -13797,8 +13379,9 @@ class VaultCore {
     this.people.cancelRecovery(this.people.authorize(p));
   }
   listPeople(p) {
-    this.people.authorize(p);
-    return this.people.list();
+    const reader = this.people.authorize(p);
+    const all = this.people.list();
+    return reader.admin ? all : { people: all.people, devices: all.devices.filter((d) => d.personId === reader.person) };
   }
   revokeDevice(p, deviceId) {
     this.people.revokeDevice(this.people.authorize(p), deviceId, p.device);
@@ -14243,6 +13826,839 @@ function safeJson(text) {
     return JSON.parse(text);
   } catch {
     return null;
+  }
+}
+
+// src/http/zip.ts
+var CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0;n < 256; n++) {
+    let c = n;
+    for (let k = 0;k < 8; k++)
+      c = c & 1 ? 3988292384 ^ c >>> 1 : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+function crc32(bytes) {
+  let c = 4294967295;
+  for (let i = 0;i < bytes.length; i++)
+    c = CRC_TABLE[(c ^ bytes[i]) & 255] ^ c >>> 8;
+  return (c ^ 4294967295) >>> 0;
+}
+function zip(entries, when = new Date) {
+  const encoder = new TextEncoder;
+  const time = when.getHours() << 11 | when.getMinutes() << 5 | Math.floor(when.getSeconds() / 2);
+  const date = Math.max(when.getFullYear(), 1980) - 1980 << 9 | when.getMonth() + 1 << 5 | when.getDate();
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const name = encoder.encode(entry.path);
+    const crc = crc32(entry.bytes);
+    const size = entry.bytes.length;
+    const local = new Uint8Array(30 + name.length);
+    const l = new DataView(local.buffer);
+    l.setUint32(0, 67324752, true);
+    l.setUint16(4, 20, true);
+    l.setUint16(6, 2048, true);
+    l.setUint16(8, 0, true);
+    l.setUint16(10, time, true);
+    l.setUint16(12, date, true);
+    l.setUint32(14, crc, true);
+    l.setUint32(18, size, true);
+    l.setUint32(22, size, true);
+    l.setUint16(26, name.length, true);
+    local.set(name, 30);
+    const central = new Uint8Array(46 + name.length);
+    const c = new DataView(central.buffer);
+    c.setUint32(0, 33639248, true);
+    c.setUint16(4, 20, true);
+    c.setUint16(6, 20, true);
+    c.setUint16(8, 2048, true);
+    c.setUint16(10, 0, true);
+    c.setUint16(12, time, true);
+    c.setUint16(14, date, true);
+    c.setUint32(16, crc, true);
+    c.setUint32(20, size, true);
+    c.setUint32(24, size, true);
+    c.setUint16(28, name.length, true);
+    c.setUint32(42, offset, true);
+    central.set(name, 46);
+    locals.push(local, entry.bytes);
+    centrals.push(central);
+    offset += local.length + size;
+  }
+  const centralSize = centrals.reduce((n, b) => n + b.length, 0);
+  const end = new Uint8Array(22);
+  const e = new DataView(end.buffer);
+  e.setUint32(0, 101010256, true);
+  e.setUint16(8, entries.length, true);
+  e.setUint16(10, entries.length, true);
+  e.setUint32(12, centralSize, true);
+  e.setUint32(16, offset, true);
+  const out = new Uint8Array(offset + centralSize + end.length);
+  let at = 0;
+  for (const part of [...locals, ...centrals, end]) {
+    out.set(part, at);
+    at += part.length;
+  }
+  return out;
+}
+
+// src/http/join.ts
+function deviceFamily(userAgent) {
+  if (/Android/i.test(userAgent))
+    return "android";
+  if (/iPhone|iPad|iPod/i.test(userAgent))
+    return "ios";
+  if (/Windows/i.test(userAgent))
+    return "windows";
+  if (/Macintosh|Mac OS X/i.test(userAgent))
+    return "mac";
+  return "other";
+}
+var escape3 = (s) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+function readyVault(target, info, plugin) {
+  const folder = vaultFolderName(info.vaultName);
+  const encode = (value) => new TextEncoder().encode(JSON.stringify(value, null, "\t"));
+  const join = { ...target, vaultName: info.vaultName };
+  const entries = [
+    ...OXIDIAN_CODE_FILES.filter((f) => plugin[f]).map((f) => ({ path: `${folder}/.obsidian/plugins/${OXIDIAN_PLUGIN_ID}/${f}`, bytes: plugin[f] })),
+    { path: `${folder}/.obsidian/community-plugins.json`, bytes: encode([OXIDIAN_PLUGIN_ID]) },
+    { path: `${folder}/${JOIN_FILE}`, bytes: encode(join) }
+  ];
+  return { name: `${folder}.zip`, bytes: zip(entries) };
+}
+function attachment(name) {
+  const ascii = name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+}
+function joinPage(target, info, family, offers) {
+  if (!info) {
+    return page("This link no longer works", `<p>It has been used, it has expired, or it was cancelled. Join links work once.</p>
+			<p>Ask the person who sent it for a new one.</p>`);
+  }
+  const base = joinUrl(target);
+  const vaultName = escape3(info.vaultName);
+  const by = escape3(info.by || "Someone");
+  const intro = info.kind === "person" ? `<p><b>${by}</b> invited you to the Obsidian vault <b>${vaultName}</b>. Your notes stay in sync on every device you add.</p>` : `<p><b>${by}</b> made this link to add a device for <b>${escape3(info.personName ?? "")}</b> to the vault <b>${vaultName}</b>.</p>`;
+  const expires = `<p class="small">This link works once, until ${escape3(new Date(info.expires).toUTCString())}. Opening this page doesn't use it up.</p>`;
+  const trust = `<p class="small">When Obsidian opens the vault the first time, it may ask whether you trust the vault's author. Choose <b>Trust author and enable plugins</b>: that turns on Oxidian, which then joins by itself.</p>`;
+  const noVault = offers.vault ? "" : `<p class="warn">The vault doesn't have Oxidian's own files yet, so there's nothing to download. Ask ${by} to open the vault in Obsidian once, with Oxidian's sync on, and then try again.</p>`;
+  const zipStep = offers.vault ? `<p><a class="button" href="${escape3(base)}/vault.zip">Download your vault</a></p>
+		<ol class="small"><li>Unzip it where you want the vault to live.</li>
+		<li>In Obsidian, choose <b>Open folder as vault</b> and pick the unzipped folder <b>${escape3(vaultFolderName(info.vaultName))}</b>.</li></ol>` : "";
+  const obsidianLink = `obsidian://oxidian-invite?${new URLSearchParams({ server: target.server, vault: target.vault, code: target.code })}`;
+  const steps = {
+    windows: offers.vault ? `<h2>On this computer</h2>
+			<p><a class="button" href="${escape3(base)}/setup.exe">Download Oxidian setup</a></p>
+			<p class="small">Run it. It installs Obsidian if you don't have it, asks where to put the vault, and opens it. Windows may say <b>Windows protected your PC</b>: choose <b>More info → Run anyway</b>.</p>` : "",
+    android: `<h2>On this phone</h2>
+			<ol><li><a class="button" href="${escape3(COMPANION_APK_URL)}">Get the Oxidian app</a>
+			<p class="small">Android asks whether to allow installing apps from your browser: allow it, install, then come back here.</p></li>
+			<li><a class="button" href="${escape3(appJoinLink(target, info.vaultName))}">Open in the app</a>
+			<p class="small">The app joins, then offers <b>Install the vault on this phone</b>.</p></li></ol>`,
+    ios: offers.vault ? `<h2>On this iPhone or iPad</h2>${zipStep}<p class="small">Unzip it in the Files app, under <b>On My iPhone → Obsidian</b>.</p>` : "",
+    mac: offers.vault ? `<h2>On this Mac</h2>${zipStep}` : "",
+    other: offers.vault ? `<h2>On this device</h2>${zipStep}` : ""
+  };
+  const others = ["windows", "android"].filter((f) => f !== family).map((f) => steps[f]).filter(Boolean).map((s) => s.replace(/<h2>/g, "<h3>").replace(/<\/h2>/g, "</h3>"));
+  const zipLeads = family === "mac" || family === "ios" || family === "other";
+  const anywhere = `${offers.vault && !zipLeads ? `<h3>A ready vault, for any device (Mac, iPhone, Linux…)</h3>${zipStep}<p class="small">On an iPhone or iPad, unzip it in the Files app, under <b>On My iPhone → Obsidian</b>.</p>` : ""}
+		<h3>Already using Oxidian on this device?</h3>
+		<p><a href="${escape3(obsidianLink)}">Open in Obsidian</a></p>
+		<p class="small">Or in Obsidian, under <b>Settings → Oxidian → Sync</b>, paste: <code>${escape3(base)}</code></p>`;
+  return page(`Join ${vaultName}`, `${intro}${noVault}${steps[family]}${trust}${expires}<details><summary>Other devices and ways</summary>${others.join("")}${anywhere}</details>`);
+}
+function page(title, body) {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex"><meta name="referrer" content="no-referrer">
+<title>${title}</title><style>
+body{font:16px/1.5 system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem;color:#222}
+h1{font-size:1.6rem}h2{font-size:1.2rem;margin-top:2rem}h3{font-size:1rem;margin-top:1.5rem}
+.button{display:inline-block;background:#7c3aed;color:#fff;padding:.8rem 1.4rem;border-radius:.6rem;text-decoration:none;font-weight:600}
+.small{font-size:.9rem;color:#555}.warn{background:#fff4e5;padding:.6rem .8rem;border-radius:.4rem}
+code{word-break:break-all;background:#f3f0ff;padding:.1rem .3rem;border-radius:.3rem}ol{padding-left:1.2rem}li{margin:.6rem 0}
+details{margin-top:2rem}summary{cursor:pointer;font-weight:600}
+@media (prefers-color-scheme:dark){body{background:#1e1e1e;color:#ddd}.small{color:#aaa}code{background:#2d2640}.warn{background:#3a2c14}}
+</style></head><body><h1>${title}</h1>${body}</body></html>`;
+}
+
+// src/http/router.ts
+var json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json", "x-oxidian-protocol": String(PROTOCOL_VERSION) } });
+var fail = (code) => json({ error: code }, statusFor(code));
+var ROUTE = /^\/api\/vaults\/([A-Za-z0-9-][A-Za-z0-9_-]{0,63})\/(.+)$/;
+async function handle(request, platform) {
+  if (request.method === "OPTIONS")
+    return new Response(null, { status: 204, headers: CORS });
+  let response;
+  try {
+    response = await route(request, platform);
+  } catch (e) {
+    if (e instanceof SyncError && e.code === "changed")
+      response = json({ error: e.code, current: e.detail ?? {} }, statusFor(e.code));
+    else if (e instanceof SyncError)
+      response = fail(e.code);
+    else {
+      console.error(e);
+      response = fail("bad-request");
+    }
+  }
+  if (!response || response.status === 101)
+    return response;
+  for (const [k, v] of Object.entries(CORS))
+    response.headers.set(k, v);
+  return response;
+}
+var CORS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET,POST,PUT,DELETE,OPTIONS",
+  "access-control-allow-headers": "authorization,content-type,x-oxidian-protocol"
+};
+async function route(request, platform) {
+  const url = new URL(request.url);
+  if (url.pathname === "/api/health") {
+    const repo = platform.repo && /^[\w.-]+\/[\w.-]+$/.test(platform.repo) ? platform.repo : undefined;
+    return json({ ok: true, protocol: PROTOCOL_VERSION, version: SERVER_VERSION, autoUpdate: await platform.setup.autoUpdate(), ...repo ? { repo } : {} });
+  }
+  if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/setup")) {
+    const state = await platform.setup.pageOpened();
+    return new Response(setupPage(url.origin, state, platform.setup.open(state)), {
+      headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }
+    });
+  }
+  const join = JOIN.exec(url.pathname);
+  if (join && request.method === "GET")
+    return joinRoute(request, platform, join[1], join[2], join[3] ?? "");
+  const secret = platform.secret || await platform.setup.secret();
+  const m = ROUTE.exec(url.pathname);
+  if (!m)
+    return fail("not-found");
+  const [, vaultId, rest] = m;
+  const vault = platform.vault(vaultId);
+  const client = request.headers.get("x-oxidian-protocol");
+  if (client && Number(client) !== PROTOCOL_VERSION)
+    return fail("outdated-client");
+  const method = request.method;
+  const call = async (name, ...args) => {
+    const reply = await vault.call(name, args);
+    if (!reply.ok)
+      throw new SyncError(reply.code, undefined, reply.detail);
+    return reply.value;
+  };
+  const body = async (schema) => {
+    const value = parse(schema, await request.json().catch(() => null));
+    if (!value)
+      throw new SyncError("bad-request");
+    return value;
+  };
+  if (method === "POST" && rest === "setup") {
+    const req = await body(SetupRequest);
+    const byKey = !!platform.setupKey && !!req.setupKey && timingSafeEqual(req.setupKey, platform.setupKey);
+    if (!byKey) {
+      const again = await platform.setup.retried(vaultId, req.publicKey);
+      if (again) {
+        await platform.vaults.add(vaultId);
+        return json(again);
+      }
+      if (!req.claimCode || !await platform.setup.check(req.claimCode))
+        return fail("forbidden");
+    }
+    const joined = await call("setup", req.personName, req.deviceName, req.publicKey, vaultId);
+    if (!byKey && !await platform.setup.claim(req.claimCode, { vault: vaultId, publicKey: req.publicKey, ...joined })) {
+      return fail("forbidden");
+    }
+    await platform.vaults.add(vaultId);
+    return json(joined);
+  }
+  if (!await platform.vaults.has(vaultId))
+    return fail("not-found");
+  if (method === "POST" && rest === "claim") {
+    const req = await body(ClaimRequest);
+    const recoveryHash = await sha256(utf8.encode(req.code));
+    return json(await call("claim", req.code, req.personName, req.deviceName, req.publicKey, vaultId, recoveryHash, req.phone === true));
+  }
+  if (method === "POST" && rest === "session") {
+    const req = await body(SessionRequest);
+    if (Math.abs(Date.now() - req.at) > LIMITS.clockSkewMs)
+      return fail("unauthorized");
+    const key = await call("deviceKey", req.deviceId);
+    if (!key) {
+      const removed = await call("removal", req.deviceId);
+      if (removed && await verifyEd25519(removed.publicKey, sessionChallenge(vaultId, req.deviceId, req.at), req.signature)) {
+        return json({ error: "revoked", removed: { at: removed.at, by: removed.by, byRecovery: removed.byRecovery } }, statusFor("revoked"));
+      }
+      return fail("unauthorized");
+    }
+    const ok = await verifyEd25519(key.publicKey, sessionChallenge(vaultId, req.deviceId, req.at), req.signature);
+    if (!ok)
+      return fail("unauthorized");
+    await call("signedIn", req.deviceId);
+    const who = { vault: vaultId, person: key.personId, device: req.deviceId };
+    return json({ token: await issueToken(secret, who, "s", LIMITS.sessionMs), expires: Date.now() + LIMITS.sessionMs, ...who });
+  }
+  if (method === "GET" && rest === "socket") {
+    const who = await verifyToken(secret, url.searchParams.get("ticket") ?? "", "t", vaultId);
+    if (!who)
+      return fail("unauthorized");
+    if (request.headers.get("upgrade")?.toLowerCase() !== "websocket")
+      return fail("bad-request");
+    return platform.upgrade(request, vaultId, who);
+  }
+  const auth = request.headers.get("authorization") ?? "";
+  const p = auth.startsWith("Bearer ") ? await verifyToken(secret, auth.slice(7), "s", vaultId) : null;
+  if (!p)
+    return fail("unauthorized");
+  if (method === "POST" && rest === "ticket") {
+    await call("device", p);
+    return json({ ticket: await issueToken(secret, p, "t", LIMITS.ticketMs) });
+  }
+  if (method === "POST" && rest === "invites") {
+    const req = await body(InviteRequest);
+    return json({ code: await call("invite", p, req.kind, req.admin, req.folders, req.personId, req.vaultName) });
+  }
+  if (method === "GET" && rest === "invites")
+    return json({ invites: await call("openInvites", p) });
+  if (method === "POST" && rest === "invites/cancel") {
+    const req = await body(CancelInviteRequest);
+    await call("cancelInvite", p, req.code);
+    return json({ ok: true });
+  }
+  if (method === "POST" && rest === "recovery") {
+    const code = randomId(24);
+    const made = await call("setRecovery", p, await sha256(utf8.encode(code)));
+    return json({ code, ...made });
+  }
+  if (method === "GET" && rest === "recovery")
+    return json(await call("recovery", p));
+  if (method === "GET" && rest === "notices")
+    return json({ notices: await call("notices", p) });
+  if (method === "GET" && rest === "usage")
+    return json({ hours: await call("usage", p, Number(url.searchParams.get("hours") ?? 48)) });
+  if (method === "POST" && rest === "notices/seen") {
+    const req = await body(SeenRequest);
+    await call("seeNotices", p, req.id);
+    return json({ ok: true });
+  }
+  if (method === "POST" && rest === "recovery/cancel") {
+    await call("cancelRecovery", p);
+    return json({ ok: true });
+  }
+  if (method === "GET" && rest === "people")
+    return json(await call("listPeople", p));
+  if (method === "POST" && rest === "people/remove") {
+    const req = await body(RemovePersonRequest);
+    await call("removePerson", p, req.personId);
+    return json({ ok: true });
+  }
+  if (method === "POST" && rest === "devices/revoke") {
+    const req = await body(RevokeDeviceRequest);
+    await call("revokeDevice", p, req.deviceId);
+    return json({ ok: true });
+  }
+  if (method === "POST" && rest === "chunks/missing") {
+    const req = await body(MissingRequest);
+    return json({ missing: await call("missing", p, req.hashes) });
+  }
+  const chunk = /^chunks\/([0-9a-f]{64})$/.exec(rest);
+  if (chunk && method === "PUT")
+    return putChunk(request, platform, vaultId, chunk[1], p, call);
+  if (chunk && method === "GET") {
+    if (!await call("canReadChunk", p, chunk[1]))
+      return fail("not-found");
+    const data = await platform.blobs.get(`${vaultId}/${chunk[1]}`);
+    if (!data)
+      return fail("not-found");
+    return new Response(data, { headers: { "content-type": "application/octet-stream" } });
+  }
+  if (method === "POST" && rest === "commit") {
+    const req = await body(CommitRequest);
+    for (const op of req.ops)
+      if (op.op === "put" && await contentHash(op.chunks) !== op.hash)
+        return fail("bad-hash");
+    const facts = await Promise.all(req.ops.map((op) => wholeFileFacts(platform, vaultId, op)));
+    return json({ results: await call("commit", p, req.ops, facts, req.marker ?? 0) });
+  }
+  if (method === "GET" && rest === "changes") {
+    const since = Number(url.searchParams.get("since") ?? 0);
+    if (!Number.isInteger(since) || since < 0)
+      return fail("bad-request");
+    return json(await call("changes", p, since));
+  }
+  if (method === "GET" && rest === "snapshot")
+    return json(await call("snapshot", p));
+  if (method === "GET" && rest === "invites/preview")
+    return json(await call("invitePreview", p));
+  if (method === "GET" && rest === "held")
+    return json({ files: await call("heldFiles", p) });
+  if (method === "GET" && rest === "sharing")
+    return json(await call("sharingTree", p));
+  if (method === "POST" && rest === "notes/heads") {
+    const req = await body(NoteHeadsRequest);
+    return json({ heads: await call("noteHeads", p, req.ids) });
+  }
+  if (method === "GET" && rest === "sharing/settings")
+    return json({ settings: await call("pathSettings", p) });
+  if (method === "POST" && rest === "sharing/settings") {
+    const req = await body(PathSettingRequest);
+    await call("setPathSetting", p, req.kind, req.target, req.level);
+    return json({ ok: true });
+  }
+  const noteVersions = /^notes\/([A-Za-z0-9_-]{1,64})\/versions(?:\/(\d{1,9})(\/restore)?)?$/.exec(rest);
+  if (noteVersions) {
+    const [, id, n, restore] = noteVersions;
+    if (method === "GET" && !n)
+      return json(await call("noteVersions", p, id));
+    if (method === "GET" && n && !restore)
+      return json(await call("noteVersion", p, id, Number(n)));
+    if (method === "POST" && n && restore)
+      return json(await call("restoreNote", p, id, Number(n)));
+    return fail("bad-request");
+  }
+  const versions = /^files\/([A-Za-z0-9_-]{1,64})\/versions$/.exec(rest);
+  if (versions && method === "GET")
+    return json(await call("versions", p, versions[1]));
+  if (method === "GET" && rest === "deleted")
+    return json({ files: await call("deletedFiles", p) });
+  if (method === "POST" && rest === "widget") {
+    const req = await body(WidgetRequest);
+    return json(await call("widgetCommand", p, req.cmd));
+  }
+  if (method === "POST" && rest === "server/auto-update") {
+    const req = await body(AutoUpdateRequest);
+    await call("requireAdmin", p);
+    await platform.setup.setAutoUpdate(req.on);
+    return json({ ok: true, autoUpdate: req.on });
+  }
+  if (method === "POST" && rest === "subscriptions") {
+    const req = await body(SubscribeRequest);
+    return json(await call("subscribe", p, req.sub));
+  }
+  const sub = /^subscriptions\/([A-Za-z0-9_-]{1,64})$/.exec(rest);
+  if (sub && method === "GET") {
+    const since = url.searchParams.get("since");
+    const sinceVersion = since !== null && /^\d{1,12}$/.test(since) ? Number(since) : undefined;
+    return json(await call("subscription", p, sub[1], url.searchParams.get("cursor") ?? "", sinceVersion));
+  }
+  if (sub && method === "DELETE") {
+    await call("unsubscribe", p, sub[1]);
+    return json({ ok: true });
+  }
+  if (method === "POST" && rest === "push-token") {
+    const req = await body(PushTokenRequest);
+    await call("setPushToken", p, req.token);
+    return json({ ok: true });
+  }
+  if (method === "POST" && rest === "mark") {
+    const req = await body(MarkRequest);
+    await call("mark", p, req.n);
+    return json({ ok: true });
+  }
+  if (method === "GET" && rest === "rules")
+    return json({ rules: await call("rules", p) });
+  if (method === "GET" && rest === "notes/find") {
+    const q = url.searchParams.get("q") ?? "";
+    if (q.length > 200)
+      return fail("bad-request");
+    return json(await call("findNotes", p, q));
+  }
+  if (method === "POST" && rest === "devices/folders") {
+    const req = await body(WidgetFoldersRequest);
+    return json(await call("setWidgetFolders", p, req.deviceId, req.folders));
+  }
+  if (method === "GET" && rest === "device")
+    return json(await call("device", p));
+  if (method === "POST" && rest === "device/unpair") {
+    await call("unpair", p);
+    return json({ ok: true });
+  }
+  if (method === "POST" && rest === "reminder-status") {
+    const req = await body(ReminderStatusRequest);
+    await call("reportReminders", p, req.on, req.plannedUntil);
+    return json({ ok: true });
+  }
+  if (method === "GET" && rest === "reminder-status")
+    return json(await call("reminderStatus", p));
+  if (method === "POST" && rest === "rules") {
+    const req = await body(RulesRequest);
+    await call("setRules", p, req.rules);
+    return json({ ok: true });
+  }
+  const release = /^files\/([A-Za-z0-9_-]+)\/release$/.exec(rest);
+  if (release && method === "POST") {
+    await call("release", p, release[1]);
+    return json({ ok: true });
+  }
+  const file = /^files\/([A-Za-z0-9_-]+)$/.exec(rest);
+  if (file && method === "GET")
+    return json(await call("file", p, file[1]));
+  const layout = /^notes\/([A-Za-z0-9_-]+)\/layout$/.exec(rest);
+  if (layout && method === "GET")
+    return json(await call("noteLayout", p, layout[1]));
+  if (layout && method === "POST") {
+    const req = await body(LayoutRequest);
+    return json(await call("proposeLayout", p, layout[1], req.base, req.replace, req.svs, req.segments));
+  }
+  const note = /^notes\/([A-Za-z0-9_-]+(?:~\d{1,9})?)$/.exec(rest);
+  if (note && method === "GET")
+    return json(await call("noteState", p, note[1], url.searchParams.get("sv") ?? ""));
+  if (note && method === "POST") {
+    const req = await body(NoteUpdateRequest);
+    await call("noteUpdate", p, note[1], req.update);
+    return json({ ok: true });
+  }
+  return fail("not-found");
+}
+async function putChunk(request, platform, vaultId, hash, p, call) {
+  const length = Number(request.headers.get("content-length") ?? NaN);
+  if (length > LIMITS.chunkMax)
+    return fail("too-large");
+  const bytes = new Uint8Array(await request.arrayBuffer());
+  if (bytes.length > LIMITS.chunkMax)
+    return fail("too-large");
+  if (await sha256(bytes) !== hash)
+    return fail("bad-hash");
+  const missing = await call("missing", p, [hash]);
+  if (missing.length) {
+    await platform.blobs.put(`${vaultId}/${hash}`, bytes);
+    await call("chunkPresent", p, hash, bytes.length);
+  }
+  return json({ ok: true });
+}
+async function wholeFileFacts(platform, vaultId, op) {
+  if (op.op !== "put" || classifyPath(op.path, { configDir: ".obsidian" }) !== "note")
+    return null;
+  const reader = createFactsReader(op.path);
+  const decoder = new TextDecoder;
+  for (const chunk of op.chunks) {
+    const data = await platform.blobs.get(`${vaultId}/${chunk.hash}`);
+    if (!data)
+      return { private: true, facts: JSON.stringify({ error: "missing" }) };
+    if (data instanceof Uint8Array)
+      reader.push(decoder.decode(data, { stream: true }));
+    else
+      for await (const piece of data)
+        reader.push(decoder.decode(piece, { stream: true }));
+  }
+  reader.push(decoder.decode());
+  const { facts } = reader.end(true);
+  if (!facts.ok)
+    return { private: true, facts: JSON.stringify({ error: facts.error.error }) };
+  return { private: isPrivate(facts.value.properties), facts: JSON.stringify(facts.value) };
+}
+var JOIN = /^\/join\/([A-Za-z0-9-][A-Za-z0-9_-]{0,63})\/([A-Za-z0-9_-]{8,64})(?:\/(vault\.zip|setup\.exe|info))?\/?$/;
+var noStore = { "cache-control": "no-store", "x-robots-tag": "noindex" };
+var html = (body, status = 200) => new Response(body, { status, headers: { "content-type": "text/html; charset=utf-8", ...noStore } });
+async function joinRoute(request, platform, vaultId, code, what) {
+  const origin = new URL(request.url).origin;
+  const target = joinTarget(origin, vaultId, code);
+  const known = target && await platform.vaults.has(vaultId);
+  const vault = known ? platform.vault(vaultId) : null;
+  const ask = async (name, ...args) => {
+    const reply = await vault.call(name, args);
+    return reply.ok ? reply.value : null;
+  };
+  const info = vault ? await ask("peekInvite", code) : null;
+  if (what === "info")
+    return info ? json(info) : fail("invite-used");
+  const family = deviceFamily(request.headers.get("user-agent") ?? "");
+  if (!target || !info)
+    return html(joinPage({ server: origin, vault: vaultId, code }, null, family, { vault: false }), 404);
+  const files = {};
+  let hasVault = what === "setup.exe";
+  if (what === "")
+    hasVault = !!await ask("joinPluginFile", code, "main.js");
+  if (what === "vault.zip") {
+    for (const name of OXIDIAN_CODE_FILES) {
+      const file = await ask("joinPluginFile", code, name);
+      const bytes = file && await readChunks(platform, vaultId, file.chunks);
+      if (bytes)
+        files[name] = bytes;
+    }
+    hasVault = !!files["main.js"];
+  }
+  if (what === "" || !hasVault)
+    return html(joinPage(target, info, family, { vault: hasVault }), hasVault ? 200 : 404);
+  if (what === "vault.zip") {
+    if (!files["manifest.json"])
+      return html(joinPage(target, info, family, { vault: false }), 404);
+    const ready = readyVault(target, info, files);
+    return new Response(ready.bytes, {
+      headers: { "content-type": "application/zip", "content-disposition": attachment(ready.name), ...noStore }
+    });
+  }
+  const repo = SERVER_REPO;
+  const fetchOut = platform.fetchOut ?? ((u) => fetch(u, { redirect: "follow" }));
+  const upstream = await fetchOut(`https://github.com/${repo}/releases/latest/download/${INSTALLER_ASSET}`).catch((e) => {
+    console.error("fetching the setup program failed", e);
+    return null;
+  });
+  if (!upstream?.ok || !upstream.body) {
+    const page = joinPage(target, info, family, { vault: true }).replace("<h1>", `<p class="warn">The setup program isn't available right now. Use <b>Download your vault</b> under <b>Other devices and ways</b> instead.</p><h1>`);
+    return html(page, 503);
+  }
+  return new Response(upstream.body, {
+    headers: { "content-type": "application/vnd.microsoft.portable-executable", "content-disposition": attachment(installerFileName(target)), ...noStore }
+  });
+}
+async function readChunks(platform, vaultId, chunks) {
+  const parts = [];
+  for (const chunk of chunks) {
+    const data = await platform.blobs.get(`${vaultId}/${chunk.hash}`);
+    if (!data)
+      return null;
+    parts.push(data instanceof Uint8Array ? data : new Uint8Array(await new Response(data).arrayBuffer()));
+  }
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+}
+
+// src/worker/fetch.ts
+var setupCache = null;
+function serverSetup(env) {
+  setupCache ??= new ServerSetup({
+    async get() {
+      const obj = await env.CHUNKS.get("_server/state.json");
+      return obj ? { value: await obj.text(), etag: obj.etag } : null;
+    },
+    async putIf(value, etag) {
+      if (etag === null) {
+        if (await env.CHUNKS.head("_server/state.json"))
+          return false;
+        await env.CHUNKS.put("_server/state.json", value);
+        return true;
+      }
+      return await env.CHUNKS.put("_server/state.json", value, { onlyIf: { etagMatches: etag } }) !== null;
+    }
+  });
+  return setupCache;
+}
+function platform(env) {
+  return {
+    vault: (id) => {
+      const stub = env.VAULT.getByName(id);
+      return { call: (method, args) => stub.call(method, args) };
+    },
+    blobs: {
+      async put(key, bytes) {
+        await env.CHUNKS.put(key, bytes);
+      },
+      async get(key) {
+        const obj = await env.CHUNKS.get(key);
+        return obj ? new Uint8Array(await obj.arrayBuffer()) : null;
+      }
+    },
+    vaults: {
+      has: async (id) => await env.CHUNKS.head(`_vaults/${id}`) !== null,
+      add: async (id) => void await env.CHUNKS.put(`_vaults/${id}`, "1")
+    },
+    setup: serverSetup(env),
+    secret: env.SESSION_SECRET || undefined,
+    setupKey: env.SETUP_KEY,
+    repo: env.OXIDIAN_REPO || undefined,
+    upgrade(request, vaultId, principal) {
+      const url = new URL("https://vault.internal/socket");
+      url.searchParams.set("principal", JSON.stringify(principal));
+      return env.VAULT.getByName(vaultId).fetch(new Request(url, { headers: { upgrade: "websocket" } }));
+    }
+  };
+}
+async function fetch2(event) {
+  return handle(event.request, platform(event.env));
+}
+
+// src/worker/do.vault.ts
+import { DurableObject } from "cloudflare:workers";
+
+// src/core/rpc.ts
+var RPC_METHODS = [
+  "setup",
+  "claim",
+  "deviceKey",
+  "removal",
+  "invite",
+  "invitePreview",
+  "openInvites",
+  "cancelInvite",
+  "peekInvite",
+  "joinPluginFile",
+  "signedIn",
+  "setRecovery",
+  "recovery",
+  "cancelRecovery",
+  "notices",
+  "seeNotices",
+  "requireAdmin",
+  "listPeople",
+  "revokeDevice",
+  "removePerson",
+  "missing",
+  "chunkPresent",
+  "canReadChunk",
+  "commit",
+  "mark",
+  "changes",
+  "snapshot",
+  "file",
+  "noteState",
+  "noteUpdate",
+  "noteLayout",
+  "proposeLayout",
+  "rules",
+  "setRules",
+  "release",
+  "heldFiles",
+  "pathSettings",
+  "setPathSetting",
+  "sharingTree",
+  "noteHeads",
+  "subscribe",
+  "subscription",
+  "unsubscribe",
+  "setPushToken",
+  "widgetCommand",
+  "versions",
+  "deletedFiles",
+  "noteVersions",
+  "noteVersion",
+  "restoreNote",
+  "usage",
+  "findNotes",
+  "setWidgetFolders",
+  "device",
+  "unpair",
+  "reportReminders",
+  "reminderStatus"
+];
+var OPEN = new Set(["setup", "claim", "deviceKey", "removal", "peekInvite", "joinPluginFile", "signedIn"]);
+var WIDGET = new Set([
+  "subscribe",
+  "subscription",
+  "unsubscribe",
+  "setPushToken",
+  "widgetCommand",
+  "findNotes",
+  "device",
+  "unpair",
+  "reportReminders"
+]);
+function callCore(core, method, args) {
+  if (!RPC_METHODS.includes(method))
+    return { ok: false, code: "bad-request" };
+  try {
+    core.meter.request();
+    core.tick();
+    if (!OPEN.has(method) && !WIDGET.has(method))
+      core.requireFull(args[0]);
+    const vault = args[0]?.vault;
+    if (typeof vault === "string")
+      core.rememberVault(vault);
+    const fn = core[method];
+    return { ok: true, value: fn.apply(core, args) ?? null };
+  } catch (e) {
+    if (e instanceof SyncError)
+      return e.code === "changed" ? { ok: false, code: e.code, detail: e.detail } : { ok: false, code: e.code };
+    if (e instanceof Error && isErrorCode(e.message))
+      return { ok: false, code: e.message };
+    console.error("vault call failed", method, e);
+    return { ok: false, code: "bad-request" };
+  } finally {
+    try {
+      core.deliverSubs();
+    } catch (e) {
+      console.error("delivering subscription changes failed", method, e);
+    }
+  }
+}
+
+// src/core/push.ts
+var DEFAULT_RELAY = "https://push.oxidian.app";
+var OFF = new Set(["off", "false", "none", "no", "0", "disabled"]);
+function relayAddress(setting) {
+  const value = setting?.trim() ?? "";
+  if (value === "")
+    return DEFAULT_RELAY;
+  if (OFF.has(value.toLowerCase()))
+    return null;
+  return relaySettingProblem(setting) ? null : value.replace(/\/+$/, "");
+}
+function relaySettingProblem(setting) {
+  const value = setting?.trim() ?? "";
+  if (value === "" || OFF.has(value.toLowerCase()))
+    return null;
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return `PUSH_RELAY "${value}" is not an address; push is off. Use an https:// address, or "off".`;
+  }
+  const local = url.hostname === "localhost" || url.hostname === "127.0.0.1";
+  if (url.protocol === "https:" || url.protocol === "http:" && local)
+    return null;
+  return `PUSH_RELAY "${value}" must be an https:// address; push is off.`;
+}
+var LOG_EVERY_MS = 10 * 60000;
+
+class RelayClient {
+  sql;
+  relayUrl;
+  fetcher;
+  now;
+  loggedAt = -Infinity;
+  constructor(sql, relayUrl, fetcher = (i, init) => fetch(i, init), now = Date.now) {
+    this.sql = sql;
+    this.relayUrl = relayUrl;
+    this.fetcher = fetcher;
+    this.now = now;
+  }
+  async wake(device, token) {
+    try {
+      const reg = await this.registration();
+      const wake = { serverId: reg.serverId, device, token, at: this.now() };
+      const body = JSON.stringify(wake);
+      const res = await this.fetcher(`${this.relayUrl}/wake`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-oxidian-signature": await relaySignature(reg.key, body) },
+        body
+      });
+      if (res.status === 410) {
+        this.sql.run("UPDATE devices SET push_token = NULL WHERE device_id = ? AND push_token = ?", device, token);
+        return "gone";
+      }
+      if (res.status === 401)
+        this.sql.run("DELETE FROM meta WHERE key = 'relay'");
+      if (res.ok)
+        return "sent";
+      this.report(`the relay answered ${res.status} to a wake`);
+      return "failed";
+    } catch (e) {
+      this.report(e instanceof Error ? e.message : String(e));
+      return "failed";
+    }
+  }
+  report(what) {
+    const now = this.now();
+    if (now - this.loggedAt < LOG_EVERY_MS)
+      return;
+    this.loggedAt = now;
+    console.warn(`[oxidian-server] push relay ${this.relayUrl}: ${what}. Phones still fetch every 15 minutes and when opened.`);
+  }
+  async registration() {
+    const stored = this.sql.all("SELECT value FROM meta WHERE key = 'relay'")[0];
+    if (stored)
+      return JSON.parse(stored.value);
+    const res = await this.fetcher(`${this.relayUrl}/register`, { method: "POST" });
+    if (!res.ok)
+      throw new Error(`relay registration failed (${res.status})`);
+    const reg = await res.json();
+    this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('relay', ?)", JSON.stringify(reg));
+    return reg;
   }
 }
 
