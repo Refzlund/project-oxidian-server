@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.29. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.31. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   liveBatchMs: 1500,
@@ -30,6 +30,10 @@ var LIMITS = {
   inviteMs: 24 * 3600000,
   personInviteMs: 7 * 24 * 3600000,
   batchMs: 1000,
+  nameMax: 80,
+  demandDays: 7,
+  demandDaysMax: 90,
+  joinFoldersMax: 500,
   deleteBrakeShare: 0.5,
   deleteBrakeMin: 20
 };
@@ -49,6 +53,7 @@ var ERROR_MESSAGES = {
   "invite-used": "That invite has already been used or has expired.",
   "already-set-up": "This vault has already been set up.",
   "path-taken": "Another file already has that path.",
+  "plugin-too-old": "This vault's copy of Oxidian is too old to take choices made while installing.",
   changed: "That changed on another device since you last saw it.",
   "rate-limited": "The server is over its request limit (on Cloudflare's free plan, about 100,000 a day). Sync carries on when the limit resets.",
   "server-error": "The server had a problem. Sync tries again shortly.",
@@ -80,6 +85,7 @@ function statusFor(code) {
     case "path-taken":
     case "already-set-up":
     case "invite-used":
+    case "plugin-too-old":
       return 409;
     case "too-large":
       return 413;
@@ -966,7 +972,7 @@ var hash = pipe(string(), regex(/^[0-9a-f]{64}$/));
 var b64 = pipe(string(), regex(/^[A-Za-z0-9+/=]*$/));
 var segKey = pipe(string(), regex(/^[A-Za-z0-9_-]{1,64}(~\d{1,9})?$/));
 var path = pipe(string(), minLength(1), maxLength(1024), check((p) => !p.startsWith("/") && !p.split("/").some((s) => s === "" || s === "." || s === ".."), "bad path"));
-var name = pipe(string(), trim(), minLength(1), maxLength(80));
+var name = pipe(string(), trim(), minLength(1), maxLength(LIMITS.nameMax));
 var count = pipe(number(), integer(), minValue(0));
 var ChunkRefSchema = object({ hash, size: count });
 var SetupRequest = object({
@@ -1257,7 +1263,16 @@ var PROTOCOL_VERSION = 1;
 var OXIDIAN_PLUGIN_ID = "project-oxidian";
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.29";
+var SERVER_VERSION = "0.1.31";
+var JOIN_CHOICES_PLUGIN = "0.1.1";
+function olderVersion(a, b) {
+  const x = a.split(".").map(Number);
+  const y = b.split(".").map(Number);
+  for (let i = 0;i < 3; i++)
+    if ((x[i] ?? 0) !== (y[i] ?? 0))
+      return (x[i] ?? 0) < (y[i] ?? 0);
+  return false;
+}
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 var INSTALLER_ASSET = "oxidian-setup.exe";
@@ -10543,13 +10558,15 @@ function isElement(value) {
   if (typeof value !== "object" || value === null || Array.isArray(value))
     return false;
   const el = value;
-  const known = ["rectangle", "ellipse", "diamond", "frame", "text", "image", "icon", "chart", "plot", "line", "arrow", "stroke"];
+  const known = ["rectangle", "ellipse", "diamond", "frame", "text", "image", "icon", "chart", "plot", "embed", "line", "arrow", "stroke"];
   if (typeof el.id !== "string" || !el.id || !known.includes(el.type))
     return false;
   for (const key of ["x", "y", "w", "h"])
     if (typeof el[key] !== "number" || !Number.isFinite(el[key]))
       return false;
   if (el.type === "plot" && typeof el.plot !== "string")
+    return false;
+  if (el.type === "embed" && typeof el.src !== "string")
     return false;
   if (el.type === "chart" && (typeof el.chart !== "object" || el.chart === null || Array.isArray(el.chart)))
     return false;
@@ -11808,6 +11825,9 @@ class People {
     }
     return info;
   }
+  inviteMaker(code) {
+    return this.sql.all("SELECT created_by FROM invites WHERE code = ?", code)[0]?.created_by ?? null;
+  }
   seen(deviceId) {
     const now = this.now();
     this.sql.run("UPDATE devices SET last_seen = ? WHERE device_id = ? AND (last_seen IS NULL OR last_seen < ?)", now, deviceId, now - 60000);
@@ -11990,6 +12010,30 @@ function widgetFolders(folders) {
   return all.filter((f, i) => all.findIndex((g) => g.toLowerCase() === f.toLowerCase()) === i);
 }
 var inFolders = (path, folders) => folders.some((f) => path.toLowerCase().startsWith(f.toLowerCase() + "/"));
+
+// src/core/join-folders.ts
+function topFolders(files) {
+  const byKey = new Map;
+  for (const { path, size } of files) {
+    const slash = path.indexOf("/");
+    if (slash <= 0)
+      continue;
+    const name = path.slice(0, slash);
+    if (name.startsWith("."))
+      continue;
+    const key = name.toLowerCase();
+    const folder = byKey.get(key);
+    if (!folder) {
+      byKey.set(key, { name, files: 1, bytes: size });
+      continue;
+    }
+    folder.files++;
+    folder.bytes += size;
+    if (name < folder.name)
+      folder.name = name;
+  }
+  return [...byKey.entries()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).slice(0, LIMITS.joinFoldersMax).map(([, folder]) => folder);
+}
 
 // ../packages/access/src/index.ts
 function compileRule(rule) {
@@ -12248,7 +12292,7 @@ class Sharing {
       }
       const target = this.target(person, row, null);
       const holdEnds = row.created + LIMITS.holdMs;
-      if ((holdEnds > now || row.wait_device) && target !== "hidden")
+      if (this.newFileHeld(row) && target !== "hidden")
         this.write(row.file_id, person, "hidden", target, Math.max(holdEnds, now + 1), 0);
       else
         this.write(row.file_id, person, target, null, null, 0);
@@ -12323,6 +12367,9 @@ class Sharing {
       embedded: this.isNote(r) || this.embedders(r).length > 0
     }));
   }
+  newFileHeld(row) {
+    return row.created + LIMITS.holdMs > this.now() || !!row.wait_device;
+  }
   heldBack(fileId) {
     return this.sql.all("SELECT COUNT(*) AS n FROM access WHERE file_id = ? AND held = 1", fileId)[0].n > 0;
   }
@@ -12371,6 +12418,13 @@ class Sharing {
     return attachmentAccess(person, file, rules, embedders.map(noteLevel), previous);
   }
   previewNewcomer() {
+    const levels = this.newcomerLevels();
+    const counts = { files: levels.length, edit: 0, read: 0, hidden: 0 };
+    for (const { level } of levels)
+      counts[level]++;
+    return counts;
+  }
+  newcomerLevels() {
     const ghost = "\x00newcomer";
     const rows = this.sql.all("SELECT * FROM files WHERE deleted = 0 AND scope = 'vault'");
     const notes = new Map;
@@ -12378,12 +12432,10 @@ class Sharing {
     for (const row of rows)
       if (this.isNote(row))
         notes.set(row.file_id, held(row) ? "hidden" : this.levelBy(ghost, row, null, () => "hidden"));
-    const counts = { files: rows.length, edit: 0, read: 0, hidden: 0 };
-    for (const row of rows) {
-      const level = notes.get(row.file_id) ?? (held(row) ? "hidden" : this.levelBy(ghost, row, null, (n) => notes.get(n.file_id) ?? "hidden"));
-      counts[level]++;
-    }
-    return counts;
+    return rows.map((row) => ({
+      row,
+      level: notes.get(row.file_id) ?? (held(row) ? "hidden" : this.levelBy(ghost, row, null, (n) => notes.get(n.file_id) ?? "hidden"))
+    }));
   }
   embedders(row) {
     return this.sql.all(`SELECT f.*, e.target FROM embeds e JOIN files f ON f.file_id = e.note_id WHERE f.deleted = 0 AND f.owner = ?
@@ -12703,6 +12755,7 @@ class Meter {
 }
 
 // src/core/vault.ts
+var JOIN_FOLDERS_MS = 60000;
 var OXIDIAN_CODE_FILES = ["main.js", "manifest.json", "styles.css"];
 var VERSION_KEEP_MS = 30 * 86400000;
 var CHUNK_GRACE_MS = 86400000;
@@ -13359,6 +13412,27 @@ class VaultCore {
       return null;
     return { chunks: chunksOf(this.sql, row.file_id, row.content_version ?? row.version), size: row.size };
   }
+  joinFolders(code) {
+    const info = this.peekInvite(code);
+    const maker = info ? this.people.inviteMaker(code) : null;
+    const makerReader = maker ? this.people.readerFor(maker) : null;
+    if (!info || !makerReader)
+      return null;
+    if (info.kind === "device" && info.personId !== makerReader.person)
+      throw new SyncError("forbidden");
+    const now = this.now();
+    for (const [key, kept] of this.joinFoldersKept)
+      if (kept.until <= now)
+        this.joinFoldersKept.delete(key);
+    const kept = this.joinFoldersKept.get(code);
+    if (kept)
+      return kept.answer;
+    const seen = info.kind === "person" ? this.sharing.newcomerLevels().filter((x) => x.level !== "hidden" && !this.sharing.newFileHeld(x.row)).map((x) => x.row).filter((row) => this.sharing.level(makerReader, row) !== "hidden") : this.sql.all("SELECT * FROM files WHERE deleted = 0 AND (scope = 'vault' OR owner = ?)", makerReader.person).filter((row) => this.sharing.level(makerReader, row) !== "hidden");
+    const answer = { folders: topFolders(seen) };
+    this.joinFoldersKept.set(code, { answer, until: now + JOIN_FOLDERS_MS });
+    return answer;
+  }
+  joinFoldersKept = new Map;
   setRecovery(p, hash) {
     if (!/^[0-9a-f]{64}$/.test(hash))
       throw new SyncError("bad-request");
@@ -14347,7 +14421,7 @@ async function wholeFileFacts(platform, vaultId, op) {
     return { private: true, facts: JSON.stringify({ error: facts.error.error }) };
   return { private: isPrivate(facts.value.properties), facts: JSON.stringify(facts.value) };
 }
-var JOIN = /^\/join\/([A-Za-z0-9-][A-Za-z0-9_-]{0,63})\/([A-Za-z0-9_-]{8,64})(?:\/(vault\.zip|setup\.exe|info))?\/?$/;
+var JOIN = /^\/join\/([A-Za-z0-9-][A-Za-z0-9_-]{0,63})\/([A-Za-z0-9_-]{8,64})(?:\/(vault\.zip|setup\.exe|info|folders))?\/?$/;
 var noStore = { "cache-control": "no-store", "x-robots-tag": "noindex" };
 var html = (body, status = 200) => new Response(body, { status, headers: { "content-type": "text/html; charset=utf-8", ...noStore } });
 async function joinRoute(request, platform, vaultId, code, what) {
@@ -14362,6 +14436,23 @@ async function joinRoute(request, platform, vaultId, code, what) {
   const info = vault ? await ask("peekInvite", code) : null;
   if (what === "info")
     return info ? json(info) : fail("invite-used");
+  if (what === "folders") {
+    if (!info)
+      return fail("invite-used");
+    const version = await vaultPluginVersion(platform, vaultId, code, ask);
+    if (!version || olderVersion(version, JOIN_CHOICES_PLUGIN))
+      return fail("plugin-too-old");
+    const reply = await vault.call("joinFolders", [code]);
+    if (!reply.ok && reply.code === "forbidden")
+      return fail("forbidden");
+    const folders = reply.ok ? reply.value : null;
+    if (!folders)
+      return fail("invite-used");
+    const answer = json(folders);
+    for (const [k, v] of Object.entries(noStore))
+      answer.headers.set(k, v);
+    return answer;
+  }
   const family = deviceFamily(request.headers.get("user-agent") ?? "");
   if (!target || !info)
     return html(joinPage({ server: origin, vault: vaultId, code }, null, family, { vault: false }), 404);
@@ -14401,6 +14492,20 @@ async function joinRoute(request, platform, vaultId, code, what) {
   return new Response(upstream.body, {
     headers: { "content-type": "application/vnd.microsoft.portable-executable", "content-disposition": attachment(installerFileName(target)), ...noStore }
   });
+}
+async function vaultPluginVersion(platform, vaultId, code, ask) {
+  const file = await ask("joinPluginFile", code, "manifest.json");
+  const bytes = file && await readChunks(platform, vaultId, file.chunks);
+  if (!bytes)
+    return null;
+  let manifest;
+  try {
+    manifest = JSON.parse(new TextDecoder().decode(bytes));
+  } catch {
+    return null;
+  }
+  const version = manifest?.version;
+  return typeof version === "string" && /^\d+\.\d+\.\d+$/.test(version) ? version : null;
 }
 async function readChunks(platform, vaultId, chunks) {
   const parts = [];
@@ -14488,6 +14593,7 @@ var RPC_METHODS = [
   "cancelInvite",
   "peekInvite",
   "joinPluginFile",
+  "joinFolders",
   "signedIn",
   "setRecovery",
   "recovery",
@@ -14536,7 +14642,7 @@ var RPC_METHODS = [
   "reportReminders",
   "reminderStatus"
 ];
-var OPEN = new Set(["setup", "claim", "deviceKey", "removal", "peekInvite", "joinPluginFile", "signedIn"]);
+var OPEN = new Set(["setup", "claim", "deviceKey", "removal", "peekInvite", "joinPluginFile", "joinFolders", "signedIn"]);
 var WIDGET = new Set([
   "subscribe",
   "subscription",
