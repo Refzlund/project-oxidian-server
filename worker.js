@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.31. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.32. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   liveBatchMs: 1500,
@@ -1000,8 +1000,10 @@ var CancelInviteRequest = object({ code: pipe(string(), minLength(1), maxLength(
 var SessionRequest = object({
   deviceId: id,
   at: count,
-  signature: b64
+  signature: b64,
+  build: optional(pipe(string(), maxLength(40)))
 });
+var ColorRequest = object({ color: pipe(string(), regex(/^#[0-9a-fA-F]{6}$/)) });
 var MissingRequest = object({
   hashes: pipe(array(hash), maxLength(LIMITS.missingBatch))
 });
@@ -1263,7 +1265,7 @@ var PROTOCOL_VERSION = 1;
 var OXIDIAN_PLUGIN_ID = "project-oxidian";
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.31";
+var SERVER_VERSION = "0.1.32";
 var JOIN_CHOICES_PLUGIN = "0.1.1";
 function olderVersion(a, b) {
   const x = a.split(".").map(Number);
@@ -1273,6 +1275,11 @@ function olderVersion(a, b) {
       return (x[i] ?? 0) < (y[i] ?? 0);
   return false;
 }
+var BUILD = /^\d{1,9}(\.\d{1,9}){0,2}$/;
+function buildAtLeast(build, min) {
+  return !!build && BUILD.test(build) && !olderVersion(build, min);
+}
+var isBuild = (text) => BUILD.test(text);
 var SERVER_REPO = "Refzlund/project-oxidian-server";
 var DEPLOY_URL = `https://deploy.workers.cloudflare.com/?url=https://github.com/${SERVER_REPO}`;
 var INSTALLER_ASSET = "oxidian-setup.exe";
@@ -1302,6 +1309,80 @@ async function sha256(bytes) {
 async function contentHash(chunks) {
   return sha256(new TextEncoder().encode(chunks.map((c) => c.hash).join(`
 `)));
+}
+// ../packages/comments/src/lines.ts
+var lineTypes = ["thread", "message", "resolve", "reopen"];
+var typeSet = new Set(lineTypes);
+
+// ../packages/content/src/merge.ts
+function splitLines(text) {
+  if (text === "")
+    return [];
+  return text.split(/(?<=\n)/);
+}
+function matchLines(a, b, maxEdits = 4000) {
+  const result = new Int32Array(a.length).fill(-1);
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) {
+    result[start] = start;
+    start++;
+  }
+  let endA = a.length;
+  let endB = b.length;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA--;
+    endB--;
+    result[endA] = endB;
+  }
+  const n = endA - start;
+  const m = endB - start;
+  if (n === 0 || m === 0)
+    return result;
+  const max = Math.min(n + m, maxEdits);
+  const offset = max + 1;
+  const v = new Int32Array(2 * max + 3);
+  const trace = [];
+  let found = -1;
+  for (let d = 0;d <= max && found < 0; d++) {
+    trace.push(v.slice());
+    for (let k = -d;k <= d; k += 2) {
+      let x = k === -d || k !== d && v[offset + k - 1] < v[offset + k + 1] ? v[offset + k + 1] : v[offset + k - 1] + 1;
+      let y = x - k;
+      while (x < n && y < m && a[start + x] === b[start + y]) {
+        x++;
+        y++;
+      }
+      v[offset + k] = x;
+      if (x >= n && y >= m) {
+        found = d;
+        break;
+      }
+    }
+  }
+  if (found < 0)
+    return null;
+  let x = n;
+  let y = m;
+  for (let d = found;d > 0; d--) {
+    const prev = trace[d];
+    const k = x - y;
+    const prevK = k === -d || k !== d && prev[offset + k - 1] < prev[offset + k + 1] ? k + 1 : k - 1;
+    const prevX = prev[offset + prevK];
+    const prevY = prevX - prevK;
+    while (x > prevX && y > prevY) {
+      x--;
+      y--;
+      result[start + x] = start + y;
+    }
+    x = prevX;
+    y = prevY;
+  }
+  while (x > 0 && y > 0) {
+    x--;
+    y--;
+    result[start + x] = start + y;
+  }
+  return result;
 }
 // ../packages/metadata/src/state.ts
 var LIMIT = 4096;
@@ -10148,10 +10229,62 @@ function changeBetween(from, to) {
     end--;
   return { at: start, remove: from.length - start - end, insert: to.slice(start, to.length - end) };
 }
+var MAX_LINE_EDITS = 1000;
+function changesBetween(from, to) {
+  const whole = changeBetween(from, to);
+  if (!whole)
+    return [];
+  const start = whole.at === 0 ? 0 : from.lastIndexOf(`
+`, whole.at - 1) + 1;
+  const removedEnd = whole.at + whole.remove;
+  const atLineStart = removedEnd === 0 || removedEnd === from.length || from[removedEnd - 1] === `
+`;
+  const nextNewline = from.indexOf(`
+`, removedEnd);
+  const endFrom = atLineStart ? removedEnd : nextNewline === -1 ? from.length : nextNewline + 1;
+  const endTo = to.length - (from.length - endFrom);
+  const oldLines = splitLines(from.slice(start, endFrom));
+  const newLines = splitLines(to.slice(start, endTo));
+  const matched = matchLines(oldLines, newLines, MAX_LINE_EDITS);
+  if (!matched)
+    return [whole];
+  const changes = [];
+  let i = 0;
+  let j = 0;
+  let offset = start;
+  while (i < oldLines.length || j < newLines.length) {
+    if (i < oldLines.length && matched[i] === j) {
+      offset += oldLines[i].length;
+      i++;
+      j++;
+      continue;
+    }
+    let nextI = i;
+    while (nextI < oldLines.length && matched[nextI] === -1)
+      nextI++;
+    const nextJ = nextI < oldLines.length ? matched[nextI] : newLines.length;
+    const oldRun = oldLines.slice(i, nextI).join("");
+    const c = changeBetween(oldRun, newLines.slice(j, nextJ).join(""));
+    if (c)
+      changes.push({ at: offset + c.at, remove: c.remove, insert: c.insert });
+    offset += oldRun.length;
+    i = nextI;
+    j = nextJ;
+  }
+  return changes;
+}
 function setSegmentsText(texts, to, origin) {
-  const c = changeBetween(joinTexts(texts), to);
-  if (c)
-    applyChange(texts, c.at, c.at + c.remove, c.insert, origin);
+  const changes = changesBetween(joinTexts(texts), to);
+  if (!changes.length)
+    return;
+  const applyAll = () => {
+    for (let k = changes.length - 1;k >= 0; k--) {
+      const c = changes[k];
+      applyChange(texts, c.at, c.at + c.remove, c.insert, origin);
+    }
+  };
+  const docs = [...new Set(texts.map((t) => t.doc))];
+  docs.reduceRight((inner, doc) => () => doc.transact(inner, origin), applyAll)();
 }
 
 // ../packages/notes/src/index.ts
@@ -10552,14 +10685,16 @@ function propertyLines(name, value) {
 
 // ../packages/drawing/src/model.ts
 var drawingVersion = 1;
+var boxTypes = ["rectangle", "ellipse", "diamond", "frame", "text", "image", "icon", "chart", "plot", "embed", "pdf", "quote"];
+var pathTypes = ["line", "arrow"];
+var elementTypes = [...boxTypes, ...pathTypes, "stroke", "comment"];
 var emptyDrawing = () => ({ version: drawingVersion, elements: [] });
 var isStroke = (el) => el.type === "stroke";
 function isElement(value) {
   if (typeof value !== "object" || value === null || Array.isArray(value))
     return false;
   const el = value;
-  const known = ["rectangle", "ellipse", "diamond", "frame", "text", "image", "icon", "chart", "plot", "embed", "line", "arrow", "stroke"];
-  if (typeof el.id !== "string" || !el.id || !known.includes(el.type))
+  if (typeof el.id !== "string" || !el.id || !elementTypes.includes(el.type))
     return false;
   for (const key of ["x", "y", "w", "h"])
     if (typeof el[key] !== "number" || !Number.isFinite(el[key]))
@@ -10570,11 +10705,27 @@ function isElement(value) {
     return false;
   if (el.type === "chart" && (typeof el.chart !== "object" || el.chart === null || Array.isArray(el.chart)))
     return false;
+  if ((el.type === "pdf" || el.type === "quote") && typeof el.link !== "string")
+    return false;
+  if (el.type === "quote" && typeof el.text !== "string")
+    return false;
+  if (el.type === "comment" && !isCommentShape(el))
+    return false;
   if (el.type === "line" || el.type === "arrow" || el.type === "stroke") {
     if (!Array.isArray(el.points) || el.points.some((p) => !Array.isArray(p) || p.some((n) => typeof n !== "number")))
       return false;
   }
   return true;
+}
+function isCommentShape(el) {
+  if (el.w !== 0 || el.h !== 0)
+    return false;
+  if (typeof el.thread !== "string" || !el.thread)
+    return false;
+  if (el.on === undefined)
+    return true;
+  const on = el.on;
+  return typeof on === "object" && on !== null && !Array.isArray(on) && typeof on.id === "string";
 }
 
 // ../packages/drawing/src/format.ts
@@ -11828,9 +11979,35 @@ class People {
   inviteMaker(code) {
     return this.sql.all("SELECT created_by FROM invites WHERE code = ?", code)[0]?.created_by ?? null;
   }
-  seen(deviceId) {
+  seen(deviceId, build) {
     const now = this.now();
     this.sql.run("UPDATE devices SET last_seen = ? WHERE device_id = ? AND (last_seen IS NULL OR last_seen < ?)", now, deviceId, now - 60000);
+    this.sql.run("UPDATE devices SET build = ? WHERE device_id = ? AND build IS NOT ?", build, deviceId, build);
+  }
+  setColor(personId, color) {
+    const lower = color.toLowerCase();
+    this.sql.run("UPDATE people SET color = ? WHERE person_id = ? AND color IS NOT ?", lower, personId, lower);
+  }
+  builds(personIds, path, min, companion) {
+    const people = new Set(personIds);
+    const rows = this.sql.all("SELECT d.person_id, d.build, d.kind, d.folders FROM devices d JOIN people p ON p.person_id = d.person_id WHERE d.revoked = 0 AND p.removed = 0");
+    const result = { devices: 0, behind: 0 };
+    for (const d of rows) {
+      if (!people.has(d.person_id))
+        continue;
+      let oldest = min;
+      if (d.kind === "widget") {
+        if (!companion)
+          continue;
+        if (!inFolders(path, d.folders ? JSON.parse(d.folders) : []))
+          continue;
+        oldest = companion;
+      }
+      result.devices++;
+      if (!buildAtLeast(d.build, oldest))
+        result.behind++;
+    }
+    return result;
   }
   setRecovery(reader, hash) {
     return this.sql.tx(() => {
@@ -11942,7 +12119,12 @@ class People {
   }
   list() {
     return {
-      people: this.sql.all("SELECT * FROM people ORDER BY created").map((p) => ({ personId: p.person_id, name: p.name, admin: !!p.admin, removed: !!p.removed })),
+      people: this.sql.all("SELECT * FROM people ORDER BY created").map((p) => {
+        const person = { personId: p.person_id, name: p.name, admin: !!p.admin, removed: !!p.removed };
+        if (p.color)
+          person.color = p.color;
+        return person;
+      }),
       devices: this.sql.all("SELECT * FROM devices ORDER BY created").map((d) => {
         const folders = this.folders(d.device_id);
         const device = { deviceId: d.device_id, personId: d.person_id, name: d.name, revoked: !!d.revoked, kind: folders ? "widget" : "full" };
@@ -11950,6 +12132,8 @@ class People {
           device.folders = folders;
         if (d.last_seen)
           device.lastSeen = d.last_seen;
+        if (d.build)
+          device.build = d.build;
         return device;
       })
     };
@@ -12099,6 +12283,12 @@ class Sharing {
   level(reader, row) {
     const stored = row.scope === "person" || row.owner === reader.person ? null : this.sql.all("SELECT level FROM access WHERE file_id = ? AND person_id = ?", row.file_id, reader.person)[0]?.level ?? "hidden";
     return levelFor(reader, row, this.configDir, stored);
+  }
+  readers(row) {
+    if (row.scope === "person")
+      return [row.owner];
+    const others = this.sql.all("SELECT person_id FROM access WHERE file_id = ? AND person_id != ? AND (level != 'hidden' OR COALESCE(pending, 'hidden') != 'hidden')", row.file_id, row.owner).map((r) => r.person_id);
+    return [row.owner, ...others];
   }
   rules(owner) {
     let hit = this.cache.get(owner);
@@ -12654,6 +12844,10 @@ var MIGRATIONS = [
     addColumn(sql, "invites", "vault_name", "TEXT");
     addColumn(sql, "notices", "by_person", "TEXT");
     addColumn(sql, "devices", "last_seen", "INTEGER");
+  },
+  (sql) => {
+    addColumn(sql, "people", "color", "TEXT");
+    addColumn(sql, "devices", "build", "TEXT");
   }
 ];
 function addColumn(sql, table, column, type) {
@@ -13112,8 +13306,18 @@ class VaultCore {
     const d = this.people.device(deviceId);
     return d && !d.revoked ? { publicKey: d.public_key, personId: d.person_id } : null;
   }
-  signedIn(deviceId) {
-    this.people.seen(deviceId);
+  signedIn(deviceId, build = null) {
+    this.people.seen(deviceId, build);
+  }
+  setColor(p, color) {
+    this.people.setColor(this.people.authorize(p).person, color);
+  }
+  fileBuilds(p, fileId, min, companion) {
+    const reader = this.people.authorize(p);
+    const row = getFile(this.sql, fileId);
+    if (!row || row.deleted || this.sharing.level(reader, row) === "hidden")
+      throw new SyncError("not-found");
+    return this.people.builds(this.sharing.readers(row), row.path, min, companion);
   }
   requireFull(p) {
     this.people.authorize(p);
@@ -14168,7 +14372,7 @@ async function route(request, platform) {
     const ok = await verifyEd25519(key.publicKey, sessionChallenge(vaultId, req.deviceId, req.at), req.signature);
     if (!ok)
       return fail("unauthorized");
-    await call("signedIn", req.deviceId);
+    await call("signedIn", req.deviceId, req.build ?? null);
     const who = { vault: vaultId, person: key.personId, device: req.deviceId };
     return json({ token: await issueToken(secret, who, "s", LIMITS.sessionMs), expires: Date.now() + LIMITS.sessionMs, ...who });
   }
@@ -14221,6 +14425,11 @@ async function route(request, platform) {
   }
   if (method === "GET" && rest === "people")
     return json(await call("listPeople", p));
+  if (method === "POST" && rest === "people/color") {
+    const req = await body(ColorRequest);
+    await call("setColor", p, req.color);
+    return json({ ok: true });
+  }
   if (method === "POST" && rest === "people/remove") {
     const req = await body(RemovePersonRequest);
     await call("removePerson", p, req.personId);
@@ -14293,6 +14502,14 @@ async function route(request, platform) {
   const versions = /^files\/([A-Za-z0-9_-]{1,64})\/versions$/.exec(rest);
   if (versions && method === "GET")
     return json(await call("versions", p, versions[1]));
+  const builds = /^files\/([A-Za-z0-9_-]{1,64})\/builds$/.exec(rest);
+  if (builds && method === "GET") {
+    const min = url.searchParams.get("min") ?? "";
+    const companion = url.searchParams.get("companion") ?? undefined;
+    if (!isBuild(min) || companion !== undefined && !isBuild(companion))
+      return fail("bad-request");
+    return json(await call("fileBuilds", p, builds[1], min, companion));
+  }
   if (method === "GET" && rest === "deleted")
     return json({ files: await call("deletedFiles", p) });
   if (method === "POST" && rest === "widget") {
@@ -14602,6 +14819,8 @@ var RPC_METHODS = [
   "seeNotices",
   "requireAdmin",
   "listPeople",
+  "setColor",
+  "fileBuilds",
   "revokeDevice",
   "removePerson",
   "missing",
