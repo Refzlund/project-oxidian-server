@@ -1,8 +1,8 @@
-// Oxidian sync server 0.1.32. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.33. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
-  liveBatchMs: 1500,
-  awarenessMs: 750,
+  liveBatchMs: 50,
+  awarenessMs: 50,
   markEveryMs: 30000,
   noteLogMs: 30000,
   chunkMin: 512 * 1024,
@@ -25,6 +25,9 @@ var LIMITS = {
   segmentSplitAt: 512 * 1024,
   segmentHardCap: 1024 * 1024,
   noteLiveMax: 16 * 1024 * 1024,
+  noteTextsBatch: 100,
+  noteTextsBytes: 4 * 1024 * 1024,
+  noteTextsNoteMax: 2 * 1024 * 1024,
   noteMemoryBudget: 32 * 1024 * 1024,
   compactEvery: 200,
   inviteMs: 24 * 3600000,
@@ -110,22 +113,13 @@ var stricter = (a, b) => LEVEL_ORDER[a] <= LEVEL_ORDER[b] ? a : b;
 var EMPTY_FACTS = { properties: {}, tags: [], links: [], embeds: [], hasCode: false };
 // ../packages/protocol/src/encoding.ts
 var B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+var BASE64_PIECE = 3 * 8192;
 function toBase64(bytes) {
-  let out = "";
-  let i = 0;
-  for (;i + 2 < bytes.length; i += 3) {
-    const n = bytes[i] << 16 | bytes[i + 1] << 8 | bytes[i + 2];
-    out += B64[n >> 18] + B64[n >> 12 & 63] + B64[n >> 6 & 63] + B64[n & 63];
+  const pieces = [];
+  for (let i = 0;i < bytes.length; i += BASE64_PIECE) {
+    pieces.push(btoa(String.fromCharCode.apply(null, bytes.subarray(i, i + BASE64_PIECE))));
   }
-  const rest = bytes.length - i;
-  if (rest === 1) {
-    const n = bytes[i] << 16;
-    out += B64[n >> 18] + B64[n >> 12 & 63] + "==";
-  } else if (rest === 2) {
-    const n = bytes[i] << 16 | bytes[i + 1] << 8;
-    out += B64[n >> 18] + B64[n >> 12 & 63] + B64[n >> 6 & 63] + "=";
-  }
-  return out;
+  return pieces.join("");
 }
 var LOOKUP = new Int16Array(128).fill(-1);
 for (let i = 0;i < B64.length; i++)
@@ -1047,6 +1041,7 @@ var RuleSchema = object({
 });
 var RulesRequest = object({ rules: pipe(array(RuleSchema), maxLength(200)) });
 var NoteHeadsRequest = object({ ids: pipe(array(id), minLength(1), maxLength(200)) });
+var NoteTextsRequest = object({ ids: pipe(array(id), minLength(1), maxLength(LIMITS.noteTextsBatch)) });
 var PathSettingRequest = object({
   kind: picklist(["file", "folder"]),
   target: union([id, path]),
@@ -1153,6 +1148,16 @@ var DeviceAnswerSchema = object({
   name: string(),
   kind: picklist(["full", "widget"]),
   folders: nullable(array(string()))
+});
+var NoteTextsAnswerSchema = object({
+  notes: array(object({
+    fileId: string(),
+    version: number(),
+    utf8: string()
+  })),
+  missing: array(string()),
+  large: array(string()),
+  later: array(string())
 });
 var WidgetFoldersAnswerSchema = object({ folders: array(string()) });
 var ReminderStatusAnswerSchema = object({
@@ -1265,7 +1270,7 @@ var PROTOCOL_VERSION = 1;
 var OXIDIAN_PLUGIN_ID = "project-oxidian";
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.32";
+var SERVER_VERSION = "0.1.33";
 var JOIN_CHOICES_PLUGIN = "0.1.1";
 function olderVersion(a, b) {
   const x = a.split(".").map(Number);
@@ -10230,7 +10235,26 @@ function changeBetween(from, to) {
   return { at: start, remove: from.length - start - end, insert: to.slice(start, to.length - end) };
 }
 var MAX_LINE_EDITS = 1000;
-function changesBetween(from, to) {
+function changesBetween(from, to, wholeLines = false) {
+  const changes = lineChanges(from, to);
+  return wholeLines ? changes.map((c) => toWholeLines(from, c)) : changes;
+}
+function toWholeLines(from, c) {
+  const end = c.at + c.remove;
+  const start = c.at === 0 ? 0 : from.lastIndexOf(`
+`, c.at - 1) + 1;
+  const endsLine = end === from.length || end > start && from[end - 1] === `
+` || c.remove === 0 && c.insert.endsWith(`
+`);
+  if (start === c.at && endsLine)
+    return c;
+  const next = from.indexOf(`
+`, end);
+  const stop = end > c.at && from[end - 1] === `
+` ? end : next === -1 ? from.length : next + 1;
+  return { at: start, remove: stop - start, insert: from.slice(start, c.at) + c.insert + from.slice(end, stop) };
+}
+function lineChanges(from, to) {
   const whole = changeBetween(from, to);
   if (!whole)
     return [];
@@ -10273,8 +10297,8 @@ function changesBetween(from, to) {
   }
   return changes;
 }
-function setSegmentsText(texts, to, origin) {
-  const changes = changesBetween(joinTexts(texts), to);
+function setSegmentsText(texts, to, origin, wholeLines = false) {
+  const changes = changesBetween(joinTexts(texts), to, wholeLines);
   if (!changes.length)
     return;
   const applyAll = () => {
@@ -11609,6 +11633,18 @@ class NoteSegments {
   text(fileId) {
     return this.layout(fileId).keys.map((k) => this.notes.text(k)).join("");
   }
+  textUpTo(fileId, max) {
+    const texts = [];
+    let length = 0;
+    for (const key of this.layout(fileId).keys) {
+      const text = this.notes.text(key);
+      length += text.length;
+      if (length > max)
+        return null;
+      texts.push(text);
+    }
+    return texts.join("");
+  }
   apply(key, update, path, wasPrivate) {
     const fileId = fileOfKey(key);
     const layout = this.layout(fileId);
@@ -12043,10 +12079,10 @@ class People {
   }
   claim(code, personName, deviceName, publicKey, recoveryHash, phone = false) {
     return this.sql.tx(() => {
-      const columns = "kind, person_id, admin, expires, used, folders, created_by, vault_name";
-      const invite = this.sql.all(`SELECT ${columns} FROM invites WHERE code = ? AND kind != 'recovery'`, code)[0] ?? (recoveryHash && /^[0-9a-f]{64}$/.test(recoveryHash) ? this.sql.all(`SELECT ${columns} FROM invites WHERE code = ? AND kind = 'recovery'`, RECOVERY + recoveryHash)[0] : undefined);
-      if (invite?.kind === "recovery")
-        code = RECOVERY + recoveryHash;
+      const found = this.findInvite(code, recoveryHash);
+      const invite = found?.invite;
+      if (found)
+        code = found.code;
       if (!invite || invite.used || invite.expires < this.now())
         throw new SyncError("invite-used");
       if (invite.kind !== "recovery" && this.person(invite.created_by)?.removed)
@@ -12062,6 +12098,8 @@ class People {
       } else if (!personId || this.person(personId)?.removed)
         throw new SyncError("invite-used");
       const deviceId = this.addDevice(personId, deviceName, publicKey);
+      if (!phone)
+        this.sql.run("UPDATE invites SET used_by = ? WHERE code = ?", deviceId, code);
       const madeByOther = invite.kind !== "person" && invite.kind !== "recovery" && invite.created_by !== personId;
       if (invite.kind === "recovery" || madeByOther)
         this.sql.run("INSERT INTO notices (person_id, kind, device_id, device_name, at, by_person) VALUES (?, ?, ?, ?, ?, ?)", personId, invite.kind === "recovery" ? "recovery-used" : "device-joined", deviceId, deviceName, this.now(), madeByOther ? invite.created_by : null);
@@ -12078,6 +12116,31 @@ class People {
       }
       return { personId, deviceId, personName: name };
     });
+  }
+  claimedBefore(code, publicKey, recoveryHash, phone = false) {
+    if (phone)
+      return null;
+    const usedBy = this.findInvite(code, recoveryHash)?.invite.used_by;
+    if (!usedBy)
+      return null;
+    const device = this.sql.all("SELECT person_id, kind FROM devices WHERE device_id = ? AND public_key = ? AND revoked = 0", usedBy, publicKey)[0];
+    if (!device)
+      return null;
+    const joined = { personId: device.person_id, deviceId: usedBy, personName: this.person(device.person_id).name };
+    if (device.kind === "widget")
+      joined.folders = this.folders(usedBy) ?? [];
+    return joined;
+  }
+  findInvite(code, recoveryHash) {
+    const columns = "kind, person_id, admin, expires, used, folders, created_by, vault_name, used_by";
+    const plain = this.sql.all(`SELECT ${columns} FROM invites WHERE code = ? AND kind != 'recovery'`, code)[0];
+    if (plain)
+      return { invite: plain, code };
+    if (!recoveryHash || !/^[0-9a-f]{64}$/.test(recoveryHash))
+      return null;
+    const key = RECOVERY + recoveryHash;
+    const recovery = this.sql.all(`SELECT ${columns} FROM invites WHERE code = ? AND kind = 'recovery'`, key)[0];
+    return recovery ? { invite: recovery, code: key } : null;
   }
   folders(deviceId) {
     const raw = this.sql.all("SELECT kind, folders FROM devices WHERE device_id = ?", deviceId)[0];
@@ -12217,6 +12280,64 @@ function topFolders(files) {
       folder.name = name;
   }
   return [...byKey.entries()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).slice(0, LIMITS.joinFoldersMax).map(([, folder]) => folder);
+}
+function nestedFolders(files) {
+  const byKey = new Map;
+  for (const { path, size } of files) {
+    const parts = path.split("/");
+    let parent = "";
+    for (const name of parts.slice(0, -1)) {
+      if (!name || name.startsWith("."))
+        break;
+      const key = parent ? `${parent}/${name.toLowerCase()}` : name.toLowerCase();
+      const folder = byKey.get(key);
+      if (!folder)
+        byKey.set(key, { keys: key.split("/"), parent, name, files: 1, bytes: size });
+      else {
+        folder.files++;
+        folder.bytes += size;
+        if (name < folder.name)
+          folder.name = name;
+      }
+      parent = key;
+    }
+  }
+  const { kept, cut } = wholeLevels([...byKey.values()], LIMITS.joinFoldersMax);
+  const pathOf = new Map;
+  return kept.sort(byPath).map((folder) => {
+    const key = folder.keys.join("/");
+    const path = folder.parent ? `${pathOf.get(folder.parent)}/${folder.name}` : folder.name;
+    pathOf.set(key, path);
+    const listed = { path, name: folder.name, files: folder.files, bytes: folder.bytes };
+    if (cut.has(key))
+      listed.more = true;
+    return listed;
+  });
+}
+function wholeLevels(folders, max) {
+  const byDepth = new Map;
+  for (const folder of folders) {
+    const level = byDepth.get(folder.keys.length);
+    if (level)
+      level.push(folder);
+    else
+      byDepth.set(folder.keys.length, [folder]);
+  }
+  const kept = (byDepth.get(1) ?? []).sort(byPath).slice(0, max);
+  for (let depth = 2;byDepth.has(depth); depth++) {
+    const level = byDepth.get(depth);
+    if (kept.length + level.length > max)
+      return { kept, cut: new Set(level.map((f) => f.parent)) };
+    kept.push(...level);
+  }
+  return { kept, cut: new Set };
+}
+function byPath(a, b) {
+  const shared = Math.min(a.keys.length, b.keys.length);
+  for (let i = 0;i < shared; i++)
+    if (a.keys[i] !== b.keys[i])
+      return a.keys[i] < b.keys[i] ? -1 : 1;
+  return a.keys.length - b.keys.length;
 }
 
 // ../packages/access/src/index.ts
@@ -12848,6 +12969,9 @@ var MIGRATIONS = [
   (sql) => {
     addColumn(sql, "people", "color", "TEXT");
     addColumn(sql, "devices", "build", "TEXT");
+  },
+  (sql) => {
+    addColumn(sql, "invites", "used_by", "TEXT");
   }
 ];
 function addColumn(sql, table, column, type) {
@@ -12950,6 +13074,7 @@ class Meter {
 
 // src/core/vault.ts
 var JOIN_FOLDERS_MS = 60000;
+var UTF8 = new TextEncoder;
 var OXIDIAN_CODE_FILES = ["main.js", "manifest.json", "styles.css"];
 var VERSION_KEEP_MS = 30 * 86400000;
 var CHUNK_GRACE_MS = 86400000;
@@ -13218,6 +13343,9 @@ class VaultCore {
   claim(code, personName, deviceName, publicKey, vault, recoveryHash, phone) {
     if (vault)
       this.rememberVault(vault);
+    const again = this.people.claimedBefore(code, publicKey, recoveryHash, phone === true);
+    if (again)
+      return again;
     const joined = this.sql.tx(() => {
       const j = this.people.claim(code, personName, deviceName, publicKey, recoveryHash, phone === true);
       this.sharing.addPerson(j.personId);
@@ -13254,12 +13382,37 @@ class VaultCore {
     const reader = this.people.authorize(p);
     const heads = [];
     for (const fileId of fileIds) {
-      const row = getFile(this.sql, fileId);
-      if (!row || row.deleted || row.kind !== "note" || this.sharing.level(reader, row) === "hidden")
-        continue;
-      heads.push({ fileId, version: row.version, head: frontmatterBlock(this.segments.text(fileId)) });
+      const seen = this.visibleNote(reader, fileId);
+      if (seen)
+        heads.push({ fileId, version: seen.row.version, head: frontmatterBlock(this.segments.text(fileId)) });
     }
     return heads;
+  }
+  noteTexts(p, fileIds) {
+    const reader = this.people.authorize(p);
+    const answer = { notes: [], missing: [], large: [], later: [] };
+    const ids = [...new Set(fileIds)];
+    let bytes = 0;
+    for (const [i, fileId] of ids.entries()) {
+      const seen = this.visibleNote(reader, fileId);
+      if (!seen) {
+        answer.missing.push(fileId);
+        continue;
+      }
+      const text = this.segments.textUpTo(fileId, LIMITS.noteTextsNoteMax);
+      const utf8 = text === null ? null : UTF8.encode(text);
+      if (!utf8 || utf8.length > LIMITS.noteTextsNoteMax) {
+        answer.large.push(fileId);
+        continue;
+      }
+      if (bytes + utf8.length > LIMITS.noteTextsBytes) {
+        answer.later = ids.slice(i);
+        break;
+      }
+      bytes += utf8.length;
+      answer.notes.push({ fileId, version: seen.row.version, utf8: toBase64(utf8) });
+    }
+    return answer;
   }
   sharingTree(p) {
     const reader = this.people.authorize(p);
@@ -13616,7 +13769,7 @@ class VaultCore {
       return null;
     return { chunks: chunksOf(this.sql, row.file_id, row.content_version ?? row.version), size: row.size };
   }
-  joinFolders(code) {
+  joinFolders(code, nested) {
     const info = this.peekInvite(code);
     const maker = info ? this.people.inviteMaker(code) : null;
     const makerReader = maker ? this.people.readerFor(maker) : null;
@@ -13628,12 +13781,14 @@ class VaultCore {
     for (const [key, kept] of this.joinFoldersKept)
       if (kept.until <= now)
         this.joinFoldersKept.delete(key);
-    const kept = this.joinFoldersKept.get(code);
+    const tree = nested === true;
+    const keptKey = `${tree ? "tree" : "top"} ${code}`;
+    const kept = this.joinFoldersKept.get(keptKey);
     if (kept)
       return kept.answer;
     const seen = info.kind === "person" ? this.sharing.newcomerLevels().filter((x) => x.level !== "hidden" && !this.sharing.newFileHeld(x.row)).map((x) => x.row).filter((row) => this.sharing.level(makerReader, row) !== "hidden") : this.sql.all("SELECT * FROM files WHERE deleted = 0 AND (scope = 'vault' OR owner = ?)", makerReader.person).filter((row) => this.sharing.level(makerReader, row) !== "hidden");
-    const answer = { folders: topFolders(seen) };
-    this.joinFoldersKept.set(code, { answer, until: now + JOIN_FOLDERS_MS });
+    const answer = { folders: tree ? nestedFolders(seen) : topFolders(seen) };
+    this.joinFoldersKept.set(keptKey, { answer, until: now + JOIN_FOLDERS_MS });
     return answer;
   }
   joinFoldersKept = new Map;
@@ -14054,13 +14209,17 @@ class VaultCore {
     return this.sql.all("SELECT applied_mark AS m FROM devices WHERE device_id = ?", device)[0]?.m ?? 0;
   }
   readable(reader, fileId) {
+    const seen = this.visibleNote(reader, fileId);
+    if (!seen)
+      throw new SyncError("not-found");
+    return seen.level;
+  }
+  visibleNote(reader, fileId) {
     const row = getFile(this.sql, fileId);
-    if (!row || row.kind !== "note" || row.deleted)
-      throw new SyncError("not-found");
+    if (!row || row.deleted || row.kind !== "note")
+      return null;
     const level = this.sharing.level(reader, row);
-    if (level === "hidden")
-      throw new SyncError("not-found");
-    return level;
+    return level === "hidden" ? null : { row, level };
   }
   levelOf(conn, row) {
     const reader = this.people.readerFor(conn.principal.person);
@@ -14481,6 +14640,10 @@ async function route(request, platform) {
     const req = await body(NoteHeadsRequest);
     return json({ heads: await call("noteHeads", p, req.ids) });
   }
+  if (method === "POST" && rest === "notes/texts") {
+    const req = await body(NoteTextsRequest);
+    return json(await call("noteTexts", p, req.ids));
+  }
   if (method === "GET" && rest === "sharing/settings")
     return json({ settings: await call("pathSettings", p) });
   if (method === "POST" && rest === "sharing/settings") {
@@ -14659,7 +14822,8 @@ async function joinRoute(request, platform, vaultId, code, what) {
     const version = await vaultPluginVersion(platform, vaultId, code, ask);
     if (!version || olderVersion(version, JOIN_CHOICES_PLUGIN))
       return fail("plugin-too-old");
-    const reply = await vault.call("joinFolders", [code]);
+    const nested = new URL(request.url).searchParams.get("nested") === "1";
+    const reply = await vault.call("joinFolders", [code, nested]);
     if (!reply.ok && reply.code === "forbidden")
       return fail("forbidden");
     const folders = reply.ok ? reply.value : null;
@@ -14843,6 +15007,7 @@ var RPC_METHODS = [
   "setPathSetting",
   "sharingTree",
   "noteHeads",
+  "noteTexts",
   "subscribe",
   "subscription",
   "unsubscribe",
