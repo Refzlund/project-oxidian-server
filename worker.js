@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.33. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.34. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   liveBatchMs: 50,
@@ -1270,7 +1270,7 @@ var PROTOCOL_VERSION = 1;
 var OXIDIAN_PLUGIN_ID = "project-oxidian";
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.33";
+var SERVER_VERSION = "0.1.34";
 var JOIN_CHOICES_PLUGIN = "0.1.1";
 function olderVersion(a, b) {
   const x = a.split(".").map(Number);
@@ -3503,6 +3503,9 @@ var BUILT_IN_DEFAULTS = {
   timed: [{ kind: "before", minutes: 10 }],
   allDay: [{ kind: "dayAt", days: 0, at: ALL_DAY_REMINDER_TIME }]
 };
+// ../packages/calendar/src/deadline.ts
+var DONE_WORDS = new Set(["true", "yes", "done", "complete", "completed", "finished"]);
+
 // ../packages/calendar/src/event.ts
 var PROP = {
   start: "Start",
@@ -3517,7 +3520,9 @@ var PROP = {
   location: "Location",
   color: "Color",
   zone: "Time Zone",
-  ink: "Ink"
+  ink: "Ink",
+  deadline: "Deadline",
+  done: "Done"
 };
 function prop(properties, name) {
   if (name in properties)
