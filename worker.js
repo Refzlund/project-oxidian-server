@@ -1,10 +1,15 @@
-// Oxidian sync server 0.1.36. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.1.37. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   liveBatchMs: 50,
   awarenessMs: 50,
   markEveryMs: 30000,
   noteLogMs: 30000,
+  noteFirstLogMs: 2000,
+  offlinePollMs: 1e4,
+  transfersDesktop: 4,
+  transfersMobile: 2,
+  transferBytes: 32 * 1024 * 1024,
   chunkMin: 512 * 1024,
   chunkAvg: 2 * 1024 * 1024,
   chunkMax: 16 * 1024 * 1024,
@@ -15,6 +20,8 @@ var LIMITS = {
   sessionMs: 10 * 60000,
   clockSkewMs: 5 * 60000,
   holdMs: 30000,
+  noteHoldChoices: [30000, 5000, 0],
+  newFileHoldMs: 1000,
   loosenQuietMs: 30000,
   conflictsPerFileDay: 3,
   conflictsPerPass: 20,
@@ -1034,6 +1041,7 @@ var SessionRequest = object({
   build: optional(pipe(string(), maxLength(40)))
 });
 var ColorRequest = object({ color: pipe(string(), regex(/^#[0-9a-fA-F]{6}$/)) });
+var NoteHoldRequest = object({ ms: picklist(LIMITS.noteHoldChoices) });
 var MissingRequest = object({
   hashes: pipe(array(hash), maxLength(LIMITS.missingBatch))
 });
@@ -1048,14 +1056,22 @@ var CommitOpSchema = variant("op", [
     mtime: count,
     chunks: array(ChunkRefSchema)
   }),
-  object({ op: literal("note"), path, update: b64, mtime: count, segments: optional(pipe(array(b64), minLength(2), maxLength(200))) }),
+  object({
+    op: literal("note"),
+    path,
+    update: b64,
+    mtime: count,
+    segments: optional(pipe(array(b64), minLength(2), maxLength(200))),
+    madeEmpty: optional(boolean())
+  }),
   object({ op: literal("delete"), fileId: id, base: count }),
   object({ op: literal("rename"), fileId: id, to: path, base: count }),
   object({ op: literal("folder"), from: path, to: path })
 ]);
 var CommitRequest = object({
   ops: pipe(array(CommitOpSchema), minLength(1), maxLength(LIMITS.commitBatch)),
-  marker: optional(count)
+  marker: optional(count),
+  markAfter: optional(boolean())
 });
 var NoteUpdateRequest = object({ update: b64 });
 var LayoutRequest = object({
@@ -1142,8 +1158,8 @@ var WidgetRequest = object({ cmd: WidgetCommandSchema });
 var ReminderStatusRequest = object({ on: boolean(), plannedUntil: nullable(pipe(number(), integer(), minValue(0))) });
 var ClientMessage = variant("t", [
   object({ t: literal("hello"), v: number() }),
-  object({ t: literal("open"), file: id, sv: b64, svs: optional(record(segKey, b64)) }),
-  object({ t: literal("close"), file: id }),
+  object({ t: literal("open"), file: id, sv: b64, svs: optional(record(segKey, b64)), presence: optional(literal(true)) }),
+  object({ t: literal("close"), file: id, left: optional(boolean()) }),
   object({ t: literal("mark"), n: count }),
   object({ t: literal("subscribe"), sub: SubscriptionSchema }),
   object({ t: literal("unsubscribe"), id })
@@ -1302,13 +1318,85 @@ function vaultFolderName(name) {
   const cleaned = Array.from(tidy).slice(0, 80).join("").replace(/[. ]+$/, "");
   return !cleaned || /^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i.test(cleaned) ? "Vault" : cleaned;
 }
+// ../packages/protocol/src/awareness.ts
+var AWARENESS_FIELDS = { place: "place", draft: "draft", motion: "motion" };
+var IN_HAND_FIELDS = [AWARENESS_FIELDS.draft];
+
+class Reader {
+  bytes;
+  at = 0;
+  constructor(bytes) {
+    this.bytes = bytes;
+  }
+  uint() {
+    let n = 0;
+    let scale = 1;
+    for (;; ) {
+      if (this.at >= this.bytes.length)
+        throw new RangeError("awareness update ends early");
+      const b = this.bytes[this.at++];
+      n += (b & 127) * scale;
+      if (b < 128)
+        return n;
+      scale *= 128;
+      if (scale > 2 ** 53)
+        throw new RangeError("awareness number too long");
+    }
+  }
+  text() {
+    const length = this.uint();
+    if (this.at + length > this.bytes.length)
+      throw new RangeError("awareness update ends early");
+    const out = new TextDecoder("utf-8", { fatal: true }).decode(this.bytes.subarray(this.at, this.at + length));
+    this.at += length;
+    return out;
+  }
+}
+function uint(out, n) {
+  while (n > 127) {
+    out.push(128 | n % 128);
+    n = Math.floor(n / 128);
+  }
+  out.push(n);
+}
+function withoutFields(payload, fields) {
+  try {
+    const reader = new Reader(payload);
+    const out = [];
+    const count = reader.uint();
+    uint(out, count);
+    let changed = false;
+    for (let i = 0;i < count; i++) {
+      uint(out, reader.uint());
+      uint(out, reader.uint());
+      let json = reader.text();
+      const state = JSON.parse(json);
+      if (state && typeof state === "object" && !Array.isArray(state) && fields.some((f) => f in state)) {
+        const kept = Object.fromEntries(Object.entries(state).filter(([key]) => !fields.includes(key)));
+        json = JSON.stringify(kept);
+        changed = true;
+      }
+      const bytes = new TextEncoder().encode(json);
+      uint(out, bytes.length);
+      for (const b of bytes)
+        out.push(b);
+    }
+    if (reader.at !== payload.length)
+      return null;
+    return changed ? new Uint8Array(out) : payload;
+  } catch (e) {
+    if (e instanceof RangeError || e instanceof SyntaxError || e instanceof TypeError)
+      return null;
+    throw e;
+  }
+}
 
 // ../packages/protocol/src/index.ts
 var PROTOCOL_VERSION = 1;
 var OXIDIAN_PLUGIN_ID = "project-oxidian";
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.36";
+var SERVER_VERSION = "0.1.37";
 var JOIN_CHOICES_PLUGIN = "0.1.1";
 function olderVersion(a, b) {
   const x = a.split(".").map(Number);
@@ -19723,7 +19811,9 @@ function changeBetween(from, to) {
 var MAX_LINE_EDITS = 1000;
 function changesBetween(from, to, wholeLines = false) {
   const changes = lineChanges(from, to);
-  return wholeLines ? changes.map((c) => toWholeLines(from, c)) : changes;
+  if (!wholeLines)
+    return changes;
+  return changes.map((c) => wholeLines === true || wholeLines(c) ? toWholeLines(from, c) : c);
 }
 function toWholeLines(from, c) {
   const end = c.at + c.remove;
@@ -20735,9 +20825,17 @@ class Files {
     this.onLog?.(fileId);
   }
   hold = null;
-  holdNew(fileId, scope) {
-    if (this.hold && scope === "vault")
-      this.sql.run("UPDATE files SET wait_device = ?, wait_mark = ? WHERE file_id = ?", this.hold.device, this.hold.mark, fileId);
+  holdNew(fileId, scope, kind, owner) {
+    if (scope !== "vault")
+      return;
+    const from = this.hold;
+    const waits = kind === "blob" && !!from && (from.ahead || from.markAfter);
+    const chosen = this.sql.all("SELECT note_hold AS h FROM people WHERE person_id = ?", owner)[0]?.h;
+    const older = !!from && !from.markAfter;
+    const holdMs = kind === "empty-note" ? chosen ?? LIMITS.holdMs : !older && (kind === "note" || waits) ? LIMITS.newFileHoldMs : LIMITS.holdMs;
+    this.sql.run("UPDATE files SET hold_ms = ? WHERE file_id = ?", holdMs, fileId);
+    if (from && (from.ahead || waits))
+      this.sql.run("UPDATE files SET wait_device = ?, wait_mark = ? WHERE file_id = ?", from.device, from.mark, fileId);
   }
   apply(reader, op, notes, facts) {
     switch (op.op) {
@@ -20864,7 +20962,7 @@ class Files {
       if (facts)
         this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", facts.facts, fileId);
       this.recordVersion(fileId, version, op, reader.person);
-      this.holdNew(fileId, scope);
+      this.holdNew(fileId, scope, "blob", reader.person);
       this.sharing.recompute(fileId, reader.person, true);
       if (facts)
         this.sharing.setEmbeds(fileId, embedsOf(facts.facts), reader.person);
@@ -20904,7 +21002,7 @@ class Files {
     this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", facts.facts, fileId);
     this.log(fileId, "note", op.path);
     this.tellWitnesses(fileId, key, this.clashWitnesses(getFile(this.sql, fileId), key));
-    this.holdNew(fileId, scope);
+    this.holdNew(fileId, scope, facts.empty || op.madeEmpty ? "empty-note" : "note", reader.person);
     this.sharing.recompute(fileId, reader.person, true);
     this.sharing.setEmbeds(fileId, embedsOf(facts.facts), reader.person);
     return { ok: true, fileId, version: 1 };
@@ -20993,7 +21091,8 @@ class NoteHost {
     }
     this.store(fileId, update);
     this.remember(fileId, { doc, stored: 1, used: 0, cost: 0 });
-    return factsOf2(path, textOf(doc).toString(), true);
+    const text = textOf(doc).toString();
+    return { ...factsOf2(path, text, true), empty: !text.trim() };
   }
   text(fileId) {
     return textOf(this.load(fileId).doc).toString();
@@ -21152,9 +21251,13 @@ function factsOf2(path, text, fallback) {
 class NoteSegments {
   sql;
   notes;
-  constructor(sql, notes) {
+  now;
+  readersOf;
+  constructor(sql, notes, now = Date.now, readersOf = () => []) {
     this.sql = sql;
     this.notes = notes;
+    this.now = now;
+    this.readersOf = readersOf;
   }
   layout(fileId) {
     const row = this.sql.all("SELECT layout, keys FROM note_layouts WHERE file_id = ?", fileId)[0];
@@ -21267,8 +21370,10 @@ class NoteSegments {
     const layout = { layout: current.layout + 1, keys };
     this.sql.run(`INSERT INTO note_layouts (file_id, layout, keys, next) VALUES (?, ?, ?, ?)
 			 ON CONFLICT (file_id) DO UPDATE SET layout = excluded.layout, keys = excluded.keys, next = excluded.next`, fileId, layout.layout, JSON.stringify(keys), next);
+    const readers = JSON.stringify(this.readersOf(fileId));
     for (const k of current.keys.slice(at, at + count)) {
-      this.notes.remove(k);
+      this.notes.forget(k);
+      this.sql.run("INSERT OR REPLACE INTO retired_segments (seg_key, file_id, retired, readers) VALUES (?, ?, ?, ?)", k, fileId, this.now(), readers);
       this.sql.run("DELETE FROM seg_facts WHERE seg_key = ?", k);
     }
     return { layout, facts: keys.length === 1 && keys[0] === fileId ? factsOf2(path, this.notes.text(fileId), wasPrivate) : this.readFrom(fileId, path, at, wasPrivate) };
@@ -21280,6 +21385,22 @@ class NoteSegments {
     }
     const read = { chars: 0 };
     return { facts: this.readFrom(fileId, path, 0, false, read), chars: read.chars };
+  }
+  retiredState(key, stateVector, person) {
+    const row = this.sql.all("SELECT readers FROM retired_segments WHERE seg_key = ?", key)[0];
+    if (!row || !JSON.parse(row.readers).includes(person))
+      throw new SyncError("not-found");
+    try {
+      return this.notes.state(key, stateVector);
+    } finally {
+      this.notes.forget(key);
+    }
+  }
+  collectRetired(before) {
+    for (const { seg_key } of this.sql.all("SELECT seg_key FROM retired_segments WHERE retired < ?", before)) {
+      this.notes.remove(seg_key);
+      this.sql.run("DELETE FROM retired_segments WHERE seg_key = ?", seg_key);
+    }
   }
   forget(fileId) {
     for (const k of this.layout(fileId).keys)
@@ -22155,6 +22276,8 @@ class Sharing {
       return [];
     if (created)
       this.sql.run("UPDATE files SET created = ? WHERE file_id = ?", this.now(), fileId);
+    else if (editor !== null && editor === row.owner)
+      this.typed(row, editor);
     const tightened = [];
     for (const person of this.people.others(row.owner)) {
       const prev = this.row(fileId, person);
@@ -22165,9 +22288,9 @@ class Sharing {
           continue;
         }
         if (created)
-          this.write(fileId, person, "hidden", target === "hidden" ? null : target, target === "hidden" ? null : this.now() + LIMITS.holdMs, 0);
+          this.write(fileId, person, "hidden", target === "hidden" ? null : target, target === "hidden" ? null : this.now() + this.holdOf(row), 0);
         else if (target !== "hidden" && this.waiting(fileId)) {
-          this.write(fileId, person, "hidden", target, this.now() + LIMITS.holdMs, 0);
+          this.write(fileId, person, "hidden", target, this.now() + this.holdOf(row), 0);
         } else {
           this.write(fileId, person, target, null, null, 0);
           if (target !== "hidden") {
@@ -22188,7 +22311,7 @@ class Sharing {
         if (prev.pending || prev.held)
           this.write(fileId, person, prev.level, null, null, 0);
       } else if (prev.held) {} else if (editor === row.owner || editor === null) {
-        this.write(fileId, person, prev.level, target, this.now() + LIMITS.loosenQuietMs, 0);
+        this.write(fileId, person, prev.level, target, this.now() + (this.newFileHeld(row) ? this.holdOf(row) : LIMITS.loosenQuietMs), 0);
       } else if (prev.pending) {} else {
         this.write(fileId, person, prev.level, null, null, 1);
       }
@@ -22210,7 +22333,7 @@ class Sharing {
         continue;
       }
       const target = this.target(person, row, null);
-      const holdEnds = row.created + LIMITS.holdMs;
+      const holdEnds = row.created + this.holdOf(row);
       if (this.newFileHeld(row) && target !== "hidden")
         this.write(row.file_id, person, "hidden", target, Math.max(holdEnds, now + 1), 0);
       else
@@ -22266,10 +22389,33 @@ class Sharing {
   }
   marked(device, mark) {
     const now = this.now();
-    for (const { file_id } of this.sql.all("SELECT file_id FROM files WHERE wait_device = ? AND wait_mark <= ?", device, mark)) {
-      this.sql.run("UPDATE files SET wait_device = NULL, wait_mark = NULL, created = ? WHERE file_id = ?", now, file_id);
-      this.sql.run("UPDATE access SET loosen_at = ? WHERE file_id = ? AND pending IS NOT NULL AND loosen_at IS NULL", now + LIMITS.holdMs, file_id);
+    for (const row of this.sql.all("SELECT file_id, hold_ms FROM files WHERE wait_device = ? AND wait_mark <= ?", device, mark)) {
+      this.sql.run("UPDATE files SET wait_device = NULL, wait_mark = NULL, created = ? WHERE file_id = ?", now, row.file_id);
+      this.sql.run("UPDATE access SET loosen_at = ? WHERE file_id = ? AND pending IS NOT NULL AND loosen_at IS NULL", now + this.holdOf(row), row.file_id);
     }
+  }
+  closed(fileId, person) {
+    const row = getFile(this.sql, fileId);
+    if (!row || row.deleted || row.owner !== person || row.wait_device || !this.newFileHeld(row))
+      return false;
+    const waiting = this.sql.all("SELECT COUNT(*) AS n FROM access WHERE file_id = ? AND pending IS NOT NULL", fileId)[0].n;
+    if (!waiting)
+      return false;
+    const now = this.now();
+    this.sql.run("UPDATE files SET created = ? WHERE file_id = ?", now - this.holdOf(row), fileId);
+    this.sql.run("UPDATE access SET loosen_at = ? WHERE file_id = ? AND pending IS NOT NULL", now, fileId);
+    return true;
+  }
+  typed(row, person) {
+    if (row.owner !== person || row.scope !== "vault" || row.wait_device || !this.newFileHeld(row))
+      return;
+    const now = this.now();
+    const ends = now + this.holdOf(row);
+    this.sql.run("UPDATE files SET created = ? WHERE file_id = ?", now, row.file_id);
+    this.sql.run("UPDATE access SET loosen_at = ? WHERE file_id = ? AND pending IS NOT NULL AND loosen_at IS NOT NULL AND loosen_at < ?", ends, row.file_id, ends);
+  }
+  holdOf(row) {
+    return row.hold_ms ?? LIMITS.holdMs;
   }
   heldFiles(owner) {
     const rows = this.sql.all(`SELECT f.*, d.name AS device_name,
@@ -22287,7 +22433,7 @@ class Sharing {
     }));
   }
   newFileHeld(row) {
-    return row.created + LIMITS.holdMs > this.now() || !!row.wait_device;
+    return row.created + this.holdOf(row) > this.now() || !!row.wait_device;
   }
   heldBack(fileId) {
     return this.sql.all("SELECT COUNT(*) AS n FROM access WHERE file_id = ? AND held = 1", fileId)[0].n > 0;
@@ -22592,7 +22738,15 @@ var MIGRATIONS = [
 	DELETE FROM sub_removed WHERE device_id IN (SELECT device_id FROM devices WHERE kind = 'widget');
 	DELETE FROM subscriptions WHERE device_id IN (SELECT device_id FROM devices WHERE kind = 'widget');
 	UPDATE devices SET wake_due = 0 WHERE kind = 'widget' AND revoked = 0 AND push_token IS NOT NULL
-	`
+	`,
+  `
+	CREATE TABLE IF NOT EXISTS retired_segments (seg_key TEXT PRIMARY KEY, file_id TEXT NOT NULL, retired INTEGER NOT NULL, readers TEXT NOT NULL);
+	CREATE INDEX IF NOT EXISTS retired_segments_at ON retired_segments (retired)
+	`,
+  (sql) => {
+    addColumn(sql, "files", "hold_ms", "INTEGER");
+    addColumn(sql, "people", "note_hold", "INTEGER");
+  }
 ];
 function addColumn(sql, table, column, type) {
   const has = sql.all(`PRAGMA table_info(${table})`).some((c) => c.name === column);
@@ -22754,7 +22908,7 @@ class VaultCore {
     this.people = new People(sql, now);
     this.files = new Files(sql, this.configDir, now);
     this.notes = new NoteHost(sql);
-    this.segments = new NoteSegments(sql, this.notes);
+    this.segments = new NoteSegments(sql, this.notes, now, (fileId) => this.readersNow(fileId));
     this.history = new NoteHistory(sql, now);
     this.sharing = new Sharing(sql, this.files, this.people, this.configDir, now);
     this.files.sharing = this.sharing;
@@ -22905,6 +23059,7 @@ class VaultCore {
       this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('gc_at', ?)", String(this.now() + GC_EVERY_MS));
     this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('gc_retry_at', ?)", String(this.now() + GC_RETRY_MS));
     this.history.collect(VERSION_KEEP_MS);
+    this.segments.collectRetired(this.now() - VERSION_KEEP_MS);
     return this.files.collect(VERSION_KEEP_MS, CHUNK_GRACE_MS);
   }
   chunksDeleted(hashes) {
@@ -23126,6 +23281,16 @@ class VaultCore {
   }
   setColor(p, color) {
     this.people.setColor(this.people.authorize(p).person, color);
+  }
+  noteHold(p) {
+    const person = this.people.authorize(p).person;
+    return this.sql.all("SELECT note_hold AS h FROM people WHERE person_id = ?", person)[0]?.h ?? LIMITS.holdMs;
+  }
+  setNoteHold(p, ms) {
+    const person = this.people.authorize(p).person;
+    if (!LIMITS.noteHoldChoices.includes(ms))
+      throw new SyncError("bad-request");
+    this.sql.run("UPDATE people SET note_hold = ? WHERE person_id = ?", ms, person);
   }
   fileBuilds(p, fileId, min, companion) {
     const reader = this.people.authorize(p);
@@ -23535,9 +23700,9 @@ class VaultCore {
   canReadChunk(p, hash) {
     return this.files.canReadChunk(this.people.authorize(p), hash);
   }
-  commit(p, ops, facts = [], marker = 0) {
+  commit(p, ops, facts = [], marker = null, markAfter = false, fromDevice = false) {
     const reader = this.people.authorize(p);
-    const hold = marker > this.appliedMark(p.device) ? { device: p.device, mark: marker } : null;
+    const hold = marker === null && !fromDevice ? null : { device: p.device, mark: marker ?? 0, ahead: marker !== null && marker > this.appliedMark(p.device), markAfter };
     const deleting = new Map;
     for (const op of ops) {
       if (op.op !== "delete")
@@ -23583,6 +23748,21 @@ class VaultCore {
   noteUpdate(p, key, update) {
     const reader = this.people.authorize(p);
     this.applyNoteUpdate(reader, key, fromBase64(update), null, `${p.device}:sync`);
+  }
+  noteRetired(p, key, sv) {
+    const reader = this.people.authorize(p);
+    this.readable(reader, fileOfKey(key));
+    const state = this.segments.retiredState(key, fromBase64(sv), reader.person);
+    return { update: toBase64(state.update), sv: toBase64(state.sv) };
+  }
+  readersNow(fileId) {
+    const row = getFile(this.sql, fileId);
+    if (!row)
+      return [];
+    return this.sharing.readers(row).filter((person) => {
+      const reader = this.people.readerFor(person);
+      return !!reader && this.sharing.level(reader, row) !== "hidden";
+    });
   }
   noteLayout(p, fileId) {
     this.readable(this.people.authorize(p), fileId);
@@ -23701,6 +23881,10 @@ class VaultCore {
     if (msg.t === "close") {
       conn.open.delete(msg.file);
       conn.save();
+      const person = conn.principal.person;
+      const openElsewhere = [...this.options.conns()].some((c) => c !== conn && c.principal.person === person && c.open.has(msg.file));
+      if (msg.left === true && !openElsewhere && this.sharing.closed(msg.file, person))
+        this.tick();
       return;
     }
     if (msg.t === "mark") {
@@ -23714,6 +23898,16 @@ class VaultCore {
     }
     if (msg.t === "unsubscribe") {
       this.subs.unregister(conn.principal.device, msg.id);
+      return;
+    }
+    if (msg.presence) {
+      const seen = this.visibleFile(reader, msg.file);
+      if (!seen)
+        throw new SyncError("not-found");
+      conn.open.add(msg.file);
+      conn.save();
+      const answer = { t: "opened", file: msg.file, update: "", sv: "", level: seen.level === "edit" ? "edit" : "read", layout: 0, keys: [msg.file], presence: true };
+      conn.send(JSON.stringify(answer));
       return;
     }
     const level = this.readable(reader, msg.file);
@@ -23763,9 +23957,14 @@ class VaultCore {
       }
       return;
     }
-    this.readable(reader, fileId);
+    const seen = this.visibleFile(reader, fileId);
+    if (!seen)
+      throw new SyncError("not-found");
+    const payload = seen.level === "edit" ? frame.payload : withoutFields(frame.payload, IN_HAND_FIELDS);
+    if (!payload)
+      return;
     const row = getFile(this.sql, fileId);
-    const out = encodeFrame(frame);
+    const out = encodeFrame(payload === frame.payload ? frame : { ...frame, payload });
     for (const other of this.fullConns()) {
       if (other === conn || !other.open.has(fileId))
         continue;
@@ -23827,6 +24026,7 @@ class VaultCore {
         }
         if (facts)
           this.noteFactsChanged(reader.person, row, facts);
+        this.sharing.typed(row, reader.person);
         for (const [key] of changed) {
           const near = this.segments.splitIfNear(key, row.path, false);
           if (near) {
@@ -23864,8 +24064,10 @@ class VaultCore {
       this.announceHead();
   }
   logNote(fileId, path) {
-    const wait = this.options.noteLogMs ?? LIMITS.noteLogMs;
+    const gather = this.options.noteLogMs ?? LIMITS.noteLogMs;
     const last = this.sql.all("SELECT at FROM log WHERE file_id = ? AND action = 'note' AND person IS NULL ORDER BY seq DESC LIMIT 1", fileId)[0]?.at;
+    const made = this.sql.all("SELECT created FROM files WHERE file_id = ?", fileId)[0]?.created;
+    const wait = last !== undefined && made !== undefined && last <= made ? Math.min(gather, LIMITS.noteFirstLogMs) : gather;
     if (wait <= 0 || last === undefined || this.now() - last >= wait) {
       this.files.log(fileId, "note", path);
       if (this.sql.all("SELECT log_due AS d FROM files WHERE file_id = ?", fileId)[0]?.d != null)
@@ -23909,6 +24111,13 @@ class VaultCore {
   visibleNote(reader, fileId) {
     const row = getFile(this.sql, fileId);
     if (!row || row.deleted || row.kind !== "note")
+      return null;
+    const level = this.sharing.level(reader, row);
+    return level === "hidden" ? null : { row, level };
+  }
+  visibleFile(reader, fileId) {
+    const row = getFile(this.sql, fileId);
+    if (!row || row.deleted)
       return null;
     const level = this.sharing.level(reader, row);
     return level === "hidden" ? null : { row, level };
@@ -24289,6 +24498,13 @@ async function route(request, platform) {
   }
   if (method === "GET" && rest === "people")
     return json(await call("listPeople", p));
+  if (method === "GET" && rest === "people/note-hold")
+    return json({ ms: await call("noteHold", p) });
+  if (method === "POST" && rest === "people/note-hold") {
+    const req = await body(NoteHoldRequest);
+    await call("setNoteHold", p, req.ms);
+    return json({ ok: true });
+  }
   if (method === "POST" && rest === "people/color") {
     const req = await body(ColorRequest);
     await call("setColor", p, req.color);
@@ -24325,7 +24541,7 @@ async function route(request, platform) {
       if (op.op === "put" && await contentHash(op.chunks) !== op.hash)
         return fail("bad-hash");
     const facts = await Promise.all(req.ops.map((op) => wholeFileFacts(platform, vaultId, op)));
-    return json({ results: await call("commit", p, req.ops, facts, req.marker ?? 0) });
+    return json({ results: await call("commit", p, req.ops, facts, req.marker ?? null, req.markAfter === true, true) });
   }
   if (method === "GET" && rest === "changes") {
     const since = Number(url.searchParams.get("since") ?? 0);
@@ -24464,6 +24680,9 @@ async function route(request, platform) {
     const req = await body(LayoutRequest);
     return json(await call("proposeLayout", p, layout[1], req.base, req.replace, req.svs, req.segments));
   }
+  const retired = /^notes\/([A-Za-z0-9_-]+(?:~\d{1,9})?)\/retired$/.exec(rest);
+  if (retired && method === "GET")
+    return json(await call("noteRetired", p, retired[1], url.searchParams.get("sv") ?? ""));
   const note = /^notes\/([A-Za-z0-9_-]+(?:~\d{1,9})?)$/.exec(rest);
   if (note && method === "GET")
     return json(await call("noteState", p, note[1], url.searchParams.get("sv") ?? ""));
@@ -24727,6 +24946,8 @@ var RPC_METHODS = [
   "requireAdmin",
   "listPeople",
   "setColor",
+  "noteHold",
+  "setNoteHold",
   "fileBuilds",
   "revokeDevice",
   "removePerson",
@@ -24741,6 +24962,7 @@ var RPC_METHODS = [
   "noteState",
   "noteUpdate",
   "noteLayout",
+  "noteRetired",
   "proposeLayout",
   "rules",
   "setRules",
