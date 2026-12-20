@@ -1,4 +1,4 @@
-// Oxidian sync server 0.2.0. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.3.0. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   liveBatchMs: 50,
@@ -32,7 +32,7 @@ var LIMITS = {
   segmentSplitAt: 512 * 1024,
   segmentHardCap: 1024 * 1024,
   noteLiveMax: 16 * 1024 * 1024,
-  noteTextsBatch: 100,
+  noteTextsBatch: 500,
   noteTextsBytes: 4 * 1024 * 1024,
   noteTextsNoteMax: 2 * 1024 * 1024,
   noteMemoryBudget: 32 * 1024 * 1024,
@@ -44,6 +44,10 @@ var LIMITS = {
   demandDays: 7,
   demandDaysMax: 90,
   joinFoldersMax: 500,
+  joinChoicesMax: 5000,
+  joinFilesMax: 20000,
+  chunkBundleMax: 32,
+  chunkBundleBytes: 16 * 1024 * 1024,
   deleteBrakeShare: 0.5,
   deleteBrakeMin: 20
 };
@@ -1047,6 +1051,9 @@ var NoteHoldRequest = object({ ms: picklist(LIMITS.noteHoldChoices) });
 var MissingRequest = object({
   hashes: pipe(array(hash), maxLength(LIMITS.missingBatch))
 });
+var ChunkBundleRequest = object({
+  hashes: pipe(array(hash), minLength(1), maxLength(LIMITS.chunkBundleMax))
+});
 var CommitOpSchema = variant("op", [
   object({
     op: literal("put"),
@@ -1290,6 +1297,16 @@ async function hmac(key, message) {
 var relaySignature = (key, body) => hmac(key, body);
 // ../packages/protocol/src/join.ts
 var JOIN_FILE = ".oxidian/join.json";
+var NETWORK_STALE_MS = 6 * 60 * 60 * 1000;
+var MOBILE_MB = 1e6;
+var MOBILE_DATA_DEFAULTS = {
+  v: 1,
+  changedAt: 0,
+  home: { maxFileBytes: 25 * MOBILE_MB, bytesPerHour: 200 * MOBILE_MB, waitAboveFiles: 100 },
+  roaming: { maxFileBytes: "never", bytesPerHour: 0, waitAboveFiles: 0 }
+};
+var MOBILE_SIZE_STOPS = ["never", ...[1, 5, 10, 25, 50, 100, 250].map((mb) => mb * MOBILE_MB), "always"];
+var MOBILE_HOUR_STOPS = [...[0, 50, 100, 200, 500, 1000].map((mb) => mb * MOBILE_MB), "unlimited"];
 var VAULT = /^[A-Za-z0-9-][A-Za-z0-9_-]{0,63}$/;
 var CODE = /^[A-Za-z0-9_-]{8,64}$/;
 var cleanServer = (server) => {
@@ -1398,7 +1415,7 @@ var PROTOCOL_VERSION = 1;
 var OXIDIAN_PLUGIN_ID = "project-oxidian";
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.2.0";
+var SERVER_VERSION = "0.3.0";
 var JOIN_CHOICES_PLUGIN = "0.1.1";
 function olderVersion(a, b) {
   const x = a.split(".").map(Number);
@@ -9067,6 +9084,104 @@ async function stepUpPassed(publicKey, vault, device, kind, stepUp, now) {
     return false;
   const key = await crypto.subtle.importKey("spki", fromBase64(publicKey), ECDSA_P256, false, ["verify"]);
   return crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, signature, stepUpChallenge(vault, device, kind, stepUp.at));
+}
+
+// src/http/bundle.ts
+var FRAME_HEAD = 32 + 1 + 8;
+var BUNDLE_READS = 4;
+function bundlePlan(sizes, maxBytes) {
+  let total = 0;
+  let full = false;
+  return sizes.map((size) => {
+    if (size === null || full)
+      return null;
+    if (total + size > maxBytes) {
+      full = true;
+      return null;
+    }
+    total += size;
+    return size;
+  });
+}
+function frameHead(hash, size) {
+  const head = new Uint8Array(FRAME_HEAD);
+  for (let i = 0;i < 32; i++)
+    head[i] = parseInt(hash.slice(i * 2, i * 2 + 2), 16);
+  head[32] = size === null ? 0 : 1;
+  new DataView(head.buffer).setBigUint64(33, BigInt(size ?? 0));
+  return head;
+}
+function bundleResponse(read, hashes, plan) {
+  const { readable, writable } = new TransformStream;
+  writeFrames(writable.getWriter(), read, hashes, plan);
+  return new Response(readable, { headers: { "content-type": "application/octet-stream", "cache-control": "no-store" } });
+}
+async function writeFrames(writer, read, hashes, plan) {
+  const open = new Map;
+  let next = 0;
+  const fill = () => {
+    for (;open.size < BUNDLE_READS && next < plan.length; next++) {
+      if (plan[next] === null)
+        continue;
+      open.set(next, read(hashes[next]).then((blob) => ({ ok: true, blob }), (error) => ({ ok: false, error })));
+    }
+  };
+  let current = null;
+  try {
+    for (const [i, hash] of hashes.entries()) {
+      fill();
+      const size = plan[i];
+      const outcome = size === null ? null : await open.get(i);
+      open.delete(i);
+      if (outcome && !outcome.ok)
+        throw outcome.error;
+      current = outcome?.blob ?? null;
+      if (size !== null && (!current || current.size !== size)) {
+        console.error("chunk bundle: the store does not match the vault", hash, size, current?.size ?? null);
+        await writer.write(frameHead(hash, null));
+      } else {
+        await writer.write(frameHead(hash, current ? size : null));
+        if (current)
+          await pipeBody(writer, current.body, size, hash);
+      }
+      if (current)
+        await cancel(current);
+      current = null;
+    }
+    await writer.close();
+  } catch (error) {
+    console.error("chunk bundle failed", error);
+    if (current)
+      await cancel(current);
+    for (const pending of open.values()) {
+      const outcome = await pending;
+      if (outcome.ok && outcome.blob)
+        await cancel(outcome.blob);
+    }
+    await writer.abort(error).catch((e) => console.error("chunk bundle: aborting the answer failed", e));
+  }
+}
+async function pipeBody(writer, body, size, hash) {
+  if (body instanceof Uint8Array) {
+    if (body.byteLength !== size)
+      throw new Error(`chunk ${hash}: ${body.byteLength} bytes, not ${size}`);
+    await writer.write(body);
+    return;
+  }
+  let sent = 0;
+  for await (const piece of body) {
+    sent += piece.byteLength;
+    if (sent > size)
+      throw new Error(`chunk ${hash}: more than ${size} bytes`);
+    await writer.write(piece);
+  }
+  if (sent !== size)
+    throw new Error(`chunk ${hash}: ${sent} bytes, not ${size}`);
+}
+async function cancel(blob) {
+  if (blob.body instanceof Uint8Array)
+    return;
+  await blob.body.cancel().catch((e) => console.error("chunk bundle: cancelling a read failed", e));
 }
 
 // src/http/claim.ts
@@ -22142,6 +22257,13 @@ function topFolders(files) {
   }
   return [...byKey.entries()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).slice(0, LIMITS.joinFoldersMax).map(([, folder]) => folder);
 }
+function joinFiles(files, max = LIMITS.joinFilesMax) {
+  const shown = files.map(({ path, size }) => ({ path, size, keys: path.toLowerCase().split("/") })).filter((f) => f.keys.every((part) => part !== "" && !part.startsWith("."))).sort((a, b) => byParts(a.keys, b.keys) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  const listing = { files: shown.slice(0, max).map(({ path, size }) => ({ path, size })) };
+  if (shown.length > max)
+    listing.filesTruncated = true;
+  return listing;
+}
 function nestedFolders(files) {
   const byKey = new Map;
   for (const { path, size } of files) {
@@ -22194,11 +22316,24 @@ function wholeLevels(folders, max) {
   return { kept, cut: new Set };
 }
 function byPath(a, b) {
-  const shared = Math.min(a.keys.length, b.keys.length);
+  return byParts(a.keys, b.keys);
+}
+function byParts(a, b) {
+  const shared = Math.min(a.length, b.length);
   for (let i = 0;i < shared; i++)
-    if (a.keys[i] !== b.keys[i])
-      return a.keys[i] < b.keys[i] ? -1 : 1;
-  return a.keys.length - b.keys.length;
+    if (a[i] !== b[i])
+      return a[i] < b[i] ? -1 : 1;
+  return a.length - b.length;
+}
+
+// src/core/chunk-bundle.ts
+function readableChunkSizes(files, sql, reader, hashes) {
+  const unique = [...new Set(hashes)];
+  if (!unique.length)
+    return [];
+  const held = new Map(sql.all(`SELECT hash, size FROM chunks WHERE hash IN (${unique.map(() => "?").join(",")})`, ...unique).map((r) => [r.hash, r.size]));
+  const sizes = new Map(unique.map((hash) => [hash, held.has(hash) && files.canReadChunk(reader, hash) ? held.get(hash) : null]));
+  return hashes.map((hash) => sizes.get(hash) ?? null);
 }
 
 // ../packages/access/src/index.ts
@@ -23796,7 +23931,7 @@ class VaultCore {
       return null;
     return { chunks: chunksOf(this.sql, row.file_id, row.content_version ?? row.version), size: row.size };
   }
-  joinFolders(code, nested) {
+  joinFolders(code, nested, withFiles) {
     const info = this.peekInvite(code);
     const maker = info ? this.people.inviteMaker(code) : null;
     const makerReader = maker ? this.people.readerFor(maker) : null;
@@ -23809,12 +23944,13 @@ class VaultCore {
       if (kept.until <= now)
         this.joinFoldersKept.delete(key);
     const tree = nested === true;
-    const keptKey = `${tree ? "tree" : "top"} ${code}`;
+    const listFiles = withFiles === true;
+    const keptKey = `${tree ? "tree" : "top"}${listFiles ? "+files" : ""} ${code}`;
     const kept = this.joinFoldersKept.get(keptKey);
     if (kept)
       return kept.answer;
     const seen = info.kind === "person" ? this.sharing.newcomerLevels().filter((x) => x.level !== "hidden" && !this.sharing.newFileHeld(x.row)).map((x) => x.row).filter((row) => this.sharing.level(makerReader, row) !== "hidden") : this.sql.all("SELECT * FROM files WHERE deleted = 0 AND (scope = 'vault' OR owner = ?)", makerReader.person).filter((row) => this.sharing.level(makerReader, row) !== "hidden");
-    const answer = { folders: tree ? nestedFolders(seen) : topFolders(seen) };
+    const answer = { folders: tree ? nestedFolders(seen) : topFolders(seen), ...listFiles ? joinFiles(seen) : {} };
     this.joinFoldersKept.set(keptKey, { answer, until: now + JOIN_FOLDERS_MS });
     return answer;
   }
@@ -23932,6 +24068,12 @@ class VaultCore {
   }
   presyncCanReadChunk(p, code, hash) {
     return this.files.canReadChunk(presyncReader(this.people, p, code), hash);
+  }
+  bundleChunks(p, hashes) {
+    return readableChunkSizes(this.files, this.sql, this.people.authorize(p), hashes);
+  }
+  presyncBundleChunks(p, code, hashes) {
+    return readableChunkSizes(this.files, this.sql, presyncReader(this.people, p, code), hashes);
   }
   noteState(p, key, sv) {
     const reader = this.people.authorize(p);
@@ -24867,11 +25009,19 @@ async function route(request, platform) {
     await call("setStepUpKey", p, publicKey);
     return json({ ok: true });
   }
-  const presync = /^presync\/([A-Za-z0-9_-]{1,64})\/(snapshot|notes\/texts|chunks\/([0-9a-f]{64}))$/.exec(rest);
+  if (method === "POST" && rest === "chunks/bundle") {
+    const req = await body(ChunkBundleRequest);
+    return chunkBundle(platform, vaultId, req.hashes, await call("bundleChunks", p, req.hashes));
+  }
+  const presync = /^presync\/([A-Za-z0-9_-]{1,64})\/(snapshot|notes\/texts|chunks\/bundle|chunks\/([0-9a-f]{64}))$/.exec(rest);
   if (presync) {
     const [, code, what, hash] = presync;
     if (method === "GET" && what === "snapshot")
       return json(await call("presyncSnapshot", p, code));
+    if (method === "POST" && what === "chunks/bundle") {
+      const req = await body(ChunkBundleRequest);
+      return chunkBundle(platform, vaultId, req.hashes, await call("presyncBundleChunks", p, code, req.hashes));
+    }
     if (method === "POST" && what === "notes/texts") {
       const req = await body(NoteTextsRequest);
       return json(await call("presyncNoteTexts", p, code, req.ids));
@@ -24918,6 +25068,10 @@ async function route(request, platform) {
     return json({ ok: true });
   }
   return fail("not-found");
+}
+function chunkBundle(platform, vaultId, hashes, sizes) {
+  const plan = bundlePlan(sizes, LIMITS.chunkBundleBytes);
+  return bundleResponse((hash) => platform.blobs.body(`${vaultId}/${hash}`), hashes, plan);
 }
 async function putChunk(request, platform, vaultId, hash, p, call) {
   const length = Number(request.headers.get("content-length") ?? NaN);
@@ -25010,8 +25164,10 @@ async function joinRoute(request, platform, vaultId, code, what) {
     const version = await vaultPluginVersion(platform, vaultId, code, ask);
     if (!version || olderVersion(version, JOIN_CHOICES_PLUGIN))
       return fail("plugin-too-old");
-    const nested = new URL(request.url).searchParams.get("nested") === "1";
-    const reply = await vault.call("joinFolders", [code, nested]);
+    const params = new URL(request.url).searchParams;
+    const nested = params.get("nested") === "1";
+    const withFiles = params.get("files") === "1";
+    const reply = await vault.call("joinFolders", [code, nested, withFiles]);
     if (!reply.ok && reply.code === "forbidden")
       return fail("forbidden");
     const folders = reply.ok ? reply.value : null;
@@ -25126,6 +25282,10 @@ function platform(env) {
       async get(key) {
         const obj = await env.CHUNKS.get(key);
         return obj ? new Uint8Array(await obj.arrayBuffer()) : null;
+      },
+      async body(key) {
+        const obj = await env.CHUNKS.get(key);
+        return obj ? { body: obj.body, size: obj.size } : null;
       }
     },
     vaults: {
@@ -25220,7 +25380,9 @@ var RPC_METHODS = [
   "setStepUpKey",
   "presyncSnapshot",
   "presyncNoteTexts",
-  "presyncCanReadChunk"
+  "presyncCanReadChunk",
+  "bundleChunks",
+  "presyncBundleChunks"
 ];
 var OPEN = new Set(["setup", "claim", "deviceKey", "removal", "peekInvite", "joinPluginFile", "joinFolders", "signedIn"]);
 var WIDGET = new Set([
@@ -25239,7 +25401,8 @@ var WIDGET = new Set([
   "setStepUpKey",
   "presyncSnapshot",
   "presyncNoteTexts",
-  "presyncCanReadChunk"
+  "presyncCanReadChunk",
+  "presyncBundleChunks"
 ]);
 var INTERNAL = new Set(["setBaseFacts"]);
 var CARRY_BASES = new Set(["subscribe", "subscription"]);
