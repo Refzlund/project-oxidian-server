@@ -1,4 +1,4 @@
-// Oxidian sync server 0.1.37. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.2.0. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   liveBatchMs: 50,
@@ -1031,8 +1031,10 @@ var InviteRequest = object({
   admin: optional(boolean()),
   folders: optional(pipe(array(pipe(string(), minLength(1), maxLength(500))), minLength(1), maxLength(20))),
   personId: optional(id),
-  vaultName: optional(pipe(string(), minLength(1), maxLength(120)))
+  vaultName: optional(pipe(string(), minLength(1), maxLength(120))),
+  stepUp: optional(object({ at: count, signature: pipe(string(), regex(/^[A-Za-z0-9_-]{1,128}$/)) }))
 });
+var StepUpKeyRequest = object({ publicKey: pipe(string(), regex(/^[A-Za-z0-9_-]{1,256}$/)) });
 var CancelInviteRequest = object({ code: pipe(string(), minLength(1), maxLength(64)) });
 var SessionRequest = object({
   deviceId: id,
@@ -1396,7 +1398,7 @@ var PROTOCOL_VERSION = 1;
 var OXIDIAN_PLUGIN_ID = "project-oxidian";
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.1.37";
+var SERVER_VERSION = "0.2.0";
 var JOIN_CHOICES_PLUGIN = "0.1.1";
 function olderVersion(a, b) {
   const x = a.split(".").map(Number);
@@ -9006,6 +9008,65 @@ async function verifyToken(secret, token, kind, vault, now = Date.now()) {
   } catch {
     return null;
   }
+}
+
+// src/http/step-up.ts
+var STEP_UP_WINDOW_MS = 2 * 60000;
+var P256_SPKI_HEAD = [
+  48,
+  89,
+  48,
+  19,
+  6,
+  7,
+  42,
+  134,
+  72,
+  206,
+  61,
+  2,
+  1,
+  6,
+  8,
+  42,
+  134,
+  72,
+  206,
+  61,
+  3,
+  1,
+  7,
+  3,
+  66,
+  0,
+  4
+];
+var P256_SPKI_LENGTH = P256_SPKI_HEAD.length + 64;
+var ECDSA_P256 = { name: "ECDSA", namedCurve: "P-256" };
+function stepUpChallenge(vault, device, kind, at) {
+  return utf8.encode(`oxidian/step-up/v1/${vault}/${device}/${kind}/${at}`);
+}
+async function stepUpPublicKey(text) {
+  const bytes = fromBase64(text);
+  if (bytes.length !== P256_SPKI_LENGTH || P256_SPKI_HEAD.some((b, i) => bytes[i] !== b))
+    return null;
+  try {
+    await crypto.subtle.importKey("spki", bytes, ECDSA_P256, false, ["verify"]);
+  } catch (e) {
+    if (e instanceof DOMException && e.name === "DataError")
+      return null;
+    throw e;
+  }
+  return toBase64Url(bytes);
+}
+async function stepUpPassed(publicKey, vault, device, kind, stepUp, now) {
+  if (!publicKey || Math.abs(now - stepUp.at) > STEP_UP_WINDOW_MS)
+    return false;
+  const signature = fromBase64(stepUp.signature);
+  if (signature.length !== 64)
+    return false;
+  const key = await crypto.subtle.importKey("spki", fromBase64(publicKey), ECDSA_P256, false, ["verify"]);
+  return crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, signature, stepUpChallenge(vault, device, kind, stepUp.at));
 }
 
 // src/http/claim.ts
@@ -21705,6 +21766,11 @@ class NoteHistory {
 var RECOVERY = "rh:";
 var ROLLBACK_FOLDERS = JSON.stringify(["Calendar"]);
 var INVITE_ID = "i";
+var NOTICE_COLUMNS = "id, kind, device_id, device_name, at, by_person, link";
+var PHONE_LINK_PLUGIN = "0.6.2";
+var PHONE_NOTICES = ["phone-link", "step-up-key"];
+var PHONE_NOTICE_KINDS = new Set(PHONE_NOTICES);
+var isPhoneNotice = (kind) => PHONE_NOTICE_KINDS.has(kind);
 
 class People {
   sql;
@@ -21781,6 +21847,12 @@ class People {
   inviteMaker(code) {
     return this.sql.all("SELECT created_by FROM invites WHERE code = ?", code)[0]?.created_by ?? null;
   }
+  deviceCodePerson(code) {
+    const r = this.sql.all("SELECT person_id, created_by, expires, used FROM invites WHERE code = ? AND kind = 'device'", code)[0];
+    if (!r || r.used || r.expires < this.now() || this.person(r.created_by)?.removed)
+      return null;
+    return r.person_id;
+  }
   seen(deviceId, build) {
     const now = this.now();
     this.sql.run("UPDATE devices SET last_seen = ? WHERE device_id = ? AND (last_seen IS NULL OR last_seen < ?)", now, deviceId, now - 60000);
@@ -21823,19 +21895,29 @@ class People {
   }
   notices(personId, deviceId) {
     const seen = this.sql.all("SELECT notice_seen AS n FROM devices WHERE device_id = ?", deviceId)[0]?.n ?? 0;
-    return this.sql.all("SELECT id, kind, device_id, device_name, at, by_person FROM notices WHERE person_id = ? AND id > ? AND device_id != ? ORDER BY id LIMIT 50", personId, seen, deviceId).map((r) => this.notice(r));
+    return this.sql.all(`SELECT ${NOTICE_COLUMNS} FROM notices WHERE person_id = ? AND id > ? AND device_id != ?
+				 AND (kind NOT IN (${PHONE_NOTICES.map(() => "?").join(", ")}) OR ? = 1) ORDER BY id LIMIT 50`, personId, seen, deviceId, ...PHONE_NOTICES, this.showsPhoneNotices(deviceId) ? 1 : 0).map((r) => this.notice(r));
+  }
+  showsPhoneNotices(deviceId) {
+    return buildAtLeast(this.device(deviceId)?.build, PHONE_LINK_PLUGIN);
   }
   notice(r) {
-    const n = { id: r.id, kind: r.kind === "device-joined" ? "device-joined" : "recovery-used", deviceId: r.device_id, deviceName: r.device_name, at: r.at };
+    const kind = r.kind === "device-joined" || r.kind === "phone-link" || r.kind === "step-up-key" ? r.kind : "recovery-used";
+    const n = { id: r.id, kind, deviceId: r.device_id, deviceName: r.device_name, at: r.at };
     if (r.by_person)
       n.by = this.person(r.by_person)?.name ?? "";
+    if (kind === "phone-link" && (r.link === "device" || r.link === "person"))
+      n.link = r.link;
     return n;
+  }
+  notePhone(personId, deviceId, notice) {
+    this.sql.run("INSERT INTO notices (person_id, kind, device_id, device_name, at, link) VALUES (?, ?, ?, ?, ?, ?)", personId, notice.kind, deviceId, this.device(deviceId)?.name ?? "", this.now(), notice.kind === "phone-link" ? notice.link : null);
   }
   seeNotices(deviceId, id) {
     this.sql.run("UPDATE devices SET notice_seen = MAX(notice_seen, ?) WHERE device_id = ?", id, deviceId);
   }
   lastNotice(personId) {
-    const r = this.sql.all("SELECT id, kind, device_id, device_name, at, by_person FROM notices WHERE person_id = ? ORDER BY id DESC LIMIT 1", personId)[0];
+    const r = this.sql.all(`SELECT ${NOTICE_COLUMNS} FROM notices WHERE person_id = ? ORDER BY id DESC LIMIT 1`, personId)[0];
     return r ? this.notice(r) : null;
   }
   cancelRecovery(reader) {
@@ -21905,6 +21987,21 @@ class People {
   }
   limited(deviceId) {
     return this.sql.all("SELECT kind FROM devices WHERE device_id = ?", deviceId)[0]?.kind === "widget";
+  }
+  stepUpKey(deviceId) {
+    return this.sql.all("SELECT step_up_key AS key FROM devices WHERE device_id = ?", deviceId)[0]?.key ?? null;
+  }
+  setStepUpKey(deviceId, publicKey) {
+    const had = this.stepUpKey(deviceId);
+    if (had === publicKey)
+      return false;
+    if (had !== null)
+      throw new SyncError("conflict");
+    this.sql.run("UPDATE devices SET step_up_key = ? WHERE device_id = ?", publicKey, deviceId);
+    return true;
+  }
+  spendStepUp(deviceId, at) {
+    this.sql.run("UPDATE devices SET step_up_at = ? WHERE device_id = ?", at, deviceId);
   }
   device(deviceId) {
     return this.sql.all("SELECT * FROM devices WHERE device_id = ?", deviceId)[0] ?? null;
@@ -21984,6 +22081,42 @@ class People {
     this.sql.run("INSERT INTO devices (device_id, person_id, name, public_key, created, notice_seen) VALUES (?, ?, ?, ?, ?, ?)", id, personId, name, publicKey, this.now(), seen);
     return id;
   }
+}
+
+// src/core/phone-links.ts
+function normalFolder(folder) {
+  return folder.replace(/^\/+|\/+$/g, "").toLowerCase();
+}
+function foldersCovered(own, asked) {
+  const plain = (folder) => folder === "" || folder.split("/").every((part) => part !== "" && part !== "." && part !== "..");
+  const mine = own.map(normalFolder).filter(plain);
+  return asked.map(normalFolder).every((folder) => plain(folder) && mine.some((root) => root === "" || folder === root || folder.startsWith(`${root}/`)));
+}
+function storedFolders(stored) {
+  const parsed = stored === null ? [] : JSON.parse(stored);
+  return Array.isArray(parsed) ? parsed.filter((f) => typeof f === "string") : [];
+}
+function checkPhoneInvite(kind, stepUp, lastAt, own, asked) {
+  if (typeof stepUp !== "number")
+    throw new SyncError("forbidden");
+  if (lastAt !== null && stepUp <= lastAt)
+    throw new SyncError("forbidden");
+  const folders = Array.isArray(asked) ? asked.filter((f) => typeof f === "string") : [];
+  if (kind === "widget" && !foldersCovered(own, folders))
+    throw new SyncError("forbidden");
+  return stepUp;
+}
+var QUIET_STEP_UP_KEY_MS = 10 * 60000;
+function lateStepUpKey(joined, now) {
+  return now - joined > QUIET_STEP_UP_KEY_MS;
+}
+function presyncReader(people, p, code) {
+  const reader = people.authorize(p);
+  if (!people.limited(p.device))
+    throw new SyncError("forbidden");
+  if (typeof code !== "string" || people.deviceCodePerson(code) !== reader.person)
+    throw new SyncError("invite-used");
+  return reader;
 }
 
 // src/core/join-folders.ts
@@ -22746,6 +22879,13 @@ var MIGRATIONS = [
   (sql) => {
     addColumn(sql, "files", "hold_ms", "INTEGER");
     addColumn(sql, "people", "note_hold", "INTEGER");
+  },
+  undefined,
+  undefined,
+  (sql) => {
+    addColumn(sql, "devices", "step_up_key", "TEXT");
+    addColumn(sql, "devices", "step_up_at", "INTEGER");
+    addColumn(sql, "notices", "link", "TEXT");
   }
 ];
 function addColumn(sql, table, column, type) {
@@ -22757,7 +22897,7 @@ function migrate(sql) {
   sql.run("CREATE TABLE IF NOT EXISTS _migrations (n INTEGER PRIMARY KEY)");
   const done = new Set(sql.all("SELECT n FROM _migrations").map((r) => r.n));
   MIGRATIONS.forEach((script, n) => {
-    if (done.has(n))
+    if (script === undefined || done.has(n))
       return;
     sql.tx(() => {
       if (typeof script === "function")
@@ -23206,7 +23346,9 @@ class VaultCore {
     return heads;
   }
   noteTexts(p, fileIds) {
-    const reader = this.people.authorize(p);
+    return this.noteTextsFor(this.people.authorize(p), fileIds);
+  }
+  noteTextsFor(reader, fileIds) {
     const answer = { notes: [], missing: [], large: [], later: [] };
     const ids = [...new Set(fileIds)];
     let bytes = 0;
@@ -23559,6 +23701,24 @@ class VaultCore {
     const personName = this.people.person(d.person_id)?.name ?? "";
     return { deviceId: d.device_id, personId: d.person_id, personName, name: d.name, kind, folders: kind === "widget" ? [] : null };
   }
+  stepUpKey(p) {
+    this.people.authorize(p);
+    return this.people.stepUpKey(p.device);
+  }
+  setStepUpKey(p, publicKey) {
+    const reader = this.people.authorize(p);
+    if (!this.people.limited(p.device))
+      throw new SyncError("forbidden");
+    const told = this.sql.tx(() => {
+      const stored = this.people.setStepUpKey(p.device, publicKey);
+      if (!stored || !lateStepUpKey(this.people.device(p.device).created, this.now()))
+        return false;
+      this.people.notePhone(reader.person, p.device, { kind: "step-up-key" });
+      return true;
+    });
+    if (told)
+      this.announceNotice(reader.person, p.device);
+  }
   unpair(p) {
     this.people.revokeDevice(this.people.authorize(p), p.device, p.device);
     this.subs.dropDevices({ device: p.device });
@@ -23587,8 +23747,36 @@ class VaultCore {
       throw new SyncError("forbidden");
     return this.sharing.previewNewcomer();
   }
-  invite(p, kind, admin, _folders, personId, vaultName) {
-    return this.people.invite(this.people.authorize(p), kind, admin, personId, vaultName);
+  invite(p, kind, admin, folders, personId, vaultName, stepUp) {
+    const reader = this.people.authorize(p);
+    const phone = this.people.limited(p.device);
+    const code = this.sql.tx(() => {
+      if (phone) {
+        const device = this.people.device(p.device);
+        this.people.spendStepUp(p.device, checkPhoneInvite(kind, stepUp, device.step_up_at, storedFolders(device.folders), folders));
+      }
+      const made = this.people.invite(reader, kind, admin, personId, vaultName);
+      if (phone && kind !== "widget")
+        this.people.notePhone(reader.person, p.device, { kind: "phone-link", link: kind });
+      return made;
+    });
+    if (phone && kind !== "widget")
+      this.announceNotice(reader.person, p.device);
+    return code;
+  }
+  announceNotice(personId, about) {
+    const notice = this.people.lastNotice(personId);
+    if (!notice)
+      return;
+    const msg = JSON.stringify({ t: "notice", notice });
+    for (const c of this.fullConns()) {
+      const device = c.principal.device;
+      if (c.principal.person !== personId || device === about)
+        continue;
+      if (isPhoneNotice(notice.kind) && !this.people.showsPhoneNotices(device))
+        continue;
+      c.send(msg);
+    }
   }
   openInvites(p) {
     return this.people.openInvites(this.people.authorize(p));
@@ -23735,6 +23923,15 @@ class VaultCore {
   }
   file(p, fileId) {
     return this.files.file(this.people.authorize(p), fileId);
+  }
+  presyncSnapshot(p, code) {
+    return this.files.snapshot(presyncReader(this.people, p, code));
+  }
+  presyncNoteTexts(p, code, fileIds) {
+    return this.noteTextsFor(presyncReader(this.people, p, code), fileIds);
+  }
+  presyncCanReadChunk(p, code, hash) {
+    return this.files.canReadChunk(presyncReader(this.people, p, code), hash);
   }
   noteState(p, key, sv) {
     const reader = this.people.authorize(p);
@@ -24467,7 +24664,9 @@ async function route(request, platform) {
   }
   if (method === "POST" && rest === "invites") {
     const req = await body(InviteRequest);
-    return json({ code: await call("invite", p, req.kind, req.admin, req.folders, req.personId, req.vaultName) });
+    const passed = !!req.stepUp && await stepUpPassed(await call("stepUpKey", p), vaultId, p.device, req.kind, req.stepUp, Date.now());
+    const stepUp = passed ? req.stepUp.at : false;
+    return json({ code: await call("invite", p, req.kind, req.admin, req.folders, req.personId, req.vaultName, stepUp) });
   }
   if (method === "GET" && rest === "invites")
     return json({ invites: await call("openInvites", p) });
@@ -24660,6 +24859,33 @@ async function route(request, platform) {
   }
   if (method === "GET" && rest === "reminder-status")
     return json(await call("reminderStatus", p));
+  if (method === "POST" && rest === "device/step-up-key") {
+    const req = await body(StepUpKeyRequest);
+    const publicKey = await stepUpPublicKey(req.publicKey);
+    if (!publicKey)
+      return fail("bad-request");
+    await call("setStepUpKey", p, publicKey);
+    return json({ ok: true });
+  }
+  const presync = /^presync\/([A-Za-z0-9_-]{1,64})\/(snapshot|notes\/texts|chunks\/([0-9a-f]{64}))$/.exec(rest);
+  if (presync) {
+    const [, code, what, hash] = presync;
+    if (method === "GET" && what === "snapshot")
+      return json(await call("presyncSnapshot", p, code));
+    if (method === "POST" && what === "notes/texts") {
+      const req = await body(NoteTextsRequest);
+      return json(await call("presyncNoteTexts", p, code, req.ids));
+    }
+    if (method === "GET" && hash) {
+      if (!await call("presyncCanReadChunk", p, code, hash))
+        return fail("not-found");
+      const data = await platform.blobs.get(`${vaultId}/${hash}`);
+      if (!data)
+        return fail("not-found");
+      return new Response(data, { headers: { "content-type": "application/octet-stream" } });
+    }
+    return fail("bad-request");
+  }
   if (method === "POST" && rest === "rules") {
     const req = await body(RulesRequest);
     await call("setRules", p, req.rules);
@@ -24989,7 +25215,12 @@ var RPC_METHODS = [
   "unpair",
   "reportReminders",
   "reminderStatus",
-  "setBaseFacts"
+  "setBaseFacts",
+  "stepUpKey",
+  "setStepUpKey",
+  "presyncSnapshot",
+  "presyncNoteTexts",
+  "presyncCanReadChunk"
 ];
 var OPEN = new Set(["setup", "claim", "deviceKey", "removal", "peekInvite", "joinPluginFile", "joinFolders", "signedIn"]);
 var WIDGET = new Set([
@@ -25001,7 +25232,14 @@ var WIDGET = new Set([
   "findNotes",
   "device",
   "unpair",
-  "reportReminders"
+  "reportReminders",
+  "invite",
+  "invitePreview",
+  "stepUpKey",
+  "setStepUpKey",
+  "presyncSnapshot",
+  "presyncNoteTexts",
+  "presyncCanReadChunk"
 ]);
 var INTERNAL = new Set(["setBaseFacts"]);
 var CARRY_BASES = new Set(["subscribe", "subscription"]);
