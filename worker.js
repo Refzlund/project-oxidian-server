@@ -1,4 +1,4 @@
-// Oxidian sync server 0.3.0. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.3.1. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   liveBatchMs: 50,
@@ -1415,7 +1415,7 @@ var PROTOCOL_VERSION = 1;
 var OXIDIAN_PLUGIN_ID = "project-oxidian";
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.3.0";
+var SERVER_VERSION = "0.3.1";
 var JOIN_CHOICES_PLUGIN = "0.1.1";
 function olderVersion(a, b) {
   const x = a.split(".").map(Number);
@@ -20507,7 +20507,7 @@ function propertyLines(name, value) {
 
 // ../packages/drawing/src/model.ts
 var drawingVersion = 1;
-var boxTypes = ["rectangle", "ellipse", "diamond", "frame", "text", "image", "icon", "chart", "plot", "embed", "pdf", "quote"];
+var boxTypes = ["rectangle", "ellipse", "diamond", "frame", "text", "image", "icon", "chart", "plot", "embed", "pdf", "quote", "piece"];
 var pathTypes = ["line", "arrow"];
 var elementTypes = [...boxTypes, ...pathTypes, "stroke", "comment"];
 var emptyDrawing = () => ({ version: drawingVersion, elements: [] });
@@ -20533,11 +20533,27 @@ function isElement(value) {
     return false;
   if (el.type === "comment" && !isCommentShape(el))
     return false;
+  if (el.type === "piece" && !isPieceShape(el))
+    return false;
   if (el.type === "line" || el.type === "arrow" || el.type === "stroke") {
     if (!Array.isArray(el.points) || el.points.some((p) => !Array.isArray(p) || p.some((n) => typeof n !== "number")))
       return false;
   }
   return true;
+}
+var isRect = (value) => Array.isArray(value) && value.length === 4 && value.every((n) => typeof n === "number" && Number.isFinite(n));
+function isPieceShape(el) {
+  const from = el.from;
+  if (typeof from !== "object" || from === null || !isRect(from.rect))
+    return false;
+  if (!Number.isInteger(from.page) || from.page < 1 || !Number.isInteger(from.map) || from.map < 0)
+    return false;
+  const [left, bottom, right, top] = from.rect;
+  if (right <= left || top <= bottom || !(el.w > 0) || !(el.h > 0))
+    return false;
+  if (typeof el.paper !== "string" || !/^#[0-9a-f]{6}$/i.test(el.paper))
+    return false;
+  return el.gaps === undefined || Array.isArray(el.gaps) && el.gaps.every(isRect);
 }
 function isCommentShape(el) {
   if (el.w !== 0 || el.h !== 0)
