@@ -1,4 +1,4 @@
-// Oxidian sync server 0.3.1. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.3.2. Built from Project Oxidian; don't edit by hand.
 // ../packages/protocol/src/limits.ts
 var LIMITS = {
   liveBatchMs: 50,
@@ -1415,7 +1415,7 @@ var PROTOCOL_VERSION = 1;
 var OXIDIAN_PLUGIN_ID = "project-oxidian";
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.3.1";
+var SERVER_VERSION = "0.3.2";
 var JOIN_CHOICES_PLUGIN = "0.1.1";
 function olderVersion(a, b) {
   const x = a.split(".").map(Number);
@@ -15706,6 +15706,23 @@ var readAndApplyDeleteSet = (decoder, transaction, store) => {
   }
   return null;
 };
+var equalDeleteSets = (ds1, ds2) => {
+  if (ds1.clients.size !== ds2.clients.size)
+    return false;
+  for (const [client, deleteItems1] of ds1.clients.entries()) {
+    const deleteItems2 = ds2.clients.get(client);
+    if (deleteItems2 === undefined || deleteItems1.length !== deleteItems2.length)
+      return false;
+    for (let i = 0;i < deleteItems1.length; i++) {
+      const di1 = deleteItems1[i];
+      const di2 = deleteItems2[i];
+      if (di1.clock !== di2.clock || di1.len !== di2.len) {
+        return false;
+      }
+    }
+  }
+  return true;
+};
 var generateNewClientId = uint32;
 
 class Doc extends ObservableV2 {
@@ -16445,6 +16462,7 @@ class Snapshot {
 }
 var createSnapshot = (ds, sm) => new Snapshot(ds, sm);
 var emptySnapshot = createSnapshot(createDeleteSet(), new Map);
+var snapshot = (doc) => createSnapshot(createDeleteSetFromStructStore(doc.store), getStateVector(doc.store));
 var isVisible = (item, snapshot) => snapshot === undefined ? !item.deleted : snapshot.sv.has(item.id.client) && (snapshot.sv.get(item.id.client) || 0) > item.id.clock && !isDeleted(snapshot.ds, item.id);
 var splitSnapshotAffectedStructs = (transaction, snapshot) => {
   const meta = setIfUndefined(transaction.meta, splitSnapshotAffectedStructs, create2);
@@ -16459,6 +16477,19 @@ var splitSnapshotAffectedStructs = (transaction, snapshot) => {
     meta.add(snapshot);
   }
 };
+var snapshotContainsUpdateV2 = (snapshot, update, YDecoder = UpdateDecoderV2) => {
+  const updateDecoder = new YDecoder(createDecoder(update));
+  const lazyDecoder = new LazyStructReader(updateDecoder, false);
+  for (let curr = lazyDecoder.curr;curr !== null; curr = lazyDecoder.next()) {
+    if ((snapshot.sv.get(curr.id.client) || 0) < curr.id.clock + curr.length) {
+      return false;
+    }
+  }
+  const mergedDS = mergeDeleteSets([snapshot.ds, readDeleteSet(updateDecoder)]);
+  return equalDeleteSets(snapshot.ds, mergedDS);
+};
+var snapshotContainsUpdate = (snapshot, update) => snapshotContainsUpdateV2(snapshot, update, UpdateDecoderV1);
+
 class StructStore {
   constructor() {
     this.clients = new Map;
@@ -21302,22 +21333,27 @@ class NoteHost {
   apply(fileId, update, path, wasPrivate, options = {}) {
     const entry = this.load(fileId);
     const textBefore = textOf(entry.doc).toString();
-    let changed = false;
-    const mark = () => changed = true;
-    entry.doc.on("update", mark);
+    let change = null;
+    const take = (made) => void (change = made);
+    entry.doc.on("update", take);
     try {
       applyUpdate(entry.doc, update, "remote");
     } catch {
       this.forget(fileId);
       throw new SyncError("bad-request");
     } finally {
-      entry.doc.off("update", mark);
+      entry.doc.off("update", take);
     }
-    if (!changed)
+    if (dropWaiting(entry.doc) && options.whole) {
+      if (change)
+        this.forget(fileId);
+      throw new SyncError("conflict");
+    }
+    if (!change)
       return null;
     try {
       options.check?.(textOf(entry.doc).toString());
-      if (this.store(fileId, update, true))
+      if (this.store(fileId, change, true))
         entry.stored++;
       if (entry.stored >= LIMITS.compactEvery)
         this.compact(fileId, entry);
@@ -21329,7 +21365,15 @@ class NoteHost {
     entry.cost = text.length * 2;
     this.evict();
     const textChanged = text !== textBefore;
-    return { facts: textChanged && options.facts !== false ? factsOf2(path, text, wasPrivate) : null, textChanged, before: textBefore, after: text };
+    return { facts: textChanged && options.facts !== false ? factsOf2(path, text, wasPrivate) : null, textChanged, before: textBefore, after: text, update: change };
+  }
+  has(key, update) {
+    const { doc } = this.load(key);
+    try {
+      return snapshotContainsUpdate(snapshot(doc), update);
+    } catch {
+      throw new SyncError("bad-request");
+    }
   }
   forget(fileId) {
     this.loaded.get(fileId)?.doc.destroy();
@@ -21410,6 +21454,7 @@ class NoteHost {
     return entry;
   }
   remember(fileId, entry) {
+    dropWaiting(entry.doc);
     entry.used = ++this.clock;
     entry.cost ||= textOf(entry.doc).length * 2;
     this.loaded.set(fileId, entry);
@@ -21433,6 +21478,12 @@ class NoteHost {
       this.forget(oldest);
     }
   }
+}
+function dropWaiting({ store }) {
+  const waited = store.pendingStructs !== null || store.pendingDs !== null;
+  store.pendingStructs = null;
+  store.pendingDs = null;
+  return waited;
 }
 function factsOf2(path, text, fallback) {
   const result = readFacts(path, text);
@@ -21485,20 +21536,25 @@ class NoteSegments {
     }
     return texts.join("");
   }
-  apply(key, update, path, wasPrivate) {
+  has(key, update) {
+    if (!this.layout(fileOfKey(key)).keys.includes(key))
+      throw new SyncError("old-epoch");
+    return this.notes.has(key, update);
+  }
+  apply(key, update, path, wasPrivate, whole) {
     const fileId = fileOfKey(key);
     const layout = this.layout(fileId);
     const at = layout.keys.indexOf(key);
     if (at < 0)
       throw new SyncError("old-epoch");
     if (layout.keys.length === 1 && key === fileId) {
-      const r = this.notes.apply(key, update, path, wasPrivate, { check: (t) => this.cap(t) });
-      return r && { facts: r.facts, before: r.before, after: r.after };
+      const r = this.notes.apply(key, update, path, wasPrivate, { whole, check: (t) => this.cap(t) });
+      return r && { facts: r.facts, before: r.before, after: r.after, update: r.update };
     }
-    const r = this.notes.apply(key, update, path, wasPrivate, { facts: false, check: (t) => this.cap(t) });
+    const r = this.notes.apply(key, update, path, wasPrivate, { facts: false, whole, check: (t) => this.cap(t) });
     if (!r)
       return null;
-    return { facts: r.textChanged ? this.readFrom(fileId, path, at, wasPrivate) : null, before: r.before, after: r.after };
+    return { facts: r.textChanged ? this.readFrom(fileId, path, at, wasPrivate) : null, before: r.before, after: r.after, update: r.update };
   }
   cap(text) {
     if (text.length > LIMITS.segmentHardCap)
@@ -24208,10 +24264,15 @@ class VaultCore {
       const code = e instanceof SyncError ? e.code : "bad-request";
       const frame = typeof data === "string" ? null : decodeFrame(data);
       const file = frame && frame.type !== FRAME.awareness ? fileOfKey(frame.file) : undefined;
+      if (file && code === "too-large")
+        this.tooLarge.set(conn, new Set(this.tooLarge.get(conn)).add(file));
+      if (file && code === "conflict" && this.tooLarge.get(conn)?.has(file))
+        return this.deliverSubs();
       conn.send(JSON.stringify({ t: "error", code, ...file ? { file } : {} }));
     }
     this.deliverSubs();
   }
+  tooLarge = new WeakMap;
   control(conn, reader, text) {
     const msg = parse(ClientMessage, safeJson(text));
     if (!msg)
@@ -24267,6 +24328,7 @@ class VaultCore {
     }
     const level = this.readable(reader, msg.file);
     const layout = this.segments.layout(msg.file);
+    this.tooLarge.get(conn)?.delete(msg.file);
     conn.open.add(msg.file);
     conn.save();
     const lvl = level === "edit" ? "edit" : "read";
@@ -24337,8 +24399,11 @@ class VaultCore {
     const level = this.sharing.level(reader, row);
     if (level === "hidden")
       throw new SyncError("not-found");
-    if (level !== "edit")
+    if (level !== "edit") {
+      if (parts.every(([key, update]) => this.segments.has(key, update)))
+        return;
       throw new SyncError("forbidden");
+    }
     let split = null;
     let logged = true;
     const changed = [];
@@ -24350,10 +24415,10 @@ class VaultCore {
         const post = new Map;
         let facts = null;
         for (const [key, update] of parts) {
-          const applied = this.segments.apply(key, update, row.path, false);
+          const applied = this.segments.apply(key, update, row.path, false, from !== null);
           if (!applied)
             continue;
-          changed.push([key, update]);
+          changed.push([key, applied.update]);
           if (!pre.has(key))
             pre.set(key, applied.before);
           post.set(key, applied.after);
@@ -24394,7 +24459,7 @@ class VaultCore {
         return true;
       });
     } catch (e) {
-      if (parts.length > 1)
+      if (changed.length)
         this.segments.forget(fileId);
       throw e;
     }
