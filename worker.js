@@ -1,4 +1,4 @@
-// Oxidian sync server 0.11.1. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.11.2. Built from Project Oxidian; don't edit by hand.
 /*!
 This file holds these packages:
 
@@ -1708,7 +1708,7 @@ var PROTOCOL_VERSION = 1;
 var OXIDIAN_PLUGIN_ID = "project-oxidian";
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.11.1";
+var SERVER_VERSION = "0.11.2";
 var JOIN_CHOICES_PLUGIN = "0.1.1";
 function olderVersion(a, b) {
   const x = a.split(".").map(Number);
@@ -19317,6 +19317,748 @@ function toMeta(sql, row, level) {
   return meta;
 }
 
+// src/core/meter.ts
+var HOUR = 3600000;
+var DAY3 = 24 * HOUR;
+var FREE_DAY = 1e5;
+var SURELY_LARGER = 2 * FREE_DAY;
+var TIDY_FROM = 22 * HOUR;
+var TIDY_UP_TO = 0.7 * FREE_DAY;
+var TIDY_LEAST = 5000;
+var FLUSH_MS = 60000;
+var STEPS = "steps_rows";
+var KEEP_HOURS = 24 * 14;
+
+class Meter {
+  sql;
+  now;
+  hour = -1;
+  counts = { requests: 0, messages: 0, writes: 0 };
+  flushedAt = 0;
+  asked = 0;
+  known = null;
+  constructor(sql, now) {
+    this.sql = sql;
+    this.now = now;
+  }
+  request() {
+    this.roll();
+    this.counts.requests++;
+    this.maybeFlush();
+  }
+  message() {
+    this.roll();
+    this.counts.messages++;
+    this.maybeFlush();
+  }
+  write(rows = 1) {
+    this.counts.writes += rows;
+  }
+  updated(rows) {
+    const day = Math.floor(this.now() / DAY3);
+    this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", STEPS, `${day} ${this.steps(day) + rows + 1}`);
+    this.known = null;
+  }
+  steps(day) {
+    const [of, rows] = (this.sql.all("SELECT value FROM meta WHERE key = ?", STEPS)[0]?.value ?? "").split(" ").map(Number);
+    return of === day ? rows : 0;
+  }
+  counted(sql) {
+    return {
+      all: (q, ...p) => {
+        const rows = sql.all(q, ...p);
+        this.asked += 1 + rows.length;
+        return rows;
+      },
+      run: (q, ...p) => {
+        const rows = sql.run(q, ...p);
+        this.write(typeof rows === "number" ? rows : 1);
+        return rows;
+      },
+      tx: (fn) => sql.tx(fn)
+    };
+  }
+  report(hours = 48) {
+    this.roll();
+    const since = Math.floor(this.now() / HOUR) * HOUR - (hours - 1) * HOUR;
+    const rows = this.sql.all("SELECT hour, requests, messages, writes FROM meter WHERE hour >= ? ORDER BY hour DESC", since);
+    const byHour = new Map(rows.map((r) => [r.hour, { ...r }]));
+    const cur = byHour.get(this.hour) ?? { hour: this.hour, requests: 0, messages: 0, writes: 0 };
+    cur.requests += this.counts.requests;
+    cur.messages += this.counts.messages;
+    cur.writes += this.counts.writes;
+    byHour.set(this.hour, cur);
+    return [...byHour.values()].sort((a, b) => b.hour - a.hour).map((r) => ({ ...r, billable: Math.ceil(r.requests + r.messages / 20) }));
+  }
+  spare() {
+    const { written, most, steps } = this.today();
+    if (Math.max(written, most) > SURELY_LARGER)
+      return Infinity;
+    const left = TIDY_UP_TO - written - steps;
+    return this.now() % DAY3 < TIDY_FROM || left < TIDY_LEAST ? 0 : left;
+  }
+  spareFrom() {
+    if (this.spare() > 0)
+      return this.now();
+    const evening = Math.floor(this.now() / DAY3) * DAY3 + TIDY_FROM;
+    return this.now() < evening ? evening : evening + DAY3;
+  }
+  today() {
+    this.roll();
+    const day = Math.floor(this.now() / DAY3);
+    if (this.known?.day !== day) {
+      const days = new Map;
+      for (const { hour, writes } of this.sql.all("SELECT hour, writes FROM meter")) {
+        const of = Math.floor(hour / DAY3);
+        days.set(of, (days.get(of) ?? 0) + writes);
+      }
+      const written = days.get(day) ?? 0;
+      days.delete(day);
+      this.known = { day, written, most: Math.max(0, ...days.values()), steps: this.steps(day) };
+    }
+    return { ...this.known, written: this.known.written + this.counts.writes };
+  }
+  unsaved() {
+    return this.counts.writes > 0;
+  }
+  flush() {
+    const { requests, messages, writes } = this.counts;
+    if (this.hour < 0 || !requests && !messages && !writes)
+      return;
+    this.counts = { requests: 0, messages: 0, writes: 0 };
+    this.flushedAt = this.now();
+    this.sql.run(`INSERT INTO meter (hour, requests, messages, writes) VALUES (?, ?, ?, ?)
+			 ON CONFLICT (hour) DO UPDATE SET requests = requests + excluded.requests, messages = messages + excluded.messages,
+			 writes = writes + excluded.writes`, this.hour, requests, messages, writes + 1);
+    if (this.known?.day === Math.floor(this.hour / DAY3))
+      this.known.written += writes + 1;
+  }
+  roll() {
+    const hour = Math.floor(this.now() / HOUR) * HOUR;
+    if (hour === this.hour)
+      return;
+    this.flush();
+    if (this.hour >= 0)
+      this.sql.run("DELETE FROM meter WHERE hour < ?", hour - KEEP_HOURS * HOUR);
+    this.hour = hour;
+  }
+  maybeFlush() {
+    if (this.now() - this.flushedAt >= FLUSH_MS)
+      this.flush();
+  }
+}
+
+// src/core/log-repeats.ts
+var LINES_PER_CHANGE = 20;
+var LINES_PER_READ = 500;
+var ASKED_PER_STEP = 2000;
+var STEP_GAP_MS = 1000;
+var OTHERS = "('rename', 'delete', 'hidden', 'note')";
+var REACHED = "log_repeats";
+function markLogRepeats(sql) {
+  const start = { file: "", before: null };
+  sql.run("INSERT OR REPLACE INTO meta (key, value) SELECT ?, ? WHERE EXISTS (SELECT 1 FROM log)", REACHED, JSON.stringify(start));
+}
+
+class LogRepeats {
+  sql;
+  configDir;
+  now;
+  meter;
+  pending = null;
+  nextStep = 0;
+  constructor(sql, configDir, now, meter) {
+    this.sql = sql;
+    this.configDir = configDir;
+    this.now = now;
+    this.meter = meter;
+  }
+  written(fileId) {
+    this.drop(fileId, null, LINES_PER_CHANGE);
+  }
+  nextDue() {
+    this.pending ??= this.reached() !== null;
+    return this.pending ? Math.max(this.nextStep, this.meter.spareFrom()) : null;
+  }
+  step(enough = ASKED_PER_STEP) {
+    const due = this.nextDue();
+    if (due === null || due > this.now())
+      return;
+    this.nextStep = this.now() + STEP_GAP_MS;
+    try {
+      this.sql.tx(() => this.goOn(this.meter.asked + enough));
+      this.meter.flush();
+    } catch (e) {
+      console.error("[oxidian-server] dropping what the log says twice stopped until the server restarts", e);
+      this.pending = false;
+    }
+  }
+  goOn(until) {
+    let at = this.reached();
+    while (at && this.meter.asked < until) {
+      if (at.before === null) {
+        const next = this.sql.all("SELECT file_id FROM log WHERE file_id > ? ORDER BY file_id LIMIT 1", at.file)[0]?.file_id;
+        if (next === undefined) {
+          at = null;
+          break;
+        }
+        at = { file: next, before: this.drop(next, null, LINES_PER_READ) };
+      } else
+        at = { file: at.file, before: this.drop(at.file, at.before, LINES_PER_READ) };
+    }
+    if (at)
+      this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", REACHED, JSON.stringify(at));
+    else
+      this.sql.run("DELETE FROM meta WHERE key = ?", REACHED);
+    this.pending = at !== null;
+  }
+  reached() {
+    const kept = this.sql.all("SELECT value FROM meta WHERE key = ?", REACHED)[0]?.value;
+    return kept === undefined ? null : JSON.parse(kept);
+  }
+  drop(fileId, before, most) {
+    const lines = this.sql.all("SELECT seq, person, path FROM log WHERE file_id = ? AND action = 'put' AND seq <= ? ORDER BY seq DESC LIMIT ?", fileId, before ?? Number.MAX_SAFE_INTEGER, most);
+    const done = lines.length < most;
+    if (lines.length < 2 || pluginCodeDir(lines[0].path, this.configDir))
+      return done ? null : lines[lines.length - 1].seq;
+    const others = this.sql.all(`SELECT seq FROM log WHERE file_id = ? AND action IN ${OTHERS} AND seq > ? AND seq < ? ORDER BY seq DESC`, fileId, lines[lines.length - 1].seq, lines[0].seq);
+    const repeats = [];
+    const told = new Set;
+    let kept = lines[0].seq;
+    for (const line of lines) {
+      while (others.length && others[0].seq > line.seq) {
+        others.shift();
+        told.clear();
+      }
+      if (told.has(null) || told.has(line.person))
+        repeats.push(line.seq);
+      else {
+        told.add(line.person);
+        kept = line.seq;
+      }
+    }
+    for (let i = 0;i < repeats.length; i += 90) {
+      const batch = repeats.slice(i, i + 90);
+      this.sql.run(`DELETE FROM log WHERE seq IN (${batch.map(() => "?").join(",")})`, ...batch);
+    }
+    return done ? null : kept;
+  }
+}
+
+// src/core/schema.ts
+var AGENT_TABLES = `
+	CREATE TABLE IF NOT EXISTS agents (
+		agent_id TEXT PRIMARY KEY, person_id TEXT NOT NULL, name TEXT NOT NULL, color TEXT NOT NULL, folders TEXT NOT NULL,
+		include_private INTEGER NOT NULL DEFAULT 0, secret_hash TEXT NOT NULL, key_made INTEGER NOT NULL, created INTEGER NOT NULL,
+		expires INTEGER NOT NULL, ended INTEGER, seen_at INTEGER NOT NULL DEFAULT 0, deletes_free_until INTEGER,
+		calls_hour INTEGER NOT NULL DEFAULT 0, calls INTEGER NOT NULL DEFAULT 0, calls_day INTEGER NOT NULL DEFAULT 0,
+		day_calls INTEGER NOT NULL DEFAULT 0, day_rows INTEGER NOT NULL DEFAULT 0, made_on TEXT
+	);
+	CREATE INDEX IF NOT EXISTS agents_person ON agents (person_id);
+	CREATE TABLE IF NOT EXISTS agent_machines (
+		device_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, name TEXT NOT NULL, created INTEGER NOT NULL, last_seen INTEGER NOT NULL,
+		build TEXT, country TEXT, applied_mark INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE INDEX IF NOT EXISTS agent_machines_agent ON agent_machines (agent_id);
+	CREATE TABLE IF NOT EXISTS agent_files (
+		agent_id TEXT NOT NULL, file_id TEXT NOT NULL, action TEXT NOT NULL, path TEXT NOT NULL, from_path TEXT,
+		first_at INTEGER NOT NULL, last_at INTEGER NOT NULL, made INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (agent_id, file_id)
+	);
+	CREATE INDEX IF NOT EXISTS agent_files_last ON agent_files (agent_id, last_at);
+	CREATE TABLE IF NOT EXISTS agent_log (id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL, detail TEXT);
+	CREATE INDEX IF NOT EXISTS agent_log_agent ON agent_log (agent_id, id);
+	CREATE TABLE IF NOT EXISTS agent_chunks (agent_id TEXT NOT NULL, hash TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (agent_id, hash));
+	CREATE TABLE IF NOT EXISTS agent_waits (file_id TEXT PRIMARY KEY);
+	CREATE TABLE IF NOT EXISTS private_pictures (file_id TEXT PRIMARY KEY);
+	CREATE TABLE IF NOT EXISTS kept_closed (file_id TEXT PRIMARY KEY, level TEXT, says TEXT, was TEXT, until INTEGER);
+	CREATE TABLE IF NOT EXISTS lifted_marks (owner TEXT NOT NULL, folder_key TEXT NOT NULL, until INTEGER NOT NULL, PRIMARY KEY (owner, folder_key));
+	CREATE TABLE IF NOT EXISTS exact_folders (folder_key TEXT PRIMARY KEY, path TEXT NOT NULL, by_person TEXT NOT NULL, at INTEGER NOT NULL);
+	CREATE TABLE IF NOT EXISTS claims (
+		folder_key TEXT PRIMARY KEY, path TEXT NOT NULL, agent_id TEXT NOT NULL, device_id TEXT NOT NULL, since INTEGER NOT NULL, heard INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS lanes (
+		lane_id TEXT PRIMARY KEY, name TEXT NOT NULL, base TEXT NOT NULL, folder TEXT NOT NULL, person_id TEXT NOT NULL, agent_id TEXT,
+		created INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'open', closed INTEGER
+	);
+	CREATE TABLE IF NOT EXISTS lane_files (
+		lane_id TEXT NOT NULL, path_key TEXT NOT NULL, path TEXT NOT NULL, base_file_id TEXT NOT NULL, base_version INTEGER NOT NULL,
+		base_hash TEXT NOT NULL, removed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (lane_id, path_key)
+	);
+	CREATE TABLE IF NOT EXISTS lane_texts (lane_id TEXT NOT NULL, path_key TEXT NOT NULL, part INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (lane_id, path_key, part))
+`;
+var MIGRATIONS = [
+  `
+	CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+	CREATE TABLE people (
+		person_id TEXT PRIMARY KEY, name TEXT NOT NULL, admin INTEGER NOT NULL DEFAULT 0,
+		removed INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL
+	);
+	CREATE TABLE devices (
+		device_id TEXT PRIMARY KEY, person_id TEXT NOT NULL, name TEXT NOT NULL, public_key TEXT NOT NULL,
+		revoked INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL
+	);
+	CREATE TABLE invites (
+		code TEXT PRIMARY KEY, kind TEXT NOT NULL, person_id TEXT, admin INTEGER NOT NULL DEFAULT 0,
+		created_by TEXT NOT NULL, expires INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE TABLE files (
+		file_id TEXT PRIMARY KEY, path TEXT NOT NULL, scope TEXT NOT NULL, owner TEXT NOT NULL, kind TEXT NOT NULL,
+		version INTEGER NOT NULL, hash TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0,
+		mtime INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0,
+		facts TEXT, path_key TEXT NOT NULL, embedded_ever INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE UNIQUE INDEX files_live_path ON files (path_key) WHERE deleted = 0;
+	CREATE TABLE file_chunks (file_id TEXT NOT NULL, version INTEGER NOT NULL, ord INTEGER NOT NULL, hash TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY (file_id, version, ord));
+	CREATE INDEX file_chunks_hash ON file_chunks (hash);
+	CREATE TABLE chunks (hash TEXT PRIMARY KEY, size INTEGER NOT NULL, created INTEGER NOT NULL);
+	CREATE TABLE log (
+		seq INTEGER PRIMARY KEY AUTOINCREMENT, file_id TEXT NOT NULL, action TEXT NOT NULL, path TEXT NOT NULL,
+		from_path TEXT, person TEXT, at INTEGER NOT NULL
+	);
+	CREATE INDEX log_file ON log (file_id, action);
+	CREATE TABLE note_parts (file_id TEXT NOT NULL, upd INTEGER NOT NULL, part INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (file_id, upd, part));
+	CREATE TABLE access (
+		file_id TEXT NOT NULL, person_id TEXT NOT NULL, level TEXT NOT NULL, pending TEXT, loosen_at INTEGER,
+		held INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (file_id, person_id)
+	);
+	CREATE INDEX access_loosen ON access (loosen_at) WHERE loosen_at IS NOT NULL;
+	CREATE TABLE rules (
+		rule_id TEXT NOT NULL, owner TEXT NOT NULL, filter TEXT NOT NULL, who TEXT NOT NULL, level TEXT NOT NULL,
+		ord INTEGER NOT NULL, PRIMARY KEY (owner, rule_id)
+	);
+	CREATE TABLE embeds (note_id TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY (note_id, target));
+	CREATE INDEX embeds_target ON embeds (target);
+	`,
+  (sql) => {
+    addColumn(sql, "files", "handed_from", "TEXT");
+    addColumn(sql, "rules", "scope", "TEXT");
+  },
+  (sql) => {
+    addColumn(sql, "devices", "applied_mark", "INTEGER NOT NULL DEFAULT 0");
+    addColumn(sql, "files", "wait_device", "TEXT");
+    addColumn(sql, "files", "wait_mark", "INTEGER");
+  },
+  `
+	CREATE TABLE IF NOT EXISTS subscriptions (
+		device_id TEXT NOT NULL, sub_id TEXT NOT NULL, person_id TEXT NOT NULL, spec TEXT NOT NULL,
+		recheck_at INTEGER, version INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (device_id, sub_id)
+	);
+	CREATE TABLE IF NOT EXISTS sub_items (
+		device_id TEXT NOT NULL, sub_id TEXT NOT NULL, file_id TEXT NOT NULL, sig TEXT NOT NULL, item TEXT NOT NULL,
+		PRIMARY KEY (device_id, sub_id, file_id)
+	);
+	CREATE INDEX IF NOT EXISTS sub_items_file ON sub_items (file_id)
+	`,
+  (sql) => addColumn(sql, "devices", "push_token", "TEXT"),
+  (sql) => {
+    addColumn(sql, "devices", "last_wake", "INTEGER");
+    addColumn(sql, "devices", "wake_due", "INTEGER");
+  },
+  (sql) => addColumn(sql, "devices", "kind", "TEXT NOT NULL DEFAULT 'full'"),
+  (sql) => {
+    addColumn(sql, "files", "content_version", "INTEGER");
+    sql.run(`UPDATE files SET content_version = COALESCE(
+			(SELECT MAX(fc.version) FROM file_chunks fc WHERE fc.file_id = files.file_id AND fc.version <= files.version),
+			files.version) WHERE content_version IS NULL`);
+  },
+  `UPDATE files SET content_version = version WHERE kind = 'blob' AND size = 0 AND content_version IS NOT version`,
+  (sql) => {
+    addColumn(sql, "invites", "folders", "TEXT");
+    addColumn(sql, "devices", "folders", "TEXT");
+  },
+  (sql) => {
+    sql.run(`CREATE TABLE IF NOT EXISTS blob_versions (
+			file_id TEXT NOT NULL, version INTEGER NOT NULL, hash TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
+			created INTEGER NOT NULL, replaced INTEGER, by_person TEXT, PRIMARY KEY (file_id, version)
+		)`);
+    sql.run("CREATE INDEX IF NOT EXISTS blob_versions_replaced ON blob_versions (replaced) WHERE replaced IS NOT NULL");
+    sql.run("CREATE TABLE IF NOT EXISTS gc_pending (hash TEXT PRIMARY KEY)");
+    addColumn(sql, "chunks", "unused_since", "INTEGER");
+    addColumn(sql, "chunks", "offered", "INTEGER");
+    const now = Date.now();
+    sql.run(`INSERT OR IGNORE INTO blob_versions (file_id, version, hash, size, mtime, created, replaced)
+			SELECT file_id, COALESCE(content_version, version), hash, size, mtime, 0, CASE WHEN deleted = 1 THEN ? END
+			FROM files WHERE kind = 'blob'`, now);
+    sql.run(`INSERT OR IGNORE INTO blob_versions (file_id, version, hash, size, mtime, created, replaced)
+			SELECT DISTINCT fc.file_id, fc.version, '', 0, 0, 0, ? FROM file_chunks fc`, now);
+  },
+  `
+	CREATE TABLE IF NOT EXISTS note_layouts (file_id TEXT PRIMARY KEY, layout INTEGER NOT NULL, keys TEXT NOT NULL, next INTEGER NOT NULL);
+	CREATE TABLE IF NOT EXISTS seg_facts (
+		seg_key TEXT PRIMARY KEY, file_id TEXT NOT NULL, start_state TEXT NOT NULL, end_state TEXT NOT NULL, facts TEXT NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS seg_facts_file ON seg_facts (file_id)
+	`,
+  (sql) => addColumn(sql, "invites", "created", "INTEGER"),
+  (sql) => {
+    addColumn(sql, "files", "history_from", "INTEGER");
+    sql.run(`CREATE TABLE IF NOT EXISTS note_versions (
+			file_id TEXT NOT NULL, n INTEGER NOT NULL, created INTEGER NOT NULL, size INTEGER NOT NULL, by_person TEXT,
+			parts INTEGER NOT NULL, PRIMARY KEY (file_id, n)
+		)`);
+    sql.run("CREATE INDEX IF NOT EXISTS note_versions_created ON note_versions (created)");
+    sql.run("CREATE TABLE IF NOT EXISTS note_version_next (file_id TEXT PRIMARY KEY, next INTEGER NOT NULL)");
+    sql.run("CREATE TABLE IF NOT EXISTS note_sources (file_id TEXT PRIMARY KEY, source TEXT NOT NULL, at INTEGER NOT NULL)");
+    sql.run(`CREATE TABLE IF NOT EXISTS note_version_parts (
+			file_id TEXT NOT NULL, n INTEGER NOT NULL, part INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (file_id, n, part)
+		)`);
+  },
+  (sql) => {
+    sql.run(`CREATE TABLE IF NOT EXISTS notices (
+			id INTEGER PRIMARY KEY AUTOINCREMENT, person_id TEXT NOT NULL, kind TEXT NOT NULL, device_id TEXT NOT NULL,
+			device_name TEXT NOT NULL, at INTEGER NOT NULL
+		)`);
+    sql.run("CREATE INDEX IF NOT EXISTS notices_person ON notices (person_id, id)");
+    addColumn(sql, "devices", "notice_seen", "INTEGER NOT NULL DEFAULT 0");
+    addColumn(sql, "devices", "revoked_by", "TEXT");
+    addColumn(sql, "devices", "revoked_at", "INTEGER");
+  },
+  (sql) => {
+    sql.run("DROP INDEX IF EXISTS files_live_path");
+    sql.run("CREATE INDEX IF NOT EXISTS files_live_path_key ON files (path_key) WHERE deleted = 0");
+    addColumn(sql, "files", "log_due", "INTEGER");
+    sql.run("CREATE TABLE IF NOT EXISTS meter (hour INTEGER PRIMARY KEY, requests INTEGER NOT NULL, messages INTEGER NOT NULL, writes INTEGER NOT NULL)");
+  },
+  (sql) => {
+    sql.run("CREATE TABLE IF NOT EXISTS widget_cmds (device_id TEXT NOT NULL, cmd_id TEXT NOT NULL, result TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (device_id, cmd_id))");
+    sql.run("CREATE INDEX IF NOT EXISTS widget_cmds_at ON widget_cmds (at)");
+    sql.run(`CREATE TABLE IF NOT EXISTS sub_deps (
+			device_id TEXT NOT NULL, sub_id TEXT NOT NULL, file_id TEXT NOT NULL, dep_id TEXT NOT NULL,
+			PRIMARY KEY (device_id, sub_id, file_id, dep_id)
+		)`);
+    sql.run("CREATE INDEX IF NOT EXISTS sub_deps_dep ON sub_deps (dep_id)");
+    sql.run(`CREATE TABLE IF NOT EXISTS reminder_status (
+			device_id TEXT PRIMARY KEY, person_id TEXT NOT NULL, on_ INTEGER NOT NULL, planned_until INTEGER, at INTEGER NOT NULL
+		)`);
+  },
+  (sql) => {
+    sql.run(`CREATE TABLE IF NOT EXISTS path_settings (
+			owner TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, target_key TEXT NOT NULL, level TEXT NOT NULL,
+			scope TEXT NOT NULL DEFAULT '', moving INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (owner, kind, target_key, scope)
+		)`);
+  },
+  (sql) => {
+    addColumn(sql, "sub_items", "ver", "INTEGER NOT NULL DEFAULT 0");
+    addColumn(sql, "subscriptions", "floor", "INTEGER NOT NULL DEFAULT 0");
+    sql.run("UPDATE subscriptions SET floor = version");
+    sql.run(`CREATE TABLE IF NOT EXISTS sub_removed (
+			device_id TEXT NOT NULL, sub_id TEXT NOT NULL, file_id TEXT NOT NULL, ver INTEGER NOT NULL,
+			PRIMARY KEY (device_id, sub_id, file_id)
+		)`);
+  },
+  (sql) => {
+    addColumn(sql, "subscriptions", "stamped", "INTEGER NOT NULL DEFAULT 0");
+    sql.run("UPDATE subscriptions SET stamped = version, floor = MAX(floor, version)");
+  },
+  (sql) => {
+    addColumn(sql, "invites", "vault_name", "TEXT");
+    addColumn(sql, "notices", "by_person", "TEXT");
+    addColumn(sql, "devices", "last_seen", "INTEGER");
+  },
+  (sql) => {
+    addColumn(sql, "people", "color", "TEXT");
+    addColumn(sql, "devices", "build", "TEXT");
+  },
+  (sql) => {
+    addColumn(sql, "invites", "used_by", "TEXT");
+  },
+  (sql) => {
+    addColumn(sql, "files", "base_facts", "TEXT");
+    addColumn(sql, "files", "base_hash", "TEXT");
+    addColumn(sql, "subscriptions", "skipped", "TEXT");
+  },
+  `
+	DELETE FROM sub_items WHERE device_id IN (SELECT device_id FROM devices WHERE kind = 'widget');
+	DELETE FROM sub_deps WHERE device_id IN (SELECT device_id FROM devices WHERE kind = 'widget');
+	DELETE FROM sub_removed WHERE device_id IN (SELECT device_id FROM devices WHERE kind = 'widget');
+	DELETE FROM subscriptions WHERE device_id IN (SELECT device_id FROM devices WHERE kind = 'widget');
+	UPDATE devices SET wake_due = 0 WHERE kind = 'widget' AND revoked = 0 AND push_token IS NOT NULL
+	`,
+  `
+	CREATE TABLE IF NOT EXISTS retired_segments (seg_key TEXT PRIMARY KEY, file_id TEXT NOT NULL, retired INTEGER NOT NULL, readers TEXT NOT NULL);
+	CREATE INDEX IF NOT EXISTS retired_segments_at ON retired_segments (retired)
+	`,
+  (sql) => {
+    addColumn(sql, "files", "hold_ms", "INTEGER");
+    addColumn(sql, "people", "note_hold", "INTEGER");
+  },
+  undefined,
+  undefined,
+  (sql) => {
+    addColumn(sql, "devices", "step_up_key", "TEXT");
+    addColumn(sql, "devices", "step_up_at", "INTEGER");
+    addColumn(sql, "notices", "link", "TEXT");
+  },
+  (sql) => {
+    addColumn(sql, "note_sources", "by_person", "TEXT");
+    addColumn(sql, "note_versions", "own", "INTEGER NOT NULL DEFAULT 0");
+    runEach(sql, AGENT_TABLES);
+  },
+  undefined,
+  undefined,
+  undefined,
+  (sql) => {
+    addColumn(sql, "agent_machines", "chats", "TEXT");
+    addColumn(sql, "agent_files", "by_chats", "TEXT");
+    addColumn(sql, "lanes", "chats", "TEXT");
+    runEach(sql, `CREATE TABLE IF NOT EXISTS agent_chats (
+				agent_id TEXT NOT NULL, chat_id TEXT NOT NULL, kind TEXT NOT NULL, name TEXT, device_id TEXT NOT NULL, machine TEXT NOT NULL,
+				first_at INTEGER NOT NULL, last_at INTEGER NOT NULL, PRIMARY KEY (agent_id, chat_id)
+			);
+			CREATE TABLE IF NOT EXISTS lane_places (folder TEXT NOT NULL, base TEXT NOT NULL, PRIMARY KEY (folder, base));
+			CREATE TABLE IF NOT EXISTS lane_copies (file_id TEXT PRIMARY KEY, base_file_id TEXT, by_agent TEXT);
+			UPDATE agents SET day_rows = 0`);
+    for (const { path, of, by } of sql.all("SELECT l.folder || '/' || t.path AS path, t.base_file_id AS of, l.agent_id AS by FROM lane_files t JOIN lanes l ON l.lane_id = t.lane_id WHERE t.removed = 0"))
+      sql.run("INSERT OR IGNORE INTO lane_copies (file_id, base_file_id, by_agent) SELECT file_id, ?, ? FROM files WHERE path_key = ? AND deleted = 0", of, by, pathKey(path, "vault", ""));
+  },
+  (sql) => {
+    addColumn(sql, "agents", "hidden", "TEXT");
+    addColumn(sql, "agents", "hidden_exact", "INTEGER NOT NULL DEFAULT 0");
+    addColumn(sql, "agent_machines", "hidden", "INTEGER NOT NULL DEFAULT 0");
+  },
+  undefined,
+  `
+	CREATE INDEX IF NOT EXISTS files_log_due ON files (log_due) WHERE log_due IS NOT NULL;
+	CREATE INDEX IF NOT EXISTS files_wait_device ON files (wait_device) WHERE wait_device IS NOT NULL;
+	`,
+  (sql) => {
+    runEach(sql, `
+			CREATE TABLE IF NOT EXISTS embed_access (
+				file_id TEXT NOT NULL, person_id TEXT NOT NULL, level TEXT NOT NULL, pending TEXT, loosen_at INTEGER,
+				held INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (file_id, person_id)
+			);
+			CREATE INDEX IF NOT EXISTS embed_access_loosen ON embed_access (loosen_at) WHERE loosen_at IS NOT NULL
+			`);
+    addColumn(sql, "kept_closed", "by_notes", "INTEGER NOT NULL DEFAULT 0");
+  },
+  marksByChoice,
+  undefined,
+  undefined,
+  undefined,
+  markLogRepeats,
+  (sql) => indexUnused(sql, false),
+  undefined,
+  `
+	CREATE TABLE IF NOT EXISTS left_closed (
+		person TEXT NOT NULL, hash TEXT NOT NULL, name_key TEXT NOT NULL, file_id TEXT NOT NULL, device TEXT, path TEXT NOT NULL,
+		path_key TEXT NOT NULL, size INTEGER NOT NULL, kept TEXT NOT NULL, words TEXT NOT NULL, at INTEGER NOT NULL,
+		PRIMARY KEY (person, hash, name_key, file_id)
+	) WITHOUT ROWID;
+	CREATE INDEX IF NOT EXISTS left_closed_name ON left_closed (person, name_key, device, at) WHERE kept != '[]';
+	CREATE INDEX IF NOT EXISTS left_closed_path ON left_closed (person, path_key) WHERE kept != '[]';
+	CREATE TABLE IF NOT EXISTS came_closed (file_id TEXT PRIMARY KEY, people TEXT NOT NULL, was TEXT NOT NULL) WITHOUT ROWID;
+	CREATE TABLE IF NOT EXISTS came_from (
+		file_id TEXT PRIMARY KEY, person TEXT NOT NULL, device TEXT, hash TEXT NOT NULL, name_key TEXT NOT NULL,
+		was INTEGER NOT NULL, folder_key TEXT, at INTEGER NOT NULL
+	) WITHOUT ROWID;
+	CREATE INDEX IF NOT EXISTS came_from_hash ON came_from (person, hash, name_key);
+	CREATE INDEX IF NOT EXISTS came_from_name ON came_from (person, name_key) WHERE was = 0;
+	CREATE INDEX IF NOT EXISTS came_from_folder ON came_from (folder_key) WHERE folder_key IS NOT NULL;
+	CREATE TABLE IF NOT EXISTS came_last (device TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID;
+	CREATE TABLE IF NOT EXISTS marked_closed (
+		person TEXT NOT NULL, was TEXT NOT NULL, was_key TEXT NOT NULL, folder TEXT NOT NULL, folder_key TEXT NOT NULL,
+		at INTEGER NOT NULL, off_at INTEGER, PRIMARY KEY (person, was_key, folder_key)
+	) WITHOUT ROWID
+	`,
+  (sql) => addColumn(sql, "chunks", "sent", "TEXT")
+];
+function marksByChoice(sql) {
+  const given = sql.all(`SELECT a.person_id AS person, a.folders, a.hidden, (a.ended IS NULL AND a.expires > ? AND p.removed = 0) AS works
+			 FROM agents a JOIN people p ON p.person_id = a.person_id WHERE a.hidden_exact = 1 AND a.hidden IS NOT NULL`, Date.now()).map(({ person, works, folders, hidden }) => ({ person, works: !!works, reach: { folders: JSON.parse(folders), hidden: JSON.parse(hidden) } }));
+  for (const { folder_key, path, by_person } of sql.all("SELECT folder_key, path, by_person FROM exact_folders WHERE path LIKE '%/.%'")) {
+    const key = pathKey(path, "vault", "");
+    const files = (whose, ...of) => sql.all(`SELECT 1 FROM files f WHERE f.scope = 'vault' AND f.path_key >= ? AND f.path_key < ? ${whose} LIMIT 1`, key + "/", key + "0", ...of).length > 0;
+    const knew = (person) => files("AND (f.owner = ? OR EXISTS (SELECT 1 FROM access a WHERE a.file_id = f.file_id AND a.person_id = ? AND a.level <> 'hidden'))", person, person);
+    const covering = given.filter(({ reach }) => chosenHidden(path, reach.hidden) === path);
+    const own = covering.filter(({ person }) => person === by_person);
+    const byPlace = own.some(({ reach }) => chosenHidden(path, reach.hidden.filter((entry) => entry.includes("/"))) === path);
+    if (!own.length || byPlace || knew(by_person) || !files(""))
+      continue;
+    const next = covering.find(({ person, works, reach }) => works && agentReaches(path, reach) !== "hidden" && knew(person));
+    if (next)
+      sql.run("UPDATE exact_folders SET by_person = ? WHERE folder_key = ?", next.person, folder_key);
+    else
+      sql.run("DELETE FROM exact_folders WHERE folder_key = ?", folder_key);
+  }
+}
+function runEach(sql, script) {
+  for (const statement of script.split(";").map((s) => s.trim()).filter(Boolean))
+    sql.run(statement);
+}
+function addColumn(sql, table, column, type) {
+  const has = sql.all(`PRAGMA table_info(${table})`).some((c) => c.name === column);
+  if (!has)
+    sql.run(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+}
+var INDEXED_AT_ONCE = 1e4;
+function indexUnused(sql, many) {
+  if (sql.all("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'chunks_unused'").length)
+    return;
+  const unused = many ? 0 : sql.all("SELECT 1 FROM chunks WHERE unused_since IS NOT NULL LIMIT ?", INDEXED_AT_ONCE + 1).length;
+  if (unused <= INDEXED_AT_ONCE)
+    sql.run("CREATE INDEX IF NOT EXISTS chunks_unused ON chunks (unused_since) WHERE unused_since IS NOT NULL");
+}
+function migrate(sql) {
+  let written = 0;
+  const counted = {
+    ...sql,
+    run: (query, ...params) => {
+      const rows = sql.run(query, ...params);
+      if (typeof rows === "number")
+        written += rows;
+      return rows;
+    }
+  };
+  sql.run("CREATE TABLE IF NOT EXISTS _migrations (n INTEGER PRIMARY KEY)");
+  const done = new Set(sql.all("SELECT n FROM _migrations").map((r) => r.n));
+  MIGRATIONS.forEach((script, n) => {
+    if (script === undefined || done.has(n))
+      return;
+    sql.tx(() => {
+      if (typeof script === "function")
+        script(counted);
+      else
+        runEach(counted, script);
+      counted.run("INSERT INTO _migrations (n) VALUES (?)", n);
+    });
+  });
+  return written;
+}
+
+// src/core/clean-up.ts
+var VERSION_KEEP_MS = 30 * 86400000;
+var CHUNK_GRACE_MS = 86400000;
+var PER_ROUND = 1000;
+var ROWS_FOR_EACH = 20;
+var LOOKED_AT_PER_ROUND = 5000;
+var ROUND_GAP_MS = 2000;
+var REACHED2 = "gc_reached";
+
+class CleanUp {
+  sql;
+  now;
+  meter;
+  keep;
+  goesOn = null;
+  nextRound = 0;
+  before = 0;
+  constructor(sql, now, meter, keep = { versionMs: VERSION_KEEP_MS, chunkMs: CHUNK_GRACE_MS }) {
+    this.sql = sql;
+    this.now = now;
+    this.meter = meter;
+    this.keep = keep;
+  }
+  begin() {
+    const reached = this.reached();
+    if (reached === undefined || reached === ALL)
+      this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, '')", REACHED2);
+    this.goesOn = true;
+    this.before = this.meter.today().written;
+    indexUnused(this.sql, this.meter.spare() === Infinity);
+  }
+  room() {
+    return this.meter.spare() === Infinity ? Infinity : Math.max(0, this.dueRows() - (this.meter.today().written - this.before));
+  }
+  underWay() {
+    return this.goesOn ??= this.reached() !== undefined;
+  }
+  nextDue() {
+    return this.underWay() ? Math.max(this.nextRound, this.meter.spareFrom()) : null;
+  }
+  unconfirmed() {
+    return this.sql.all("SELECT 1 FROM gc_pending LIMIT 1").length > 0;
+  }
+  round(first) {
+    const now = this.now();
+    const spare = this.meter.spare();
+    const room = this.room();
+    const most = first ? PER_ROUND : Math.min(PER_ROUND, Math.floor(spare / ROWS_FOR_EACH));
+    const rows = first && room < Infinity ? room : 0;
+    const due = this.sql.tx(() => {
+      if (most > 0 && this.underWay()) {
+        const more = [this.dropOld(now, most, rows), this.lookForUnused(now, most), this.pick(now, most)].includes(true);
+        if (!more)
+          this.sql.run("DELETE FROM meta WHERE key = ?", REACHED2);
+        this.goesOn = more;
+      }
+      return this.sql.all("SELECT hash FROM gc_pending LIMIT ?", PER_ROUND).map((r) => r.hash);
+    });
+    this.nextRound = now + ROUND_GAP_MS;
+    this.meter.flush();
+    return due;
+  }
+  dueRows() {
+    return Math.ceil(Math.max(FREE_DAY / 2, 0.6 * this.meter.today().most));
+  }
+  deleted(hashes) {
+    this.sql.tx(() => {
+      for (const h of hashes) {
+        this.sql.run("DELETE FROM chunks WHERE hash = ?", h);
+        this.sql.run("DELETE FROM gc_pending WHERE hash = ?", h);
+      }
+    });
+    this.meter.flush();
+  }
+  dropVersion(fileId, version) {
+    const had = this.sql.all("SELECT DISTINCT hash FROM file_chunks WHERE file_id = ? AND version = ?", fileId, version);
+    this.sql.run("DELETE FROM file_chunks WHERE file_id = ? AND version = ?", fileId, version);
+    this.sql.run("DELETE FROM blob_versions WHERE file_id = ? AND version = ?", fileId, version);
+    for (const { hash } of had)
+      this.sql.run(`UPDATE chunks SET unused_since = ? WHERE hash = ? AND NOT ${USED}`, this.now(), hash);
+    return had.length;
+  }
+  dropOld(now, most, rows) {
+    const limit = Math.max(most, rows);
+    const old = this.sql.all("SELECT file_id, version FROM blob_versions WHERE replaced IS NOT NULL AND replaced < ? ORDER BY replaced LIMIT ?", now - this.keep.versionMs, limit);
+    const before = this.meter.today().written;
+    let chunks = 0;
+    for (const v of old) {
+      if (chunks >= most && this.meter.today().written - before >= rows)
+        return true;
+      chunks += this.dropVersion(v.file_id, v.version);
+    }
+    return old.length === limit;
+  }
+  lookForUnused(now, most) {
+    const reached = this.reached();
+    if (reached === undefined || reached === ALL)
+      return false;
+    const chunks = this.sql.all(`SELECT hash, unused_since IS NOT NULL AS unused, ${USED} AS used FROM chunks WHERE hash > ? ORDER BY hash LIMIT ?`, reached, LOOKED_AT_PER_ROUND);
+    let changed = 0;
+    let last = -1;
+    while (last + 1 < chunks.length && changed < most) {
+      const { hash, unused, used } = chunks[++last];
+      if (!!unused !== !!used)
+        continue;
+      this.sql.run("UPDATE chunks SET unused_since = ? WHERE hash = ?", used ? null : now, hash);
+      changed++;
+    }
+    const more = last + 1 < chunks.length || chunks.length === LOOKED_AT_PER_ROUND;
+    this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", REACHED2, more ? chunks[last].hash : ALL);
+    return more;
+  }
+  pick(now, most) {
+    const since = now - this.keep.chunkMs;
+    const room = Math.min(most, PER_ROUND - this.sql.all("SELECT COUNT(*) AS n FROM gc_pending")[0].n);
+    if (room <= 0)
+      return true;
+    const unused = this.sql.all(`SELECT hash, ${USED} AS used FROM chunks WHERE unused_since IS NOT NULL AND unused_since < ? AND COALESCE(offered, created) < ?
+			 AND hash NOT IN (SELECT hash FROM gc_pending) LIMIT ?`, since, since, room);
+    for (const { hash, used } of unused) {
+      if (used)
+        this.sql.run("UPDATE chunks SET unused_since = NULL WHERE hash = ?", hash);
+      else
+        this.sql.run("INSERT OR IGNORE INTO gc_pending (hash) VALUES (?)", hash);
+    }
+    return unused.length === room;
+  }
+  reached() {
+    return this.sql.all("SELECT value FROM meta WHERE key = ?", REACHED2)[0]?.value;
+  }
+}
+var ALL = "all";
+var USED = "(EXISTS (SELECT 1 FROM file_chunks fc WHERE fc.hash = chunks.hash))";
+
 // src/core/agent-made.ts
 var GIVEN = "closed-given:";
 var WAITS = { level: "hidden", says: "unread", was: null, until: null };
@@ -19866,7 +20608,7 @@ function keep(all, key, what, make) {
 var HELD = 1;
 var NONE = [];
 var BLOBS = "SELECT file_id, path, scope, deleted, owner FROM files WHERE kind = 'blob' AND scope = 'vault'";
-var ASKED_PER_STEP = 20000;
+var ASKED_PER_STEP2 = 20000;
 
 class EmbedAccess {
   sql;
@@ -20102,7 +20844,7 @@ class EmbedAccess {
       return this.now();
     return this.sql.all("SELECT MIN(loosen_at) AS t FROM embed_access WHERE loosen_at IS NOT NULL")[0]?.t ?? null;
   }
-  step(meter, enough = ASKED_PER_STEP) {
+  step(meter, enough = ASKED_PER_STEP2) {
     if (this.stopped || this.finished())
       return false;
     try {
@@ -20130,11 +20872,11 @@ class EmbedAccess {
       });
       reached = name;
     }
-    this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('embed_access', ?)", this.toDo.length ? `${REACHED}${reached}` : "done");
+    this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('embed_access', ?)", this.toDo.length ? `${REACHED3}${reached}` : "done");
     return !this.toDo.length;
   }
   stillToDo() {
-    const reached = this.sql.all("SELECT value FROM meta WHERE key = 'embed_access'")[0]?.value.slice(REACHED.length) ?? "";
+    const reached = this.sql.all("SELECT value FROM meta WHERE key = 'embed_access'")[0]?.value.slice(REACHED3.length) ?? "";
     const files = new Map;
     const rows = this.sql.all(BLOBS);
     this.files ??= this.byName(rows);
@@ -20375,7 +21117,7 @@ function atMost(has, most, offered) {
   const until = Math.max(has.pending ? has.loosen_at ?? 0 : 0, most.pending ? most.loosen_at ?? 0 : 0);
   return { person: has.person_id, level, pending: waits ? later : null, loosenAt: waits && until ? until : null, held: !!has.held || offered };
 }
-var REACHED = "to ";
+var REACHED3 = "to ";
 var strictest = (levels) => levels.reduce((a, b) => LEVEL_ORDER[a] <= LEVEL_ORDER[b] ? a : b, "edit");
 var baseName3 = (path) => path.slice(path.lastIndexOf("/") + 1);
 var plain2 = (path) => path.normalize("NFC").toLowerCase();
@@ -21075,6 +21817,8 @@ var ALIKE = 20;
 var MOST = 100;
 var FOLDERS_MOST = 5;
 var INNER_MOST = 20;
+var FORGOTTEN_MOST = 1e5;
+var LINE_ROWS = 4;
 var NEXT = "";
 var asWas = (row) => ({ fileId: row.file_id, path: row.path, hash: row.hash, kept: JSON.parse(row.kept), byWords: JSON.parse(row.words), at: row.at });
 var unsaid = (was) => ({ ...was, kept: was.kept.filter((person) => !was.byWords.includes(person)) });
@@ -21614,12 +22358,13 @@ ${names.to}`;
         this.sql.run("DELETE FROM came_closed WHERE file_id = ?", file_id);
     }
   }
-  collect(keepMs) {
-    this.sql.run("DELETE FROM left_closed WHERE at < ?", this.now() - keepMs);
-    this.sql.run("DELETE FROM marked_closed WHERE at < ?", this.now() - keepMs);
+  collect(keepMs, room) {
+    const forget = (table, key, which, ...of) => this.sql.run(`DELETE FROM ${table} WHERE (${key}) IN (SELECT ${key} FROM ${table} WHERE ${which} LIMIT ?)`, ...of, Math.min(FORGOTTEN_MOST, Math.floor(room() / LINE_ROWS)));
     for (const table of ["came_closed", "came_from"])
-      this.sql.run(`DELETE FROM ${table} WHERE file_id NOT IN (SELECT file_id FROM files WHERE deleted = 0)`);
-    this.sql.run("DELETE FROM came_from WHERE at < ? AND file_id NOT IN (SELECT file_id FROM came_closed)", this.now() - NAME_MOST_MS);
+      forget(table, "file_id", "file_id NOT IN (SELECT file_id FROM files WHERE deleted = 0)");
+    forget("came_from", "file_id", "at < ? AND file_id NOT IN (SELECT file_id FROM came_closed)", this.now() - NAME_MOST_MS);
+    forget("left_closed", "person, hash, name_key, file_id", "at < ?", this.now() - keepMs);
+    this.sql.run("DELETE FROM marked_closed WHERE at < ?", this.now() - keepMs);
     this.sql.run("DELETE FROM came_last WHERE at < ?", this.now() - NAME_MOST_MS);
   }
 }
@@ -22534,104 +23279,9 @@ function storedBaseFacts(row) {
   return parsed;
 }
 
-// src/core/log-repeats.ts
-var LINES_PER_CHANGE = 20;
-var LINES_PER_READ = 500;
-var ASKED_PER_STEP2 = 2000;
-var STEP_GAP_MS = 1000;
-var OTHERS = "('rename', 'delete', 'hidden', 'note')";
-var REACHED2 = "log_repeats";
-function markLogRepeats(sql) {
-  const start = { file: "", before: null };
-  sql.run("INSERT OR REPLACE INTO meta (key, value) SELECT ?, ? WHERE EXISTS (SELECT 1 FROM log)", REACHED2, JSON.stringify(start));
-}
-
-class LogRepeats {
-  sql;
-  configDir;
-  now;
-  meter;
-  pending = null;
-  nextStep = 0;
-  constructor(sql, configDir, now, meter) {
-    this.sql = sql;
-    this.configDir = configDir;
-    this.now = now;
-    this.meter = meter;
-  }
-  written(fileId) {
-    this.drop(fileId, null, LINES_PER_CHANGE);
-  }
-  nextDue() {
-    this.pending ??= this.reached() !== null;
-    return this.pending ? Math.max(this.nextStep, this.meter.spareFrom()) : null;
-  }
-  step(enough = ASKED_PER_STEP2) {
-    const due = this.nextDue();
-    if (due === null || due > this.now())
-      return;
-    this.nextStep = this.now() + STEP_GAP_MS;
-    try {
-      this.sql.tx(() => this.goOn(this.meter.asked + enough));
-      this.meter.flush();
-    } catch (e) {
-      console.error("[oxidian-server] dropping what the log says twice stopped until the server restarts", e);
-      this.pending = false;
-    }
-  }
-  goOn(until) {
-    let at = this.reached();
-    while (at && this.meter.asked < until) {
-      if (at.before === null) {
-        const next = this.sql.all("SELECT file_id FROM log WHERE file_id > ? ORDER BY file_id LIMIT 1", at.file)[0]?.file_id;
-        if (next === undefined) {
-          at = null;
-          break;
-        }
-        at = { file: next, before: this.drop(next, null, LINES_PER_READ) };
-      } else
-        at = { file: at.file, before: this.drop(at.file, at.before, LINES_PER_READ) };
-    }
-    if (at)
-      this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", REACHED2, JSON.stringify(at));
-    else
-      this.sql.run("DELETE FROM meta WHERE key = ?", REACHED2);
-    this.pending = at !== null;
-  }
-  reached() {
-    const kept = this.sql.all("SELECT value FROM meta WHERE key = ?", REACHED2)[0]?.value;
-    return kept === undefined ? null : JSON.parse(kept);
-  }
-  drop(fileId, before, most) {
-    const lines = this.sql.all("SELECT seq, person, path FROM log WHERE file_id = ? AND action = 'put' AND seq <= ? ORDER BY seq DESC LIMIT ?", fileId, before ?? Number.MAX_SAFE_INTEGER, most);
-    const done = lines.length < most;
-    if (lines.length < 2 || pluginCodeDir(lines[0].path, this.configDir))
-      return done ? null : lines[lines.length - 1].seq;
-    const others = this.sql.all(`SELECT seq FROM log WHERE file_id = ? AND action IN ${OTHERS} AND seq > ? AND seq < ? ORDER BY seq DESC`, fileId, lines[lines.length - 1].seq, lines[0].seq);
-    const repeats = [];
-    const told = new Set;
-    let kept = lines[0].seq;
-    for (const line of lines) {
-      while (others.length && others[0].seq > line.seq) {
-        others.shift();
-        told.clear();
-      }
-      if (told.has(null) || told.has(line.person))
-        repeats.push(line.seq);
-      else {
-        told.add(line.person);
-        kept = line.seq;
-      }
-    }
-    for (let i = 0;i < repeats.length; i += 90) {
-      const batch = repeats.slice(i, i + 90);
-      this.sql.run(`DELETE FROM log WHERE seq IN (${batch.map(() => "?").join(",")})`, ...batch);
-    }
-    return done ? null : kept;
-  }
-}
-
 // src/core/files.ts
+var sentBy = (reader) => `$."${editorOf(reader)}"`;
+
 class Files {
   sql;
   configDir;
@@ -22649,25 +23299,28 @@ class Files {
   head() {
     return this.sql.all("SELECT MAX(seq) AS seq FROM log")[0]?.seq ?? 0;
   }
-  missing(reader, hashes) {
-    const present = new Set;
+  missing(reader, hashes, toStore = false) {
+    if (toStore && hashes.some((h) => this.sql.all("SELECT 1 FROM gc_pending WHERE hash = ?", h).length > 0))
+      throw new SyncError("server-error");
     const now = this.now();
+    const own = sentBy(reader);
+    const since = now - CHUNK_GRACE_MS;
+    const lacks = new Set(hashes);
     for (let i = 0;i < hashes.length; i += 90) {
       const batch = hashes.slice(i, i + 90);
       const marks = batch.map(() => "?").join(",");
-      for (const r of this.sql.all(`SELECT hash FROM chunks WHERE hash IN (${marks}) AND hash NOT IN (SELECT hash FROM gc_pending)`, ...batch))
-        present.add(r.hash);
-      this.sql.run(`UPDATE chunks SET offered = ? WHERE hash IN (${marks})`, now, ...batch);
+      for (const { hash, sent } of this.sql.all(`SELECT hash, json_extract(sent, ?) > ? AS sent FROM chunks WHERE hash IN (${marks}) AND hash NOT IN (SELECT hash FROM gc_pending)`, own, since, ...batch))
+        if (sent || this.canReadChunk(reader, hash))
+          lacks.delete(hash);
+      this.sql.run(`UPDATE chunks SET offered = ?, sent = CASE WHEN json_extract(sent, ?) > ? THEN json_set(sent, ?, ?) ELSE sent END WHERE hash IN (${marks})`, now, own, since, own, now, ...batch);
     }
-    const usable = (h) => present.has(h) && (!reader.agent || this.agents.hasUploaded(reader.agent.agentId, h) || this.canReadChunk(reader, h));
-    return [...new Set(hashes)].filter((h) => !usable(h));
+    return [...lacks];
   }
   chunkPresent(reader, hash, size) {
     const now = this.now();
-    if (reader.agent)
-      this.agents.uploaded(reader.agent.agentId, hash);
     this.sql.run("INSERT OR IGNORE INTO chunks (hash, size, created) VALUES (?, ?, ?)", hash, size, now);
-    this.sql.run("UPDATE chunks SET offered = ?, unused_since = NULL WHERE hash = ?", now, hash);
+    this.sql.run(`UPDATE chunks SET offered = ?, unused_since = NULL,
+			 sent = json_set((SELECT json_group_object(key, value) FROM json_each(chunks.sent) WHERE value > ?), ?, ?) WHERE hash = ?`, now, now - CHUNK_GRACE_MS, sentBy(reader), now, hash);
   }
   recordVersion(fileId, version, op, by) {
     const now = this.now();
@@ -22703,39 +23356,13 @@ class Files {
 				   AND NOT EXISTS (SELECT 1 FROM files g WHERE g.deleted = 0 AND g.path_key = f.path_key AND g.file_id != f.file_id AND 0)
 				 ORDER BY bv.replaced DESC LIMIT ${DELETED_MAX}`, reader.person, agents ? 1 : 0).map((r) => ({ fileId: r.file_id, path: r.path, size: r.size, deleted: r.at, kind: "blob" }));
   }
-  collect(keepMs, graceMs, max = 1000) {
-    const now = this.now();
-    return this.sql.tx(() => {
-      for (const v of this.sql.all("SELECT file_id, version FROM blob_versions WHERE replaced IS NOT NULL AND replaced < ?", now - keepMs)) {
-        this.sql.run("DELETE FROM file_chunks WHERE file_id = ? AND version = ?", v.file_id, v.version);
-        this.sql.run("DELETE FROM blob_versions WHERE file_id = ? AND version = ?", v.file_id, v.version);
-      }
-      this.sql.run("UPDATE chunks SET unused_since = ? WHERE unused_since IS NULL AND NOT EXISTS (SELECT 1 FROM file_chunks fc WHERE fc.hash = chunks.hash)", now);
-      this.sql.run("UPDATE chunks SET unused_since = NULL WHERE unused_since IS NOT NULL AND EXISTS (SELECT 1 FROM file_chunks fc WHERE fc.hash = chunks.hash)");
-      const due = this.sql.all(`SELECT hash FROM chunks WHERE unused_since IS NOT NULL AND unused_since < ? AND COALESCE(offered, created) < ?
-					 AND hash NOT IN (SELECT hash FROM gc_pending) LIMIT ?`, now - graceMs, now - graceMs, max).map((r) => r.hash);
-      for (const h of due)
-        this.sql.run("INSERT OR IGNORE INTO gc_pending (hash) VALUES (?)", h);
-      return this.sql.all("SELECT hash FROM gc_pending LIMIT ?", max).map((r) => r.hash);
-    });
-  }
-  chunksDeleted(hashes) {
-    this.sql.tx(() => {
-      for (const h of hashes) {
-        this.sql.run("DELETE FROM chunks WHERE hash = ?", h);
-        this.sql.run("DELETE FROM gc_pending WHERE hash = ?", h);
-      }
-    });
-  }
   canReadChunk(reader, hash) {
-    const rows = this.sql.all(`SELECT f.* FROM file_chunks fc JOIN files f ON f.file_id = fc.file_id AND fc.version = COALESCE(f.content_version, f.version)
-			 WHERE fc.hash = ? AND f.deleted = 0 LIMIT 50`, hash);
-    if (rows.some((row) => this.sharing.level(reader, row) !== "hidden"))
+    const own = !reader.agent && this.sql.all(`SELECT 1 FROM file_chunks fc JOIN blob_versions bv ON bv.file_id = fc.file_id AND bv.version = fc.version
+				 JOIN files f ON f.file_id = fc.file_id WHERE fc.hash = ? AND f.owner = ? LIMIT 1`, hash, reader.person).length > 0;
+    if (own)
       return true;
-    if (reader.agent)
-      return false;
-    return this.sql.all(`SELECT COUNT(*) AS n FROM file_chunks fc JOIN blob_versions bv ON bv.file_id = fc.file_id AND bv.version = fc.version
-				 JOIN files f ON f.file_id = fc.file_id WHERE fc.hash = ? AND f.owner = ?`, hash, reader.person)[0].n > 0;
+    return this.sql.all(`SELECT f.* FROM file_chunks fc JOIN files f ON f.file_id = fc.file_id AND fc.version = COALESCE(f.content_version, f.version)
+				 WHERE fc.hash = ? AND f.deleted = 0 LIMIT 50`, hash).some((row) => this.sharing.level(reader, row) !== "hidden");
   }
   basesToRead(max, skip = new Set) {
     return this.sql.all("SELECT * FROM files WHERE deleted = 0 AND kind = 'blob' AND path LIKE '%.base' AND (base_hash IS NULL OR base_hash != hash) ORDER BY rowid LIMIT ?", max + skip.size).filter((row) => isBasePath(row.path) && !skip.has(`${row.file_id}:${row.hash}`)).slice(0, max).map((row) => ({ fileId: row.file_id, hash: row.hash, size: row.size, chunks: chunksOf(this.sql, row.file_id, row.content_version ?? row.version) }));
@@ -23788,6 +24415,25 @@ function forgetCaller(caller) {
   return false;
 }
 
+// src/http/store-chunk.ts
+var TRIES = 12;
+var WAIT_MS = 250;
+async function storeChunk(platform, vaultId, call, p, { hash, bytes }, wait = (ms) => new Promise((done) => setTimeout(done, ms))) {
+  for (let tries = 1;; tries++) {
+    try {
+      if (!(await call("missing", p, [hash], true)).length)
+        return;
+      break;
+    } catch (e) {
+      if (!(e instanceof SyncError && e.code === "server-error") || tries >= TRIES)
+        throw e;
+      await wait(WAIT_MS);
+    }
+  }
+  await platform.blobs.put(`${vaultId}/${hash}`, bytes);
+  await call("chunkPresent", p, hash, bytes.length);
+}
+
 // src/http/agent-tools.ts
 class ToolRefusal extends SyncError {
   constructor(code, why, current) {
@@ -23795,7 +24441,7 @@ class ToolRefusal extends SyncError {
     this.message = why;
   }
 }
-var TRIES = 3;
+var TRIES2 = 3;
 var ADVICE = {
   unauthorized: "Your key isn't right any more. Ask the person you work for for a new one.",
   revoked: "Your key isn't right any more. Ask the person you work for for a new one.",
@@ -23913,7 +24559,7 @@ async function run2(r, p, tool, args) {
     const saved = await saveText(r, p, tool, args, reply.store);
     if (saved.ok)
       return saved.answer;
-    if (tries >= TRIES || !AGAIN.has(saved.code))
+    if (tries >= TRIES2 || !AGAIN.has(saved.code))
       throw new SyncError(saved.code, undefined, saved.current);
   }
 }
@@ -23993,13 +24639,8 @@ async function saveText(r, p, tool, args, store) {
   const hash = await contentHash(refs);
   if (had?.hash === hash)
     return answer(had.fileId);
-  const missing = new Set(await r.call("missing", p, refs.map((c) => c.hash)));
-  for (const chunk of chunks) {
-    if (!missing.delete(chunk.hash))
-      continue;
-    await r.platform.blobs.put(`${r.vaultId}/${chunk.hash}`, chunk.bytes);
-    await r.call("chunkPresent", p, chunk.hash, chunk.size);
-  }
+  for (const chunk of new Map(chunks.map((c) => [c.hash, c])).values())
+    await storeChunk(r.platform, r.vaultId, r.call, p, chunk);
   const op = { op: "put", path, ...had ? { fileId: had.fileId } : {}, base, hash, size: bytes.length, mtime: Date.now(), chunks: refs };
   const [result] = await r.call("commit", p, [op], [factsFor(path, text)]);
   return result.ok ? answer(result.fileId) : result;
@@ -24597,7 +25238,7 @@ async function cancel(blob) {
 }
 
 // ../packages/calendar/src/dates.ts
-var DAY3 = /^(\d{4})-(\d{2})-(\d{2})$/;
+var DAY4 = /^(\d{4})-(\d{2})-(\d{2})$/;
 var DAY_TIME = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::\d{2}(?:\.\d+)?)?$/;
 var WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 var pad = (n, w = 2) => String(n).padStart(w, "0");
@@ -24610,7 +25251,7 @@ function parseWhen(value) {
   if (typeof value !== "string")
     return null;
   const text = value.trim();
-  const d = DAY3.exec(text);
+  const d = DAY4.exec(text);
   if (d)
     return validDay(+d[1], +d[2], +d[3]) ? { day: text, minutes: null } : null;
   const t = DAY_TIME.exec(text);
@@ -27722,7 +28363,6 @@ class Agents {
   dropMachines(agentId) {
     this.sql.run("DELETE FROM agent_machines WHERE agent_id = ?", agentId);
     this.sql.run("DELETE FROM claims WHERE agent_id = ?", agentId);
-    this.sql.run("DELETE FROM agent_chunks WHERE agent_id = ?", agentId);
   }
   changes(reader, agentId, before = Number.MAX_SAFE_INTEGER, chat) {
     const row = this.own(reader, agentId);
@@ -27855,12 +28495,6 @@ class Agents {
     const oldest = this.sql.all(`SELECT last_at FROM agent_files f WHERE agent_id = ? AND action = 'deleted' AND last_at > ?
 			 AND NOT (made = 1 AND (last_at - first_at < ? OR ${IN_ITS_LANE})) ORDER BY last_at DESC LIMIT 1 OFFSET ?`, row.agent_id, since, HOUR_MS, LIMITS.agentDeletesHour - 1)[0];
     return oldest ? oldest.last_at + HOUR_MS : null;
-  }
-  uploaded(agentId, hash) {
-    this.sql.run("INSERT OR REPLACE INTO agent_chunks (agent_id, hash, at) VALUES (?, ?, ?)", agentId, hash, this.now());
-  }
-  hasUploaded(agentId, hash) {
-    return this.sql.all("SELECT 1 FROM agent_chunks WHERE agent_id = ? AND hash = ?", agentId, hash).length > 0;
   }
   forgetOld() {
     const now = this.now();
@@ -29488,9 +30122,12 @@ class NoteHistory {
   lastText(fileId) {
     return textOf2(this.sql.all("SELECT data FROM note_version_parts WHERE file_id = ? AND n = (SELECT MAX(n) FROM note_versions WHERE file_id = ?) ORDER BY part", fileId, fileId));
   }
-  collect(keepMs) {
-    for (const v of this.sql.all("SELECT file_id, n FROM note_versions WHERE created < ?", this.now() - keepMs))
+  collect(keepMs, room) {
+    for (const v of this.sql.all("SELECT file_id, n FROM note_versions WHERE created < ? ORDER BY created", this.now() - keepMs)) {
+      if (room() <= 0)
+        return;
       this.drop(v.file_id, v.n);
+    }
   }
   dropFile(fileId) {
     this.sql.run("DELETE FROM note_sources WHERE file_id = ?", fileId);
@@ -30029,493 +30666,10 @@ function remembered3(says) {
   };
 }
 
-// src/core/schema.ts
-var AGENT_TABLES = `
-	CREATE TABLE IF NOT EXISTS agents (
-		agent_id TEXT PRIMARY KEY, person_id TEXT NOT NULL, name TEXT NOT NULL, color TEXT NOT NULL, folders TEXT NOT NULL,
-		include_private INTEGER NOT NULL DEFAULT 0, secret_hash TEXT NOT NULL, key_made INTEGER NOT NULL, created INTEGER NOT NULL,
-		expires INTEGER NOT NULL, ended INTEGER, seen_at INTEGER NOT NULL DEFAULT 0, deletes_free_until INTEGER,
-		calls_hour INTEGER NOT NULL DEFAULT 0, calls INTEGER NOT NULL DEFAULT 0, calls_day INTEGER NOT NULL DEFAULT 0,
-		day_calls INTEGER NOT NULL DEFAULT 0, day_rows INTEGER NOT NULL DEFAULT 0, made_on TEXT
-	);
-	CREATE INDEX IF NOT EXISTS agents_person ON agents (person_id);
-	CREATE TABLE IF NOT EXISTS agent_machines (
-		device_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, name TEXT NOT NULL, created INTEGER NOT NULL, last_seen INTEGER NOT NULL,
-		build TEXT, country TEXT, applied_mark INTEGER NOT NULL DEFAULT 0
-	);
-	CREATE INDEX IF NOT EXISTS agent_machines_agent ON agent_machines (agent_id);
-	CREATE TABLE IF NOT EXISTS agent_files (
-		agent_id TEXT NOT NULL, file_id TEXT NOT NULL, action TEXT NOT NULL, path TEXT NOT NULL, from_path TEXT,
-		first_at INTEGER NOT NULL, last_at INTEGER NOT NULL, made INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (agent_id, file_id)
-	);
-	CREATE INDEX IF NOT EXISTS agent_files_last ON agent_files (agent_id, last_at);
-	CREATE TABLE IF NOT EXISTS agent_log (id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL, detail TEXT);
-	CREATE INDEX IF NOT EXISTS agent_log_agent ON agent_log (agent_id, id);
-	CREATE TABLE IF NOT EXISTS agent_chunks (agent_id TEXT NOT NULL, hash TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (agent_id, hash));
-	CREATE TABLE IF NOT EXISTS agent_waits (file_id TEXT PRIMARY KEY);
-	CREATE TABLE IF NOT EXISTS private_pictures (file_id TEXT PRIMARY KEY);
-	CREATE TABLE IF NOT EXISTS kept_closed (file_id TEXT PRIMARY KEY, level TEXT, says TEXT, was TEXT, until INTEGER);
-	CREATE TABLE IF NOT EXISTS lifted_marks (owner TEXT NOT NULL, folder_key TEXT NOT NULL, until INTEGER NOT NULL, PRIMARY KEY (owner, folder_key));
-	CREATE TABLE IF NOT EXISTS exact_folders (folder_key TEXT PRIMARY KEY, path TEXT NOT NULL, by_person TEXT NOT NULL, at INTEGER NOT NULL);
-	CREATE TABLE IF NOT EXISTS claims (
-		folder_key TEXT PRIMARY KEY, path TEXT NOT NULL, agent_id TEXT NOT NULL, device_id TEXT NOT NULL, since INTEGER NOT NULL, heard INTEGER NOT NULL
-	);
-	CREATE TABLE IF NOT EXISTS lanes (
-		lane_id TEXT PRIMARY KEY, name TEXT NOT NULL, base TEXT NOT NULL, folder TEXT NOT NULL, person_id TEXT NOT NULL, agent_id TEXT,
-		created INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'open', closed INTEGER
-	);
-	CREATE TABLE IF NOT EXISTS lane_files (
-		lane_id TEXT NOT NULL, path_key TEXT NOT NULL, path TEXT NOT NULL, base_file_id TEXT NOT NULL, base_version INTEGER NOT NULL,
-		base_hash TEXT NOT NULL, removed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (lane_id, path_key)
-	);
-	CREATE TABLE IF NOT EXISTS lane_texts (lane_id TEXT NOT NULL, path_key TEXT NOT NULL, part INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (lane_id, path_key, part))
-`;
-var MIGRATIONS = [
-  `
-	CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-	CREATE TABLE people (
-		person_id TEXT PRIMARY KEY, name TEXT NOT NULL, admin INTEGER NOT NULL DEFAULT 0,
-		removed INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL
-	);
-	CREATE TABLE devices (
-		device_id TEXT PRIMARY KEY, person_id TEXT NOT NULL, name TEXT NOT NULL, public_key TEXT NOT NULL,
-		revoked INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL
-	);
-	CREATE TABLE invites (
-		code TEXT PRIMARY KEY, kind TEXT NOT NULL, person_id TEXT, admin INTEGER NOT NULL DEFAULT 0,
-		created_by TEXT NOT NULL, expires INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0
-	);
-	CREATE TABLE files (
-		file_id TEXT PRIMARY KEY, path TEXT NOT NULL, scope TEXT NOT NULL, owner TEXT NOT NULL, kind TEXT NOT NULL,
-		version INTEGER NOT NULL, hash TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0,
-		mtime INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0,
-		facts TEXT, path_key TEXT NOT NULL, embedded_ever INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT 0
-	);
-	CREATE UNIQUE INDEX files_live_path ON files (path_key) WHERE deleted = 0;
-	CREATE TABLE file_chunks (file_id TEXT NOT NULL, version INTEGER NOT NULL, ord INTEGER NOT NULL, hash TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY (file_id, version, ord));
-	CREATE INDEX file_chunks_hash ON file_chunks (hash);
-	CREATE TABLE chunks (hash TEXT PRIMARY KEY, size INTEGER NOT NULL, created INTEGER NOT NULL);
-	CREATE TABLE log (
-		seq INTEGER PRIMARY KEY AUTOINCREMENT, file_id TEXT NOT NULL, action TEXT NOT NULL, path TEXT NOT NULL,
-		from_path TEXT, person TEXT, at INTEGER NOT NULL
-	);
-	CREATE INDEX log_file ON log (file_id, action);
-	CREATE TABLE note_parts (file_id TEXT NOT NULL, upd INTEGER NOT NULL, part INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (file_id, upd, part));
-	CREATE TABLE access (
-		file_id TEXT NOT NULL, person_id TEXT NOT NULL, level TEXT NOT NULL, pending TEXT, loosen_at INTEGER,
-		held INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (file_id, person_id)
-	);
-	CREATE INDEX access_loosen ON access (loosen_at) WHERE loosen_at IS NOT NULL;
-	CREATE TABLE rules (
-		rule_id TEXT NOT NULL, owner TEXT NOT NULL, filter TEXT NOT NULL, who TEXT NOT NULL, level TEXT NOT NULL,
-		ord INTEGER NOT NULL, PRIMARY KEY (owner, rule_id)
-	);
-	CREATE TABLE embeds (note_id TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY (note_id, target));
-	CREATE INDEX embeds_target ON embeds (target);
-	`,
-  (sql) => {
-    addColumn(sql, "files", "handed_from", "TEXT");
-    addColumn(sql, "rules", "scope", "TEXT");
-  },
-  (sql) => {
-    addColumn(sql, "devices", "applied_mark", "INTEGER NOT NULL DEFAULT 0");
-    addColumn(sql, "files", "wait_device", "TEXT");
-    addColumn(sql, "files", "wait_mark", "INTEGER");
-  },
-  `
-	CREATE TABLE IF NOT EXISTS subscriptions (
-		device_id TEXT NOT NULL, sub_id TEXT NOT NULL, person_id TEXT NOT NULL, spec TEXT NOT NULL,
-		recheck_at INTEGER, version INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (device_id, sub_id)
-	);
-	CREATE TABLE IF NOT EXISTS sub_items (
-		device_id TEXT NOT NULL, sub_id TEXT NOT NULL, file_id TEXT NOT NULL, sig TEXT NOT NULL, item TEXT NOT NULL,
-		PRIMARY KEY (device_id, sub_id, file_id)
-	);
-	CREATE INDEX IF NOT EXISTS sub_items_file ON sub_items (file_id)
-	`,
-  (sql) => addColumn(sql, "devices", "push_token", "TEXT"),
-  (sql) => {
-    addColumn(sql, "devices", "last_wake", "INTEGER");
-    addColumn(sql, "devices", "wake_due", "INTEGER");
-  },
-  (sql) => addColumn(sql, "devices", "kind", "TEXT NOT NULL DEFAULT 'full'"),
-  (sql) => {
-    addColumn(sql, "files", "content_version", "INTEGER");
-    sql.run(`UPDATE files SET content_version = COALESCE(
-			(SELECT MAX(fc.version) FROM file_chunks fc WHERE fc.file_id = files.file_id AND fc.version <= files.version),
-			files.version) WHERE content_version IS NULL`);
-  },
-  `UPDATE files SET content_version = version WHERE kind = 'blob' AND size = 0 AND content_version IS NOT version`,
-  (sql) => {
-    addColumn(sql, "invites", "folders", "TEXT");
-    addColumn(sql, "devices", "folders", "TEXT");
-  },
-  (sql) => {
-    sql.run(`CREATE TABLE IF NOT EXISTS blob_versions (
-			file_id TEXT NOT NULL, version INTEGER NOT NULL, hash TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
-			created INTEGER NOT NULL, replaced INTEGER, by_person TEXT, PRIMARY KEY (file_id, version)
-		)`);
-    sql.run("CREATE INDEX IF NOT EXISTS blob_versions_replaced ON blob_versions (replaced) WHERE replaced IS NOT NULL");
-    sql.run("CREATE TABLE IF NOT EXISTS gc_pending (hash TEXT PRIMARY KEY)");
-    addColumn(sql, "chunks", "unused_since", "INTEGER");
-    addColumn(sql, "chunks", "offered", "INTEGER");
-    const now = Date.now();
-    sql.run(`INSERT OR IGNORE INTO blob_versions (file_id, version, hash, size, mtime, created, replaced)
-			SELECT file_id, COALESCE(content_version, version), hash, size, mtime, 0, CASE WHEN deleted = 1 THEN ? END
-			FROM files WHERE kind = 'blob'`, now);
-    sql.run(`INSERT OR IGNORE INTO blob_versions (file_id, version, hash, size, mtime, created, replaced)
-			SELECT DISTINCT fc.file_id, fc.version, '', 0, 0, 0, ? FROM file_chunks fc`, now);
-  },
-  `
-	CREATE TABLE IF NOT EXISTS note_layouts (file_id TEXT PRIMARY KEY, layout INTEGER NOT NULL, keys TEXT NOT NULL, next INTEGER NOT NULL);
-	CREATE TABLE IF NOT EXISTS seg_facts (
-		seg_key TEXT PRIMARY KEY, file_id TEXT NOT NULL, start_state TEXT NOT NULL, end_state TEXT NOT NULL, facts TEXT NOT NULL
-	);
-	CREATE INDEX IF NOT EXISTS seg_facts_file ON seg_facts (file_id)
-	`,
-  (sql) => addColumn(sql, "invites", "created", "INTEGER"),
-  (sql) => {
-    addColumn(sql, "files", "history_from", "INTEGER");
-    sql.run(`CREATE TABLE IF NOT EXISTS note_versions (
-			file_id TEXT NOT NULL, n INTEGER NOT NULL, created INTEGER NOT NULL, size INTEGER NOT NULL, by_person TEXT,
-			parts INTEGER NOT NULL, PRIMARY KEY (file_id, n)
-		)`);
-    sql.run("CREATE INDEX IF NOT EXISTS note_versions_created ON note_versions (created)");
-    sql.run("CREATE TABLE IF NOT EXISTS note_version_next (file_id TEXT PRIMARY KEY, next INTEGER NOT NULL)");
-    sql.run("CREATE TABLE IF NOT EXISTS note_sources (file_id TEXT PRIMARY KEY, source TEXT NOT NULL, at INTEGER NOT NULL)");
-    sql.run(`CREATE TABLE IF NOT EXISTS note_version_parts (
-			file_id TEXT NOT NULL, n INTEGER NOT NULL, part INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (file_id, n, part)
-		)`);
-  },
-  (sql) => {
-    sql.run(`CREATE TABLE IF NOT EXISTS notices (
-			id INTEGER PRIMARY KEY AUTOINCREMENT, person_id TEXT NOT NULL, kind TEXT NOT NULL, device_id TEXT NOT NULL,
-			device_name TEXT NOT NULL, at INTEGER NOT NULL
-		)`);
-    sql.run("CREATE INDEX IF NOT EXISTS notices_person ON notices (person_id, id)");
-    addColumn(sql, "devices", "notice_seen", "INTEGER NOT NULL DEFAULT 0");
-    addColumn(sql, "devices", "revoked_by", "TEXT");
-    addColumn(sql, "devices", "revoked_at", "INTEGER");
-  },
-  (sql) => {
-    sql.run("DROP INDEX IF EXISTS files_live_path");
-    sql.run("CREATE INDEX IF NOT EXISTS files_live_path_key ON files (path_key) WHERE deleted = 0");
-    addColumn(sql, "files", "log_due", "INTEGER");
-    sql.run("CREATE TABLE IF NOT EXISTS meter (hour INTEGER PRIMARY KEY, requests INTEGER NOT NULL, messages INTEGER NOT NULL, writes INTEGER NOT NULL)");
-  },
-  (sql) => {
-    sql.run("CREATE TABLE IF NOT EXISTS widget_cmds (device_id TEXT NOT NULL, cmd_id TEXT NOT NULL, result TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (device_id, cmd_id))");
-    sql.run("CREATE INDEX IF NOT EXISTS widget_cmds_at ON widget_cmds (at)");
-    sql.run(`CREATE TABLE IF NOT EXISTS sub_deps (
-			device_id TEXT NOT NULL, sub_id TEXT NOT NULL, file_id TEXT NOT NULL, dep_id TEXT NOT NULL,
-			PRIMARY KEY (device_id, sub_id, file_id, dep_id)
-		)`);
-    sql.run("CREATE INDEX IF NOT EXISTS sub_deps_dep ON sub_deps (dep_id)");
-    sql.run(`CREATE TABLE IF NOT EXISTS reminder_status (
-			device_id TEXT PRIMARY KEY, person_id TEXT NOT NULL, on_ INTEGER NOT NULL, planned_until INTEGER, at INTEGER NOT NULL
-		)`);
-  },
-  (sql) => {
-    sql.run(`CREATE TABLE IF NOT EXISTS path_settings (
-			owner TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, target_key TEXT NOT NULL, level TEXT NOT NULL,
-			scope TEXT NOT NULL DEFAULT '', moving INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (owner, kind, target_key, scope)
-		)`);
-  },
-  (sql) => {
-    addColumn(sql, "sub_items", "ver", "INTEGER NOT NULL DEFAULT 0");
-    addColumn(sql, "subscriptions", "floor", "INTEGER NOT NULL DEFAULT 0");
-    sql.run("UPDATE subscriptions SET floor = version");
-    sql.run(`CREATE TABLE IF NOT EXISTS sub_removed (
-			device_id TEXT NOT NULL, sub_id TEXT NOT NULL, file_id TEXT NOT NULL, ver INTEGER NOT NULL,
-			PRIMARY KEY (device_id, sub_id, file_id)
-		)`);
-  },
-  (sql) => {
-    addColumn(sql, "subscriptions", "stamped", "INTEGER NOT NULL DEFAULT 0");
-    sql.run("UPDATE subscriptions SET stamped = version, floor = MAX(floor, version)");
-  },
-  (sql) => {
-    addColumn(sql, "invites", "vault_name", "TEXT");
-    addColumn(sql, "notices", "by_person", "TEXT");
-    addColumn(sql, "devices", "last_seen", "INTEGER");
-  },
-  (sql) => {
-    addColumn(sql, "people", "color", "TEXT");
-    addColumn(sql, "devices", "build", "TEXT");
-  },
-  (sql) => {
-    addColumn(sql, "invites", "used_by", "TEXT");
-  },
-  (sql) => {
-    addColumn(sql, "files", "base_facts", "TEXT");
-    addColumn(sql, "files", "base_hash", "TEXT");
-    addColumn(sql, "subscriptions", "skipped", "TEXT");
-  },
-  `
-	DELETE FROM sub_items WHERE device_id IN (SELECT device_id FROM devices WHERE kind = 'widget');
-	DELETE FROM sub_deps WHERE device_id IN (SELECT device_id FROM devices WHERE kind = 'widget');
-	DELETE FROM sub_removed WHERE device_id IN (SELECT device_id FROM devices WHERE kind = 'widget');
-	DELETE FROM subscriptions WHERE device_id IN (SELECT device_id FROM devices WHERE kind = 'widget');
-	UPDATE devices SET wake_due = 0 WHERE kind = 'widget' AND revoked = 0 AND push_token IS NOT NULL
-	`,
-  `
-	CREATE TABLE IF NOT EXISTS retired_segments (seg_key TEXT PRIMARY KEY, file_id TEXT NOT NULL, retired INTEGER NOT NULL, readers TEXT NOT NULL);
-	CREATE INDEX IF NOT EXISTS retired_segments_at ON retired_segments (retired)
-	`,
-  (sql) => {
-    addColumn(sql, "files", "hold_ms", "INTEGER");
-    addColumn(sql, "people", "note_hold", "INTEGER");
-  },
-  undefined,
-  undefined,
-  (sql) => {
-    addColumn(sql, "devices", "step_up_key", "TEXT");
-    addColumn(sql, "devices", "step_up_at", "INTEGER");
-    addColumn(sql, "notices", "link", "TEXT");
-  },
-  (sql) => {
-    addColumn(sql, "note_sources", "by_person", "TEXT");
-    addColumn(sql, "note_versions", "own", "INTEGER NOT NULL DEFAULT 0");
-    runEach(sql, AGENT_TABLES);
-  },
-  undefined,
-  undefined,
-  undefined,
-  (sql) => {
-    addColumn(sql, "agent_machines", "chats", "TEXT");
-    addColumn(sql, "agent_files", "by_chats", "TEXT");
-    addColumn(sql, "lanes", "chats", "TEXT");
-    runEach(sql, `CREATE TABLE IF NOT EXISTS agent_chats (
-				agent_id TEXT NOT NULL, chat_id TEXT NOT NULL, kind TEXT NOT NULL, name TEXT, device_id TEXT NOT NULL, machine TEXT NOT NULL,
-				first_at INTEGER NOT NULL, last_at INTEGER NOT NULL, PRIMARY KEY (agent_id, chat_id)
-			);
-			CREATE TABLE IF NOT EXISTS lane_places (folder TEXT NOT NULL, base TEXT NOT NULL, PRIMARY KEY (folder, base));
-			CREATE TABLE IF NOT EXISTS lane_copies (file_id TEXT PRIMARY KEY, base_file_id TEXT, by_agent TEXT);
-			UPDATE agents SET day_rows = 0`);
-    for (const { path, of, by } of sql.all("SELECT l.folder || '/' || t.path AS path, t.base_file_id AS of, l.agent_id AS by FROM lane_files t JOIN lanes l ON l.lane_id = t.lane_id WHERE t.removed = 0"))
-      sql.run("INSERT OR IGNORE INTO lane_copies (file_id, base_file_id, by_agent) SELECT file_id, ?, ? FROM files WHERE path_key = ? AND deleted = 0", of, by, pathKey(path, "vault", ""));
-  },
-  (sql) => {
-    addColumn(sql, "agents", "hidden", "TEXT");
-    addColumn(sql, "agents", "hidden_exact", "INTEGER NOT NULL DEFAULT 0");
-    addColumn(sql, "agent_machines", "hidden", "INTEGER NOT NULL DEFAULT 0");
-  },
-  undefined,
-  `
-	CREATE INDEX IF NOT EXISTS files_log_due ON files (log_due) WHERE log_due IS NOT NULL;
-	CREATE INDEX IF NOT EXISTS files_wait_device ON files (wait_device) WHERE wait_device IS NOT NULL;
-	`,
-  (sql) => {
-    runEach(sql, `
-			CREATE TABLE IF NOT EXISTS embed_access (
-				file_id TEXT NOT NULL, person_id TEXT NOT NULL, level TEXT NOT NULL, pending TEXT, loosen_at INTEGER,
-				held INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (file_id, person_id)
-			);
-			CREATE INDEX IF NOT EXISTS embed_access_loosen ON embed_access (loosen_at) WHERE loosen_at IS NOT NULL
-			`);
-    addColumn(sql, "kept_closed", "by_notes", "INTEGER NOT NULL DEFAULT 0");
-  },
-  marksByChoice,
-  undefined,
-  undefined,
-  undefined,
-  markLogRepeats,
-  undefined,
-  undefined,
-  `
-	CREATE TABLE IF NOT EXISTS left_closed (
-		person TEXT NOT NULL, hash TEXT NOT NULL, name_key TEXT NOT NULL, file_id TEXT NOT NULL, device TEXT, path TEXT NOT NULL,
-		path_key TEXT NOT NULL, size INTEGER NOT NULL, kept TEXT NOT NULL, words TEXT NOT NULL, at INTEGER NOT NULL,
-		PRIMARY KEY (person, hash, name_key, file_id)
-	) WITHOUT ROWID;
-	CREATE INDEX IF NOT EXISTS left_closed_name ON left_closed (person, name_key, device, at) WHERE kept != '[]';
-	CREATE INDEX IF NOT EXISTS left_closed_path ON left_closed (person, path_key) WHERE kept != '[]';
-	CREATE TABLE IF NOT EXISTS came_closed (file_id TEXT PRIMARY KEY, people TEXT NOT NULL, was TEXT NOT NULL) WITHOUT ROWID;
-	CREATE TABLE IF NOT EXISTS came_from (
-		file_id TEXT PRIMARY KEY, person TEXT NOT NULL, device TEXT, hash TEXT NOT NULL, name_key TEXT NOT NULL,
-		was INTEGER NOT NULL, folder_key TEXT, at INTEGER NOT NULL
-	) WITHOUT ROWID;
-	CREATE INDEX IF NOT EXISTS came_from_hash ON came_from (person, hash, name_key);
-	CREATE INDEX IF NOT EXISTS came_from_name ON came_from (person, name_key) WHERE was = 0;
-	CREATE INDEX IF NOT EXISTS came_from_folder ON came_from (folder_key) WHERE folder_key IS NOT NULL;
-	CREATE TABLE IF NOT EXISTS came_last (device TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID;
-	CREATE TABLE IF NOT EXISTS marked_closed (
-		person TEXT NOT NULL, was TEXT NOT NULL, was_key TEXT NOT NULL, folder TEXT NOT NULL, folder_key TEXT NOT NULL,
-		at INTEGER NOT NULL, off_at INTEGER, PRIMARY KEY (person, was_key, folder_key)
-	) WITHOUT ROWID
-	`
-];
-function marksByChoice(sql) {
-  const given = sql.all(`SELECT a.person_id AS person, a.folders, a.hidden, (a.ended IS NULL AND a.expires > ? AND p.removed = 0) AS works
-			 FROM agents a JOIN people p ON p.person_id = a.person_id WHERE a.hidden_exact = 1 AND a.hidden IS NOT NULL`, Date.now()).map(({ person, works, folders, hidden }) => ({ person, works: !!works, reach: { folders: JSON.parse(folders), hidden: JSON.parse(hidden) } }));
-  for (const { folder_key, path, by_person } of sql.all("SELECT folder_key, path, by_person FROM exact_folders WHERE path LIKE '%/.%'")) {
-    const key = pathKey(path, "vault", "");
-    const files = (whose, ...of) => sql.all(`SELECT 1 FROM files f WHERE f.scope = 'vault' AND f.path_key >= ? AND f.path_key < ? ${whose} LIMIT 1`, key + "/", key + "0", ...of).length > 0;
-    const knew = (person) => files("AND (f.owner = ? OR EXISTS (SELECT 1 FROM access a WHERE a.file_id = f.file_id AND a.person_id = ? AND a.level <> 'hidden'))", person, person);
-    const covering = given.filter(({ reach }) => chosenHidden(path, reach.hidden) === path);
-    const own = covering.filter(({ person }) => person === by_person);
-    const byPlace = own.some(({ reach }) => chosenHidden(path, reach.hidden.filter((entry) => entry.includes("/"))) === path);
-    if (!own.length || byPlace || knew(by_person) || !files(""))
-      continue;
-    const next = covering.find(({ person, works, reach }) => works && agentReaches(path, reach) !== "hidden" && knew(person));
-    if (next)
-      sql.run("UPDATE exact_folders SET by_person = ? WHERE folder_key = ?", next.person, folder_key);
-    else
-      sql.run("DELETE FROM exact_folders WHERE folder_key = ?", folder_key);
-  }
-}
-function runEach(sql, script) {
-  for (const statement of script.split(";").map((s) => s.trim()).filter(Boolean))
-    sql.run(statement);
-}
-function addColumn(sql, table, column, type) {
-  const has = sql.all(`PRAGMA table_info(${table})`).some((c) => c.name === column);
-  if (!has)
-    sql.run(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
-}
-function migrate(sql) {
-  sql.run("CREATE TABLE IF NOT EXISTS _migrations (n INTEGER PRIMARY KEY)");
-  const done = new Set(sql.all("SELECT n FROM _migrations").map((r) => r.n));
-  MIGRATIONS.forEach((script, n) => {
-    if (script === undefined || done.has(n))
-      return;
-    sql.tx(() => {
-      if (typeof script === "function")
-        script(sql);
-      else
-        runEach(sql, script);
-      sql.run("INSERT INTO _migrations (n) VALUES (?)", n);
-    });
-  });
-}
-
-// src/core/meter.ts
-var HOUR = 3600000;
-var DAY4 = 24 * HOUR;
-var FREE_DAY = 1e5;
-var SURELY_LARGER = 2 * FREE_DAY;
-var TIDY_FROM = 22 * HOUR;
-var TIDY_UP_TO = 0.7 * FREE_DAY;
-var TIDY_LEAST = 5000;
-var FLUSH_MS = 60000;
-var KEEP_HOURS = 24 * 14;
-
-class Meter {
-  sql;
-  now;
-  hour = -1;
-  counts = { requests: 0, messages: 0, writes: 0 };
-  flushedAt = 0;
-  asked = 0;
-  known = null;
-  constructor(sql, now) {
-    this.sql = sql;
-    this.now = now;
-  }
-  request() {
-    this.roll();
-    this.counts.requests++;
-    this.maybeFlush();
-  }
-  message() {
-    this.roll();
-    this.counts.messages++;
-    this.maybeFlush();
-  }
-  write(rows = 1) {
-    this.counts.writes += rows;
-  }
-  counted(sql) {
-    return {
-      all: (q, ...p) => {
-        const rows = sql.all(q, ...p);
-        this.asked += 1 + rows.length;
-        return rows;
-      },
-      run: (q, ...p) => {
-        const rows = sql.run(q, ...p);
-        this.write(typeof rows === "number" ? rows : 1);
-        return rows;
-      },
-      tx: (fn) => sql.tx(fn)
-    };
-  }
-  report(hours = 48) {
-    this.roll();
-    const since = Math.floor(this.now() / HOUR) * HOUR - (hours - 1) * HOUR;
-    const rows = this.sql.all("SELECT hour, requests, messages, writes FROM meter WHERE hour >= ? ORDER BY hour DESC", since);
-    const byHour = new Map(rows.map((r) => [r.hour, { ...r }]));
-    const cur = byHour.get(this.hour) ?? { hour: this.hour, requests: 0, messages: 0, writes: 0 };
-    cur.requests += this.counts.requests;
-    cur.messages += this.counts.messages;
-    cur.writes += this.counts.writes;
-    byHour.set(this.hour, cur);
-    return [...byHour.values()].sort((a, b) => b.hour - a.hour).map((r) => ({ ...r, billable: Math.ceil(r.requests + r.messages / 20) }));
-  }
-  spare() {
-    const { written, most } = this.today();
-    if (Math.max(written, most) > SURELY_LARGER)
-      return Infinity;
-    const left = TIDY_UP_TO - written;
-    return this.now() % DAY4 < TIDY_FROM || left < TIDY_LEAST ? 0 : left;
-  }
-  spareFrom() {
-    if (this.spare() > 0)
-      return this.now();
-    const evening = Math.floor(this.now() / DAY4) * DAY4 + TIDY_FROM;
-    return this.now() < evening ? evening : evening + DAY4;
-  }
-  today() {
-    this.roll();
-    const day = Math.floor(this.now() / DAY4);
-    if (this.known?.day !== day) {
-      const days = new Map;
-      for (const { hour, writes } of this.sql.all("SELECT hour, writes FROM meter")) {
-        const of = Math.floor(hour / DAY4);
-        days.set(of, (days.get(of) ?? 0) + writes);
-      }
-      const written = days.get(day) ?? 0;
-      days.delete(day);
-      this.known = { day, written, most: Math.max(0, ...days.values()) };
-    }
-    return { written: this.known.written + this.counts.writes, most: this.known.most };
-  }
-  unsaved() {
-    return this.counts.writes > 0;
-  }
-  flush() {
-    const { requests, messages, writes } = this.counts;
-    if (this.hour < 0 || !requests && !messages && !writes)
-      return;
-    this.counts = { requests: 0, messages: 0, writes: 0 };
-    this.flushedAt = this.now();
-    this.sql.run(`INSERT INTO meter (hour, requests, messages, writes) VALUES (?, ?, ?, ?)
-			 ON CONFLICT (hour) DO UPDATE SET requests = requests + excluded.requests, messages = messages + excluded.messages,
-			 writes = writes + excluded.writes`, this.hour, requests, messages, writes + 1);
-    if (this.known?.day === Math.floor(this.hour / DAY4))
-      this.known.written += writes + 1;
-  }
-  roll() {
-    const hour = Math.floor(this.now() / HOUR) * HOUR;
-    if (hour === this.hour)
-      return;
-    this.flush();
-    if (this.hour >= 0)
-      this.sql.run("DELETE FROM meter WHERE hour < ?", hour - KEEP_HOURS * HOUR);
-    this.hour = hour;
-  }
-  maybeFlush() {
-    if (this.now() - this.flushedAt >= FLUSH_MS)
-      this.flush();
-  }
-}
-
 // src/core/vault.ts
 var JOIN_FOLDERS_MS = 60000;
 var UTF8 = new TextEncoder;
 var OXIDIAN_CODE_FILES = ["main.js", "manifest.json", "styles.css"];
-var VERSION_KEEP_MS = 30 * 86400000;
-var CHUNK_GRACE_MS = 86400000;
 var GC_EVERY_MS = 86400000;
 var GC_RETRY_MS = 60000;
 var BASES_PER_READ = 20;
@@ -30552,6 +30706,7 @@ class VaultCore {
   options;
   people;
   files;
+  cleanUp;
   notes;
   segments;
   history;
@@ -30568,10 +30723,12 @@ class VaultCore {
   sql;
   constructor(raw, options) {
     this.options = options;
-    migrate(raw);
+    const steps = migrate(raw);
     const now = options.now ?? Date.now;
     this.now = now;
     this.meter = new Meter(raw, now);
+    if (steps)
+      this.meter.updated(steps);
     const counted = this.meter.counted(raw);
     const attachments = new Attachments(counted);
     const sql = {
@@ -30596,6 +30753,7 @@ class VaultCore {
     this.configDir = options.configDir ?? ".obsidian";
     this.people = new People(sql, now);
     this.files = new Files(sql, this.configDir, now, this.people.agents, this.meter);
+    this.cleanUp = new CleanUp(sql, now, this.meter);
     this.notes = new NoteHost(sql);
     this.segments = new NoteSegments(sql, this.notes, now, (fileId) => this.readersNow(fileId));
     this.history = new NoteHistory(sql, now);
@@ -30798,9 +30956,8 @@ class VaultCore {
       at = String(this.now() + GC_EVERY_MS);
       this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('gc_at', ?)", at);
     }
-    const retry = meta("gc_retry_at");
-    const pending = this.sql.all("SELECT COUNT(*) AS n FROM gc_pending")[0].n > 0;
-    return pending && retry ? Math.min(Number(at), Number(retry)) : Number(at);
+    const again = this.cleanUp.unconfirmed() ? meta("gc_retry_at") : this.cleanUp.nextDue();
+    return again == null ? Number(at) : Math.min(Number(at), Number(again));
   }
   gcDue() {
     const at = this.gcAt();
@@ -30808,18 +30965,21 @@ class VaultCore {
   }
   collectGarbage() {
     const meta = (key) => this.sql.all("SELECT value FROM meta WHERE key = ?", key)[0]?.value;
-    if (Number(meta("gc_at") ?? 0) <= this.now())
+    const first = Number(meta("gc_at") ?? 0) <= this.now();
+    if (first) {
       this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('gc_at', ?)", String(this.now() + GC_EVERY_MS));
+      this.cleanUp.begin();
+      this.sharing.leftClosed.collect(VERSION_KEEP_MS, () => this.cleanUp.room());
+      this.history.collect(VERSION_KEEP_MS, () => this.cleanUp.room());
+      this.segments.collectRetired(this.now() - VERSION_KEEP_MS);
+      this.people.agents.forgetOld();
+      this.dropGoneMachines();
+    }
     this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('gc_retry_at', ?)", String(this.now() + GC_RETRY_MS));
-    this.history.collect(VERSION_KEEP_MS);
-    this.segments.collectRetired(this.now() - VERSION_KEEP_MS);
-    this.sharing.leftClosed.collect(VERSION_KEEP_MS);
-    this.people.agents.forgetOld();
-    this.dropGoneMachines();
-    return this.files.collect(VERSION_KEEP_MS, CHUNK_GRACE_MS);
+    return this.cleanUp.round(first);
   }
   chunksDeleted(hashes) {
-    this.files.chunksDeleted(hashes);
+    this.cleanUp.deleted(hashes);
   }
   vaultKnown = false;
   rememberVault(vault) {
@@ -31805,8 +31965,8 @@ class VaultCore {
     this.sharing.handOver(personId, shared.map((row) => row.file_id));
     this.sharing.embedAccess.tookOver(reader.person, shared.filter((row) => row.kind !== "note").map((row) => row.path), personId);
   }
-  missing(p, hashes) {
-    return this.files.missing(this.people.authorize(p), hashes);
+  missing(p, hashes, toStore = false) {
+    return this.files.missing(this.people.authorize(p), hashes, toStore);
   }
   chunkPresent(p, hash, size) {
     this.files.chunkPresent(this.people.authorize(p), hash, size);
@@ -32982,11 +33142,7 @@ async function putChunk(request, platform, vaultId, hash, p, call) {
     return fail("too-large");
   if (await sha256(bytes) !== hash)
     return fail("bad-hash");
-  const missing = await call("missing", p, [hash]);
-  if (missing.length) {
-    await platform.blobs.put(`${vaultId}/${hash}`, bytes);
-    await call("chunkPresent", p, hash, bytes.length);
-  }
+  await storeChunk(platform, vaultId, call, p, { hash, bytes });
   return json({ ok: true });
 }
 var MISSING = JSON.stringify({ error: "missing" });
@@ -33531,13 +33687,13 @@ desktop.ini
 \`,{mode:384})}).catch(()=>{return})}}async function bg(e,t){return(await $$(Wx(e,zx),"utf8").catch(()=>"")).split(\`
 \`).filter(Boolean).slice(-t)}async function _u(e,t){let n=Pe(e.id),s={...process.env,...ba(process.env,wn())==="restart"?{NODE_USE_ENV_PROXY:"1",[Ou]:"1"}:{}};delete s[Bt];let i=await R0({exe:process.execPath,args:[...process.execArgv,t,Fu,e.id],cwd:n,env:s}),r=Date.now()+Vx,o=null;while(Date.now()<r){o=i.ended();let l=await ls(n);if(l?.kind==="background"&&await z$(l))return l;if(o!==null&&l?.kind!=="background")break;await vg(100)}let a=(await bg(n,3)).map((l)=>l.slice(l.indexOf(" ")+1));throw new O(C.failed,"no-background",\`The background process didn't start: \${o??"it took too long"}.\${a.length?\` It last said: \${a.join(" / ")}\`:""}\`,"Every command works without it too: \`oxidian flush\` sends what changed. \`oxidian watch\` tries again.")}async function z$(e){try{return await ar(e,"ready",null,1e4),!0}catch{return!1}}async function Hx(e,t){let n=Pe(e.id),s=W$(n,e.secret),i=await mn.take(n,"background",t);for(let c=Date.now()+Vx;!(i instanceof mn)&&i.kind==="command"&&Date.now()<c;await vg(200))i=await mn.take(n,"background",t);if(!(i instanceof mn))return;let r,o=new Promise((c)=>r=c),a=!1,l=(c)=>{if(!a)s(\`stopping: \${c}\`);a=!0,r()};i.onLost=()=>l("another process has the folder now");for(let c of["SIGTERM","SIGINT","SIGHUP"])process.on(c,()=>l(c));new Sa((c)=>{s(\`unexpected: \${c instanceof Error?c.stack??c.message:String(c)}\`),l("an unexpected error")});try{s(\`started, version \${t}, on \${wn().bun?"Bun":\`Node \${wn().node}\`}\`);let c=await ti.open(e,{version:t,log:s},!0);c.onSignedOut=(h)=>l(h==="agent-ended"?"the access ended":"its key no longer works"),c.onBroken=()=>l("what it remembers can't be written");let u=new Gx(c,s,l);await c.lookAround(),await c.begin(),await c.leaveOutChats(),i.serve(async(h,f)=>{if(h==="ready")return null;if(h==="stop")return u.close(()=>l("asked to"));return u.run(h,f)}),u.start(),await o,await u.close(()=>{}),await c.end()}catch(c){throw s(\`failed: \${at(c).message}\`),c}finally{await i.release()}}class Gx{machine;log;end;timers=new Set;closed=!1;busy=0;moved=!1;anew=null;constructor(e,t,n){this.machine=e;this.log=t;this.end=n;e.onMoved=()=>this.moved=!0}async run(e,t){if(this.closed)throw new O(C.failed,"stopping","The background process is stopping.","Run the command again.");await this.anew,this.busy++;try{return await this.machine.nameChats(),await this.machine.run(e,t)}finally{this.busy--}}every(e,t,n){if(this.closed)return;let s=setTimeout(async()=>{this.timers.delete(s);let i=wg;try{i=await n()}catch(r){if(r instanceof as)return this.end(r.message);this.log(\`\${t}: \${r instanceof Error?r.message:String(r)}\`),i=3e4}this.every(i,t,n)},e);this.timers.add(s)}start(){this.every(1e3,"looking at the folder",async()=>(await this.startAnew(),await this.machine.nameChats(),Y0(await this.machine.lookAround()))),this.every(wg,"a pass",async()=>(await this.machine.engine.syncNow(),await this.machine.leaveOutChats(),wg)),this.every(v.claimRenewMs,"renewing claims",async()=>(await this.machine.renewClaims(),v.claimRenewMs))}async startAnew(){if(!this.moved||this.busy)return;this.moved=!1,this.log("the server knows this machine by a new id; starting anew over the same files"),this.anew=this.machine.startAnew().finally(()=>this.anew=null),await this.anew}async close(e){this.closed=!0;for(let t of this.timers)clearTimeout(t);while(this.busy)await vg(20);return await this.anew,setTimeout(e,50),null}}import{existsSync as V$}from"node:fs";import{delimiter as H$,isAbsolute as G$,join as K$,relative as J$}from"node:path";function kg(){try{return process.cwd()}catch(e){if(e.code!=="ENOENT")throw e;return null}}var Kx=()=>({runtime:"bun"in process.versions?"bun":"node",execPath:process.execPath,script:process.argv[1],cwd:kg(),path:process.env.PATH??process.env.Path??"",platform:process.platform,there:V$});function Jx(e,t){let n=t==="win32"?e.replaceAll("\\\\","/"):e;return/^[\\w@%+=:,./-]+$/.test(n)?n:\`"\${n}"\`}function xg({script:e,cwd:t,platform:n}=Kx()){let s=t===null?"":J$(t,e);return Jx(s&&!s.startsWith("..")&&!G$(s)?s:e,n)}function Nu(e=Kx()){let t=e.platform==="win32"?[\`\${e.runtime}.exe\`,\`\${e.runtime}.cmd\`]:[e.runtime];return\`\${e.path.split(H$).some((s)=>s&&t.some((i)=>e.there(K$(s,i))))?e.runtime:Jx(e.execPath,e.platform)} \${xg(e)}\`}var Sg=(e,t)=>e.replace(/(\`|Usage: )oxidian (?=[a-z<])/g,(n,s)=>\`\${s}\${t} \`);function Ag(e,t){let n=(i)=>typeof i==="string"?Sg(i,t):Array.isArray(i)?i.map(n):i,s=(i)=>typeof i==="object"&&i!==null&&"why"in i?{...i,why:n(i.why)}:i;return Object.fromEntries(Object.entries(e).map(([i,r])=>{if(["message","hint","text","lines"].includes(i))return[i,n(r)];return[i,Array.isArray(r)?r.map(s):r]}))}import{realpath as pB}from"node:fs/promises";import{text as gB}from"node:stream/consumers";import{mkdir as Y$,readdir as X$,realpath as Eg}from"node:fs/promises";import{homedir as Z$,hostname as Q$}from"node:os";import{dirname as eB,resolve as tB}from"node:path";var nB="The link looks like https://<server>/agent/<vault>, with the key after # when it holds one. Copy it whole from what you were given, in double quotes.",Ig=(e)=>e.replace(/^\\uFEFF/,"").trim().replace(/^(["'])([^]*)\\1$/,"$2").trim(),sB=(e)=>Xu(e)??ii(e)?.key??null;function Yx(e,t,n){let[s,i]=e,r=ii(Ig(t??n[Bt]??""));return i===void 0&&s!==void 0&&r&&!s.includes("://")?{folder:s}:{link:s,folder:i}}function Og(e,t,n){let s=Ig(t??n[Bt]??""),i=ii(e===void 0?s:Ig(e));if(!i)throw H(e===void 0?"Joining needs the link you were given.":"That isn't a link to a vault for agents.",nB);let r=i.key??sB(s);if(r)return{...i,key:r};if(s)throw H(t===null?\`What \${Bt} holds isn't a key to a vault.\`:"What standard input held isn't a key to a vault.","A key starts with oxw1. and is one line without spaces. Ask the person you work for for a new one if part of it is missing.");throw H("The link holds no key.",\`Give the key in the environment variable \${Bt}, or through standard input with --stdin; never as an argument of its own.\`)}var iB=(e)=>(e??Q$()).replace(/[\\u0000-\\u001f]/g," ").trim().slice(0,v.nameMax)||"machine";async function rB(e){let t=tB(e),n;try{await Y$(t,{recursive:!0}),n=await Eg(t)}catch(i){let r=at(i);throw new O(r.exit,"no-folder",\`\${t} can't be made: \${r.message}\`,"Name another folder: \`oxidian join <link> <folder>\`.")}let s=await Eg(aa()).catch(()=>aa());if(Xt(s,n)||Xt(n,s)||n===eB(n)||n===await Eg(Z$()).catch(()=>""))throw H(\`\${n} can't be the synced folder: everything in it would go to the vault.\`,"Name a folder of its own: \`oxidian join <link> vault\`.");return n}var oB=async(e)=>(await X$(e)).some((t)=>t!==ot);async function Tg(e,t){let{target:n,version:s}=e,i=await rB(e.folder),r=await lr(),o=await ru(i)??r.find((S)=>S.folder===i)??null,a=o&&o.server===n.server&&o.vault===n.vault&&o.agentId===n.key.agentId;if(o&&!a)throw new O(C.usage,"joined-elsewhere",\`\${i} is joined through another access ("\${o.self.name}" on \${o.server}).\`,\`Run \\\`oxidian leave --folder "\${i}"\\\` first, or name another folder.\`);for(let S of r)if(S.folder!==i&&(Xt(i,S.folder)||Xt(S.folder,i)))throw H(\`\${i} and the joined folder \${S.folder} are inside one another.\`,"Name a folder of its own.");if(await Jp(i)&&!o&&!e.useExisting)throw H(\`\${i} has an .oxidian folder this machine knows nothing of: it was joined from another machine, or came with files from somewhere else.\`,"Name an empty or new folder. If this one is meant, add --use-existing: everything in it then goes to the vault.");if(!o&&!e.useExisting&&await oB(i))throw H(\`\${i} has files in it already, and everything in a joined folder goes to the vault.\`,"Name an empty or new folder, or add --use-existing if they should.");let c=new ka,u=o?.machine&&!e.name?o.machine:iB(e.name);if(o)await wa(o.id,e.chat);let h=o?await va(o.id):{chats:e.chat?[e.chat]:[],unnamed:!e.chat},f;try{f=await Fo(c.fetch,n,{name:u,build:s,machine:o?.device.deviceId,hidden:!0,...h})}catch(S){throw aB(S,n,c)}let{session:d,device:p}=f;if(o)await t(o);let g=o&&(await Gs(o.id)??o),m=g&&g.device.deviceId!==p.deviceId,y={v:1,id:g?.id??z0(),folder:i,server:n.server,vault:n.vault,agentId:n.key.agentId,secret:n.key.secret,machine:u,device:{personId:p.personId,deviceId:p.deviceId},adopt:m?g.adopt??g.device.deviceId:g?.adopt,self:d.agent,fileMax:e.fileMax??g?.fileMax,watch:g?.watch??!1};await Ks(y);let w=await q0(y);if(!w)return{state:y,again:!!o};return await au(y),w.server===y.server&&w.vault===y.vault&&w.agentId===y.agentId&&w.secret===y.secret?{state:w,again:!0}:Tg(e,t)}function aB(e,t,n){if(!(e instanceof T))return at(e,t.server);switch(e.code){case"network":{let s=na(t.server,n.down??void 0);return new O(s.exit,s.code,s.message,\`\${Tu()??"This machine must be allowed to connect to that address: if its network is restricted, ask for it to be added."} Then run the same command again.\`)}case"not-found":return new O(C.failed,"no-workspaces",\`\${t.server} has no vault "\${t.vault}" for agents.\`,"Check the link, or ask the person you work for to update their Oxidian server.");case"unauthorized":return new O(C.signedOut,"unauthorized","The server doesn't take this key: it was replaced, or part of it is missing.","Copy the link whole, in double quotes. If it's right, ask the person you work for for a new key.");case"agent-ended":return new O(C.signedOut,"agent-ended",$p,"Ask the person who gave it for a new one.");default:return at(e,t.server)}}import{createInterface as lB}from"node:readline";var cB=-32603,Xx="mcp-session-id",Aa=(e)=>typeof e==="object"&&e!==null&&!Array.isArray(e)?e:{},Pg=(e)=>/^[\\x21-\\x7e]([\\x20-\\x7e]*[\\x21-\\x7e])?$/.test(e)&&!e.startsWith("=?")?e:\`=?base64?\${ce(It.encode(e))}?=\`;function uB(e,t){let n=Aa(e.params),s=Aa(n._meta)["io.modelcontextprotocol/protocolVersion"],i=typeof s==="string"?s:t;return{"content-type":"application/json",accept:"application/json, text/event-stream",...i?{"mcp-protocol-version":Pg(i)}:{},...typeof e.method==="string"?{"mcp-method":Pg(e.method)}:{},...typeof n.name==="string"?{"mcp-name":Pg(n.name)}:{}}}async function Zx(e,t,n,s){let i=Gi(e.server,e.vault,"mcp"),r=\`Bearer \${_a(e.key)}\`,o=null,a=null;n.on("error",(h)=>{if(h.code!=="EPIPE")throw h});let l=(h)=>n.write(\`\${JSON.stringify(h)}
 \`),c=async(h)=>{let f={};try{f=Aa(JSON.parse(h))}catch{}let d=(m)=>"id"in f?l({jsonrpc:"2.0",id:f.id,error:{code:cB,message:m}}):void 0,p;try{p=await s(i,{method:"POST",headers:{...uB(f,o),...e.chat?{[lm]:e.chat}:{},...a?{[Xx]:a}:{},authorization:r},body:h})}catch{return void d(\`The server \${e.server} couldn't be reached. Try again in a moment.\`)}if(p.status===202)return;let g=Aa(await p.json().catch(()=>null));if(g.jsonrpc!=="2.0")return void d(typeof g.message==="string"?g.message:p.status===404?"This server has no tools for agents: it must be updated, or the vault's name is wrong.":\`The server answered \${p.status}. Try again in a moment.\`);if(f.method==="initialize"){let m=Aa(g.result).protocolVersion;if(typeof m==="string")o=m;a=p.headers.get(Xx)}l(g)},u=new Set;for await(let h of lB({input:t,crlfDelay:1/0})){if(!h.trim())continue;let f=c(h).finally(()=>u.delete(f));if(u.add(f),o===null)await f}await Promise.all(u)}var Qx=50;function Le(e,t){if(!t.length)return[];let n=t.length-Qx;return["",\`\${e}:\`,...t.slice(0,Qx).map((s)=>\`  \${s}\`),...n>0?[\`  … and \${n} more (--json lists all)\`]:[]]}var fs=(e)=>e.map(({path:t,why:n})=>\`\${t}: \${n}\`),eS=(e)=>\`\${e.path===""?"the whole vault":e.path} (\${e.level==="edit"?"read and write":"read only"})\`,tS=(e)=>\`Everything here is on the server\${e.length?", except what is left out (below)":""}\`,nS=(e)=>e?\`, until \${e.slice(0,10)}\`:"";function sS(e){if(e<1024)return\`\${e} B\`;let t=["KB","MB","GB","TB"],n=e/1024,s=0;while(n>=1024&&s<t.length-1)n/=1024,s++;return\`\${n<10?n.toFixed(1):Math.round(n)} \${t[s]}\`}var Mg=(e)=>e.ok?[]:["",e.message,...e.hint?[e.hint]:[]],iS=({hidden:e,hiddenExact:t})=>e?.length?[\`Hidden folders in those that you may use too, with everything in them: \${e.join(", ")}.\${t?" Files there are kept exactly as you write them, never merged.":""}\`]:[],rS=({includePrivate:e})=>e?[]:["Files marked Private aren't given to this access."];function oS(e){return[\`\${e.again?"Joined again":"Joined"}: "\${e.workspace}", working for \${e.person}\${nS(e.expires)}.\`,\`The vault's folders appear in \${e.folder}.\`,...Le("You may use",e.folders.map(eS)),...iS(e),...rS(e),"",e.again?"What this folder keeps is kept in step from here on.":"Nothing is downloaded yet. \`oxidian ls\` lists what is there, \`oxidian add <folder>\` downloads it and keeps it in step.",e.watching?"Changes go up by themselves in the background. Run \`oxidian flush\` before you say you're done.":"Nothing runs in the background: \`oxidian flush\` sends what you changed.",...e.chat===null?[\`\${e.person} can see what each chat made, but nothing here says which one you are: add \\\`--chat <id>\\\` to every command, always the same one.\`]:[]]}function aS(e){if(!e.entries.length)return[e.path?\`Nothing is in \${e.path}.\`:"Nothing is there."];return e.entries.flatMap((t)=>{let n=[t.kind==="folder"?be(t.files??0,"file"):t.kind==="note"?"note":sS(t.size??0),...t.level==="read"?["read only"]:[],...t.here?["here"]:[]],s=\`\${t.path}\${t.kind==="folder"?"/":""}  (\${n.join(", ")})\`;return t.properties&&Object.keys(t.properties).length?[s,\`  \${JSON.stringify(t.properties)}\`]:[s]})}function lS(e){let t=e.paths.map((n)=>n||"the whole vault").join(", ");return[...e.downloaded.length?[\`Downloaded \${be(e.downloaded.length,"file")}; \${t} is kept in step from now on.\`]:[],...e.removed.length?[\`Removed \${be(e.removed.length,"file")} from this machine; they are still in the vault.\`]:[],...!e.downloaded.length&&!e.removed.length?[\`\${t}: nothing to do here.\`]:[],...Le("Still here",fs(e.left)),...Le("In the vault, but not here",fs(e.missing)),...Mg(e)]}function cS(e){return[...e.ok?[\`\${tS(e.leftOut)}\${e.sent?\` (\${be(e.sent,"file")} sent just now)\`:""}.\`]:[],...Le("Can't go to the vault as it is",fs(e.refused)),...Le("Not sent yet",fs(e.waiting)),...Le("Left out, and so only on this machine",fs(e.leftOut)),...uS(e.moves),...Le("Named with --allow-delete, but not missing here, so nothing was done",e.notMissing??[]),...hS(e.conflicts),...Mg(e)]}var uS=(e)=>Le("Moved here, not in the vault",e.map((t)=>\`\${t.from} to \${t.to}: \${be(t.others,"file")} in it \${t.others===1?"isn't":"aren't"} on this machine\`)),hS=(e)=>Le("Changed in the vault too; look at both and keep what is right",e.map((t)=>\`\${t.path} (the vault's), \${t.copy} (from here)\`)),hB={live:"connected: changes go both ways at once",polling:"connected without a live socket: changes made elsewhere arrive within a minute",idle:"the server answers; nothing runs in the background (\`oxidian watch\` starts it)",offline:"the server can't be reached; changes here wait"};function Lg(e){let t=e.waiting.length+e.refused.length;return[\`Access "\${e.workspace}" on \${e.server}\${nS(e.expires)}.\`,\`Folder: \${e.folder}\`,\`Server: \${hB[e.connection]}.\`,t||e.deletesHeld||e.moves.length?\`Not on the server: \${[t?be(t,"file"):"",e.deletesHeld?\`\${be(e.deletesHeld,"file")} missing here and not deleted there\`:"",e.moves.length?\`\${be(e.moves.length,"folder")} moved here\`:""].filter(Boolean).join("; ")}.\`:\`\${tS(e.leftOut)}.\`,...e.newer?[\`The server has a newer oxidian (\${e.newer}; this is \${e.version}): fetch it again, as the last line here says.\`]:[],...Le("Kept here",e.kept.map((n)=>\`\${n.path||"the whole vault"} (\${be(n.files,"file")}, \${sS(n.bytes)})\`)),...Le("You may use",e.folders.map(eS)),...iS(e),...rS(e),...Le("Not sent yet",fs(e.waiting)),...Le("Can't go to the vault as it is",fs(e.refused)),...Le("Left out, and so only on this machine",fs(e.leftOut)),...Le("Missing here, and not deleted in the vault",e.missing??[]),...uS(e.moves),...hS(e.conflicts),...Le("Claimed folders",e.claims.map((n)=>\`\${n.folder}: \${n.mine?"this machine":\`\${n.name} (\${n.machine})\`}, until \${new Date(n.until).toISOString()}\`))]}function fS(e){if("released"in e)return[\`\${e.released} is free again.\`];return[\`\${e.claim.folder} is yours: other agents can't change it.\`,e.kept?"It stays yours while syncing runs in the background; \`oxidian release\` gives it back.":\`Nothing renews it without the background process, so it frees itself at \${new Date(e.claim.until).toISOString()}.\`]}var Cg=(e)=>\`\${e.path}: \${e.change}\${e.state==="ready"?"":e.state==="same"?", the same as the base by now":e.blocked?\`, can't be merged. \${Be[e.blocked]}\`:", changed in the base too (conflict)"}\`;function dS(e){if("discarded"in e)return[\`Discarded: lane \${Qs(e.lane)}. \${e.lane.base} is as it was.\`];if("lanes"in e&&e.opened!==void 0){let[{name:t,base:n,folder:s}]=e.lanes;return[\`Lane "\${t}" is open: it changes \${n}, and its files are in \${s}.\`,\`On this machine that is \${e.opened}\`,\`\\\`oxidian lane take "\${t}" <file in \${n}>\\\` puts a file there to change it; a new file goes there too, by the path it should have in \${n}.\`]}if("lanes"in e)return e.lanes.length?e.lanes.map((t)=>\`\${Qs(t)} (\${be(t.files,"file")})\`):["No lane is open."];if("files"in e)return[\`Lane "\${e.lane.name}": changes \${e.lane.base}, in \${e.lane.folder}.\`,...e.files.length?e.files.map((t)=>\`  \${Cg(t)}\`):["  Nothing is changed yet."]];return[e.merged.length?\`Merged \${be(e.merged.length,"file")} into \${e.lane.base}, of lane \${Qs(e.lane)}.\`:\`Nothing was merged of lane \${Qs(e.lane)}.\`,...Le("Changed on both sides",e.conflicts.map(Cg)),...Le("Changed while this ran, and left as they are; merge again",e.changed.map(Cg)),...Le("For your person to merge",e.refused),...Mg(e)]}var pS=(e)=>[e.watching?\`\${e.folder} syncs in the background.\`:\`Nothing syncs \${e.folder} in the background now.\`],gS=(e)=>e.lines.length?e.lines:["Nothing was written yet."],mS=(e)=>[e.message,...e.hint?[e.hint]:[]],fB=(e)=>{let t=Object.entries(e).map(([s,i])=>[\`--\${s}\${i.value?\` <\${i.value}>\`:""}\`,i.about]),n=Math.max(...t.map(([s])=>s.length));return t.map(([s,i])=>\`  \${s.padEnd(n)}  \${i}\`)},dB="Exit codes: 0 done, 1 failed, 2 wrong command, 3 not joined, 4 the access ended or its key changed, 5 not everything is on the server, 6 server out of reach, 7 refused, 8 held back until you say it was meant (many files missing here, or a folder moved), 9 this machine is in the way (a full disk, a file it may not use).";function yS(e,t){if(e!==null){let s=cs[e];return[\`Usage: oxidian \${e} \${s.args}\`.trimEnd(),"",s.about,"",...fB({...s.options,...cu})]}let n=Math.max(...Object.keys(cs).map((s)=>s.length));return[\`oxidian \${t}: part of an Obsidian vault as ordinary files, kept in step with its Oxidian server.\`,"",...Object.entries(cs).map(([s,i])=>\`  \${s.padEnd(n)}  \${i.about.split(/(?<=\\.) /)[0]}\`),"","\`oxidian help <command>\` says more about one. Every command takes --json, --folder <folder> and --chat <id>.","Start it from beside the joined folder, never from inside: Bun runs what a bunfig.toml in the folder you stand in says, and files there may be from others.","Work on the files as you would on any others. A file goes up once nothing has written to it for 2 seconds.","What the vault should never get, list in .oxidianignore at the top of the folder, written like a .gitignore.",dB]}var mB=6e5,Fg=(e)=>new Promise((t)=>setTimeout(t,e));async function yB(e,t){let n=await ls(Pe(e.id));if(n?.kind==="background"){if(n.version===t.version)return n;await Du(e)}else if(n)return null;if(!e.watch)return null;try{return await _u(e,t.script)}catch{return null}}async function wB(e,t,n,s){let i=Date.now()+mB,r=0;for(;;){let o=await yB(e,t);if(o)try{return await ar(o,n,s)}catch(l){let c=l instanceof O&&["starting","stopping"].includes(l.code),u=l instanceof O&&l.code==="gone"&&r++<2;if(u&&!vB(n,s))throw new O(C.failed,"unknown-outcome","The background process stopped before it said whether that was done.","Look with \`oxidian lane list\` and \`oxidian lane diff\` before you run it again.");if(!(c||u)||Date.now()>i)throw l;await Fg(200);continue}let a=await mn.take(Pe(e.id),"command",t.version);if(a instanceof mn)try{return await bB(e,t,n,s)}finally{await a.release()}if(Date.now()>i)throw new O(C.failed,"busy","Another oxidian command has had this folder open for 10 minutes.","Wait for it to end, or stop it.");await Fg(200)}}var vB=(e,t)=>e!=="lane"||["list","diff"].includes(t.do);async function bB(e,t,n,s){let i=await ti.open(e,{version:t.version}),r=i.prepare(n,s);try{let o=!ti.SERVER_ALONE.has(n);if(o)await i.begin();let a=await i.run(n,s);if(o)await i.leaveOutChats();return a}finally{r(),await i.end()}}async function Du(e){let t=Pe(e.id),n=await ls(t);if(n?.kind!=="background")return;await ar(n,"stop",null).catch((i)=>{if(!(i instanceof O)||!["gone","starting"].includes(i.code))throw i});let s=Date.now()+6e4;while((await ls(t))?.token===n.token){if(Date.now()>s)throw new O(C.failed,"busy","The background process doesn't stop.",\`End process \${n.pid}, then run the command again.\`);await Fg(50)}}async function wS({command:e,args:t,options:n},s){if(e==="join")return SB(t,n,s);if(e==="mcp")return AB(t[0],n);let i=await Yp(typeof n.folder==="string"?n.folder:null,s.cwd,e==="leave"),r=Eu(n);if(e!=="log"&&e!=="stop")await wa(i.id,r);let o=(c)=>H0(c,i.folder,s.cwd),a=(c)=>o(c)||vS("The whole vault can't be used here; name a folder in it."),l=(c,u=null)=>wB(i,s,c,u);switch(e){case"ls":{let c=await l("list",{path:t[0]===void 0?"":o(t[0]),deep:!!n.deep,properties:!!n.properties});return{json:c,text:aS(c)}}case"add":case"drop":{let c=await l(e,{paths:[...new Set(t.map(o))]});return{json:c,text:lS(c)}}case"status":{let c=await l("status");return{json:c,text:c.newer?[...Lg(c),"",um(i.server,wn().bun?"bun":"node",xg().replaceAll('"',""))]:Lg(c)}}case"flush":{let c=uu(n,"wait",0,86400),{allowDelete:u,allowNew:h}=kB(t,n,o),f=await l("flush",{allowDeletes:!!n["allow-deletes"],allowDelete:u,allowMoves:!!n["allow-moves"],allowNew:h,waitMs:c===void 0?void 0:c*1e3});return{json:f,text:cS(f)}}case"claim":case"release":{let c=await l(e,{folder:a(t[0])});return{json:c,text:fS(c)}}case"lane":{let c=await l("lane",{...xB(t,n,o,a),chat:r?.id});return{json:c,text:dS(c)}}case"watch":{if(await $u(i,!0),(await ls(Pe(i.id)))?.kind!=="background")await _u(i,s.script);return Rg(i,!0)}case"stop":return await Du(i),await $u(i,!1),Rg(i,!1);case"leave":return await l("leave",{force:!!n.force}).catch((c)=>{let u=at(c);if(!(u.exit===C.signedOut||u.code==="folder-gone"||n.force&&c instanceof O))throw c}),await Du(i),await au(i),Rg(i,!1);case"log":{let c={ok:!0,lines:await bg(Pe(i.id),uu(n,"lines",1,1e5)??40)};return{json:c,text:gS(c)}}default:throw H(\`There is no command "\${e}".\`)}}async function $u(e,t){await Ks({...await Gs(e.id)??e,watch:t})}function vS(e){throw H(e)}function Rg(e,t){let n={ok:!0,folder:e.folder,watching:t};return{json:n,text:pS(n)}}function kB(e,t,n){let[s,i]=["allow-delete","allow-new"].map((o)=>t[o]);if(s&&t["allow-deletes"])throw H("--allow-deletes deletes all that is missing here, --allow-delete only what it names. Give one of the two.");if(e.length&&!s&&!i)throw H("\`oxidian flush\` takes no files: it sends everything.");if(e.length&&s&&i)throw H("With both --allow-delete and --allow-new, each file needs its own: --allow-delete <file> --allow-delete <file> --allow-new <file>.");let r=(o,a)=>(a?[...a,...e]:[]).map((l)=>{let c=n(l);if(c==="")throw H(\`--\${o} names files, one by one.\`);return{typed:l,path:c}});return{allowDelete:r("allow-delete",s).map(({typed:o,path:a})=>o!==a&&La(fe,o)!==null?[o,a]:[a]),allowNew:r("allow-new",i).map(({path:o})=>o)}}function xB(e,t,n,s){let[i,...r]=e,o=(u)=>typeof t[u]==="string"?t[u]:void 0,a=o("lane"),l=!!t["go-on"];if(i==="open"){let u=o("base");if(r.length!==1||!u)throw H("\`oxidian lane open\` needs a name and the folder it changes.","Usage: oxidian lane open <name> --base <folder>");let h=o("in");if(h!==void 0&&!/^\\.[^\\\\/]+$/.test(h))throw H("--in takes the name of a hidden folder in the base, such as .scratch.");return{do:i,args:r,base:s(u),goOn:l,in:h}}let c={};for(let u of t.keep??[]){let[,h,f]=/^(.+)=(lane|base)$/.exec(u)??vS(\`--keep \${u}: write --keep <file>=lane or --keep <file>=base.\`);c[n(h)]=f}return{do:i,args:r.map((u,h)=>h===0&&!a&&!/[\\\\/]/.test(u)?u:n(u)),lane:a,keep:t.keep?c:void 0,goOn:l}}async function SB(e,t,n){let s=t.stdin?await gB(process.stdin):null,i=Eu(t),{link:r,folder:o}=Yx(e,s,process.env),a=Og(r,s,process.env),l=uu(t,"max-file",1,1e4),{state:c,again:u}=await Tg({target:a,folder:o??(typeof t.folder==="string"?t.folder:"vault"),name:typeof t.name==="string"?t.name:void 0,version:n.version,fileMax:l===void 0?void 0:Math.min(l*1024*1024,Number.MAX_SAFE_INTEGER),useExisting:!!t["use-existing"],chat:i},Du);await wa(c.id,i);let h=!t["no-watch"];if(await $u(c,h),h)try{await _u(c,n.script)}catch{h=!1,await $u(c,!1)}let{self:f}=c,d={ok:!0,folder:c.folder,workspace:f.name,person:f.personName,folders:f.folders,...mg(f),includePrivate:f.includePrivate,expires:yg(f.expires),watching:h,again:u,chat:i?.id??null};return{json:d,text:oS(d)}}async function AB(e,t){let n=process.env,s=Eu(t),i;if(e!==void 0||n.OXIDIAN_KEY?.includes("/agent/"))i=Og(e,null,n);else{let r=await Yp(typeof t.folder==="string"?t.folder:null,await pB(process.cwd()));i={server:r.server,vault:r.vault,key:{agentId:r.agentId,secret:r.secret}}}return process.stderr.write(\`oxidian: serving \${Er(i.server,i.vault)} over standard input and output.
-\`),await Zx({...i,chat:s?.id},process.stdin,process.stdout,(r,o)=>fetch(r,{...o,signal:AbortSignal.timeout(v.offlinePollMs*12)})),{json:{ok:!0},text:[]}}var Ea="0.11.1",OB=(e)=>e.replace(/oxw1\\.[A-Za-z0-9_.-]+/g,"oxw1.…"),bS=(e)=>\`\${e.map((t)=>t.replace(/[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]/g,"�")).join(\`
+\`),await Zx({...i,chat:s?.id},process.stdin,process.stdout,(r,o)=>fetch(r,{...o,signal:AbortSignal.timeout(v.offlinePollMs*12)})),{json:{ok:!0},text:[]}}var Ea="0.11.2",OB=(e)=>e.replace(/oxw1\\.[A-Za-z0-9_.-]+/g,"oxw1.…"),bS=(e)=>\`\${e.map((t)=>t.replace(/[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]/g,"�")).join(\`
 \`)}
 \`,_g=(e,t)=>new Promise((n,s)=>{let i=(r)=>!r||r.code==="EPIPE"?n():s(r);e.on("error",i),e.write(OB(t),i)});function TB(e){let t=Rx(e,process.env),n=EB(process.execPath,["--disable-warning=UNDICI-EHPA",...process.execArgv,process.argv[1],...t.args],{env:t.env,stdio:"inherit",windowsHide:!0});for(let s of["SIGINT","SIGTERM","SIGHUP"])process.on(s,()=>n.kill(s));return new Promise((s,i)=>{n.on("error",i),n.on("exit",(r,o)=>s(r??128+(o?IB.signals[o]:0)))})}async function PB(e){let t=(await lr()).find((n)=>n.id===e);if(!t)throw H("The background process is started by \`oxidian join\` and \`oxidian watch\`.");return await Hx(t,Ea),C.ok}async function CB(e){let t=e.includes("--json"),n=e[0]===Fu?null:new Sa;if(e.some((s)=>s.includes("oxw1.")))process.title="oxidian";try{let[s]=e;if(s===Fu)return await PB(e[1]);let i=Xp(e);if(!(["help","version","log","stop"].includes(i.command)||i.options.help)&&ba(process.env,wn())==="restart")return await TB(e);let{json:o,text:a}=await LB(i);if(o.ok&&n?.now.length)throw sa(n.now[0]);if(a.length)await _g(process.stdout,t?\`\${JSON.stringify(Ag(o,Nu()))}
 \`:Sg(bS(a),Nu()));return o.exit??C.ok}catch(s){let i=O.from(Ag((s instanceof O?s:at(s)).json,Nu())),r=()=>_g(process.stderr,\`oxidian: \${bS(mS(i.json))}\`);return await(t?_g(process.stdout,\`\${JSON.stringify(i.json)}
 \`).catch(r):r()),i.exit}}async function MB(){let e=kg();if(e===null)throw H("The folder this was run in is gone.","Go to one that is there (\`cd\` with its whole path), then run the command again.");return xS(e)}async function LB(e){if(e.command==="version")return{json:{ok:!0,version:Ea},text:[Ea]};if(e.command==="help"||e.options.help){let t=e.command==="help"?e.args[0]??null:e.command;if(t!==null)Xp([t,"--help"]);let n=yS(t,Ea);return{json:{ok:!0,text:n.join(\`
 \`)},text:n}}return wS(e,{version:Ea,script:await xS(process.argv[1]),cwd:await MB()})}function kS(e){process.exitCode=e,setTimeout(()=>process.exit(e),3e3).unref()}CB(process.argv.slice(2)).then(kS,(e)=>{console.error(e),kS(C.failed)});export{Ea as VERSION};
-`, hash: "aa57969d9dfad49d01b6ab6be89c95a893ce51589e1760c2d7cebb246a3636e4" }),
+`, hash: "64291edab39ac20a8a5c8e2d3dda980d4741ccc6016cfee781f293e39805ccd7" }),
     upgrade(request, vaultId, principal) {
       const url = new URL("https://vault.internal/socket");
       url.searchParams.set("principal", JSON.stringify(principal));
