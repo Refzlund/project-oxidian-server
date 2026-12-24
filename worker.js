@@ -1,4 +1,4 @@
-// Oxidian sync server 0.8.4. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.8.5. Built from Project Oxidian; don't edit by hand.
 /*!
 This file holds these packages:
 
@@ -1699,7 +1699,7 @@ var PROTOCOL_VERSION = 1;
 var OXIDIAN_PLUGIN_ID = "project-oxidian";
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.8.4";
+var SERVER_VERSION = "0.8.5";
 var JOIN_CHOICES_PLUGIN = "0.1.1";
 function olderVersion(a, b) {
   const x = a.split(".").map(Number);
@@ -19558,7 +19558,8 @@ class Files {
   }
   snapshot(reader) {
     const head = this.head();
-    const files = this.sql.all("SELECT * FROM files WHERE deleted = 0").map((row) => ({ row, level: this.sharing.level(reader, row) })).filter((x) => x.level !== "hidden").map((x) => this.meta(reader, x.row, x.level));
+    const rows = this.sql.all("SELECT * FROM files WHERE deleted = 0");
+    const files = this.sharing.agentPrivacy.reading(() => rows.map((row) => ({ row, level: this.sharing.level(reader, row) }))).filter((x) => x.level !== "hidden").map((x) => this.meta(reader, x.row, x.level));
     return { files, head, ...this.sharing.oneAudience(reader) ? { oneAudience: true } : {} };
   }
   onLog = null;
@@ -19750,10 +19751,12 @@ class Files {
       fileId = randomId(12);
       version = 1;
       this.sql.run("INSERT INTO files (file_id, path, scope, owner, kind, version, hash, size, mtime, path_key, content_version, base_facts, base_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)", fileId, op.path, scope, reader.person, "blob", version, op.hash, op.size, op.mtime, key, baseFacts, baseFacts === null ? null : op.hash);
+      this.sharing.agentPrivacy.pathsChanged();
       if (facts)
         this.sql.run("UPDATE files SET facts = ? WHERE file_id = ?", facts.facts, fileId);
       this.recordVersion(fileId, version, op, editorOf(reader));
       this.holdNew(fileId, scope, "blob", reader.person);
+      this.sharing.embedAccess.named(fileId, null, editorOf(reader));
       this.sharing.recompute(fileId, editorOf(reader), true);
       if (facts)
         this.sharing.setEmbeds(fileId, embedsOf(facts.facts), editorOf(reader));
@@ -19807,9 +19810,11 @@ class Files {
     this.beforeWrite(reader, this.device, row.path, "delete", row.file_id);
     const witnesses = this.clashWitnesses(row, row.path_key);
     this.sql.run("UPDATE files SET deleted = 1, version = version + 1 WHERE file_id = ?", row.file_id);
+    this.sharing.agentPrivacy.pathsChanged();
     this.sql.run("UPDATE blob_versions SET replaced = ? WHERE file_id = ? AND replaced IS NULL", this.now(), row.file_id);
     this.log(row.file_id, "delete", row.path);
     this.tellWitnesses(row.file_id, row.path_key, witnesses);
+    this.sharing.embedAccess.named(row.file_id, row.path, editorOf(reader));
     if (row.kind === "note" || row.path.toLowerCase().endsWith(".md"))
       this.sharing.setEmbeds(row.file_id, [], editorOf(reader));
     this.sharing.dropMoved(row.owner);
@@ -19833,12 +19838,15 @@ class Files {
     this.sharing.agentPrivacy.turning(row.file_id);
     this.sharing.renaming(row);
     this.sql.run("UPDATE files SET path = ?, path_key = ?, version = version + 1 WHERE file_id = ?", op.to, key, row.file_id);
+    this.sharing.agentPrivacy.pathsChanged();
     this.log(row.file_id, "rename", op.to, row.path);
     if (key !== row.path_key) {
       this.tellWitnesses(row.file_id, row.path_key, leaving);
       this.tellWitnesses(row.file_id, key, this.clashWitnesses(getFile(this.sql, row.file_id), key));
     }
+    this.sharing.embedAccess.named(row.file_id, row.path, editorOf(reader));
     this.sharing.recompute(row.file_id, editorOf(reader), false, row.path);
+    this.sharing.embedAccess.arrived(getFile(this.sql, row.file_id));
     this.sharing.dropMoved(row.owner);
     this.afterWrite(reader, getFile(this.sql, row.file_id), "move", false, row.path);
     return { ok: true, fileId: row.file_id, version: row.version + 1 };
@@ -21594,6 +21602,1416 @@ async function cancel(blob) {
   await blob.body.cancel().catch((e) => console.error("chunk bundle: cancelling a read failed", e));
 }
 
+// src/core/kept-closed.ts
+var UNTIL_READ = Number.MAX_SAFE_INTEGER;
+var NOTHING = { level: null, says: null, was: null, until: null };
+function keepClosed(had, { by, stood, now, until }) {
+  const kept = { ...had ?? NOTHING, was: null };
+  const waits = kept.until !== null;
+  if (by === "other") {
+    const before = standing(had, stood);
+    if (now.says === "unread" && before.says === "open")
+      kept.was = before.level;
+    if (before.says === "private" && now.says !== "private")
+      kept.says = "private";
+    if (before.says === "unread" && now.says === "open")
+      kept.says = "unread";
+    if (loosens(before.level, now.level))
+      Object.assign(kept, { level: before.level, byNotes: !loosens(before.itself ?? before.level, now.itself ?? now.level) || undefined });
+    if (waits)
+      kept.until = stood.says === "unread" && now.says === "open" ? null : until;
+  }
+  if (by === "owner" && (waits || kept.says === null && stood.says === "private"))
+    Object.assign(kept, { says: "private", until });
+  if (now.says === "private")
+    Object.assign(kept, { says: null, until: null });
+  if (kept.level !== null && now.says !== "unread" && !loosens(kept.level, now.level))
+    Object.assign(kept, { level: null, byNotes: undefined });
+  return kept.level === null && kept.says === null && kept.was === null ? null : kept;
+}
+function standing(had, stood) {
+  if (stood.says === "unread" && had?.was)
+    return { says: "open", level: had.was };
+  return {
+    says: stood.says === "private" ? stood.says : had?.says ?? stood.says,
+    level: stricter(stood.level, had?.level ?? "edit"),
+    itself: stricter(stood.itself ?? stood.level, had?.byNotes ? "edit" : had?.level ?? "edit")
+  };
+}
+
+class KeptClosed {
+  sql;
+  rows = null;
+  lifted = null;
+  constructor(sql) {
+    this.sql = sql;
+  }
+  of(fileId) {
+    return this.all().get(fileId) ?? null;
+  }
+  set(fileId, kept) {
+    const had = this.of(fileId);
+    if (had?.level === kept?.level && had?.says === kept?.says && had?.was === kept?.was && had?.until === kept?.until && !had?.byNotes === !kept?.byNotes)
+      return;
+    if (kept) {
+      this.sql.run("INSERT OR REPLACE INTO kept_closed (file_id, level, says, was, until, by_notes) VALUES (?, ?, ?, ?, ?, ?)", fileId, kept.level, kept.says, kept.was, kept.until, kept.byNotes ? 1 : 0);
+      this.all().set(fileId, kept);
+    } else {
+      this.sql.run("DELETE FROM kept_closed WHERE file_id = ?", fileId);
+      this.all().delete(fileId);
+    }
+  }
+  due(now) {
+    return [...this.all()].filter(([, kept]) => kept.until !== null && kept.until <= now).map(([fileId]) => fileId);
+  }
+  lift(owner, folder, until) {
+    this.sql.run("INSERT OR REPLACE INTO lifted_marks (owner, folder_key, until) VALUES (?, ?, ?)", owner, folder, until);
+    this.lifted = null;
+  }
+  inLifted(owner, path) {
+    const key = path.toLowerCase();
+    return this.folders().some((mark) => mark.owner === owner && key.startsWith(mark.folder + "/"));
+  }
+  settleLifted(now) {
+    const due = this.folders().filter((mark) => mark.until <= now);
+    for (const { owner, folder } of due)
+      this.sql.run("DELETE FROM lifted_marks WHERE owner = ? AND folder_key = ?", owner, folder);
+    if (due.length)
+      this.lifted = null;
+    return due;
+  }
+  nextDue() {
+    const times = [...[...this.all().values()].map((kept) => kept.until), ...this.folders().map((mark) => mark.until)].filter((t) => t !== null && t < UNTIL_READ);
+    return times.length ? Math.min(...times) : null;
+  }
+  forget() {
+    this.rows = null;
+    this.lifted = null;
+  }
+  all() {
+    this.rows ??= new Map(this.sql.all("SELECT file_id, level, says, was, until, by_notes FROM kept_closed").map(({ file_id, by_notes, ...kept }) => [file_id, by_notes ? { ...kept, byNotes: true } : kept]));
+    return this.rows;
+  }
+  folders() {
+    this.lifted ??= this.sql.all("SELECT owner, folder_key AS folder, until FROM lifted_marks");
+    return this.lifted;
+  }
+}
+
+// src/core/lane-places.ts
+var PLACES_MAX = 200;
+var at = (folder, rest) => [folder, rest].filter(Boolean).join("/");
+
+class LanePlaces {
+  sql;
+  known = null;
+  constructor(sql) {
+    this.sql = sql;
+  }
+  changed() {
+    this.known = null;
+  }
+  pairs() {
+    if (this.known)
+      return this.known;
+    const known = new Map;
+    const rows = this.sql.all("SELECT folder, base, person_id FROM lanes UNION ALL SELECT folder, base, NULL FROM lane_places");
+    for (const row of rows)
+      known.set(foldPath(row.folder), [...known.get(foldPath(row.folder)) ?? [], row]);
+    return this.known = known;
+  }
+  over(path) {
+    const pairs = this.pairs();
+    if (!pairs.size)
+      return [];
+    return foldersOver(foldPath(path)).flatMap((folder) => pairs.get(folder) ?? []).filter(({ folder, base }) => !(inFolder2(base, folder) && inFolder2(path, base)));
+  }
+  places(path) {
+    const found = new Set;
+    const ask = [path];
+    for (const from of ask) {
+      for (const pair of this.over(from)) {
+        const place = at(pair.base, relativeTo(from, pair.folder));
+        if (place === path || found.has(place))
+          continue;
+        found.add(place);
+        ask.push(place);
+      }
+      if (found.size > PLACES_MAX)
+        break;
+    }
+    return [...found];
+  }
+  isIn(path) {
+    if (path.startsWith(".") || path.includes("/."))
+      return this.places(path).length > 0;
+    return laneFolders(path).some((folder) => this.pairs().has(foldPath(folder)));
+  }
+  folders() {
+    return [...this.pairs().values()].map(([{ folder }]) => folder).filter((folder) => laneFolders(`${folder}/`).at(-1) === folder);
+  }
+  sees(path, agent) {
+    const level = agentSees(path, agent);
+    if (level === "hidden")
+      return level;
+    const places = this.places(path);
+    return places.length > PLACES_MAX || places.some((place) => agentSees(place, agent) === "hidden") ? "hidden" : level;
+  }
+  copied(fileId, of) {
+    this.sql.run("INSERT OR REPLACE INTO lane_copies (file_id, base_file_id, by_agent) VALUES (?, ?, ?)", fileId, of.base_file_id, of.by_agent);
+  }
+  copyOf(fileId) {
+    return this.sql.all("SELECT base_file_id, by_agent FROM lane_copies WHERE file_id = ?", fileId)[0] ?? null;
+  }
+  letGo(fileId) {
+    this.sql.run("DELETE FROM lane_copies WHERE file_id = ?", fileId);
+  }
+  shared({ file_id, path }) {
+    if (this.places(path).length)
+      this.copied(file_id, { base_file_id: null, by_agent: null });
+    else
+      this.letGo(file_id);
+  }
+  mayLieAt(path) {
+    return /(^|\/)lanes\/|\/\./i.test(path) || this.places(path).length > 0;
+  }
+  mayStandFor(folder) {
+    return [...this.pairs().values()].some((pairs) => pairs.some(({ base }) => inFolder2(base, folder) || inFolder2(folder, base)));
+  }
+  moved(person, from, to, real) {
+    if (foldPath(from) === foldPath(to))
+      return false;
+    const there = (path) => inFolder2(path, from) ? at(to, relativeTo(path, from)) : path;
+    const next = [];
+    for (const { folder, base, person_id } of [...this.pairs().values()].flat()) {
+      const whole = inFolder2(base, from) || inFolder2(folder, from);
+      const inLane = !whole && inFolder2(from, folder);
+      const part = !whole && !inLane && inFolder2(from, base);
+      if (!(whole || part || inLane && inFolder2(to, folder)) || person_id !== person && !real())
+        continue;
+      if (whole)
+        next.push({ folder, base }, { folder, base: there(base) }, { folder: there(folder), base: there(base) });
+      else if (part)
+        next.push({ folder: at(folder, relativeTo(from, base)), base: to });
+      else
+        next.push({ folder: to, base: at(base, relativeTo(from, folder)) });
+    }
+    for (const { folder, base } of next)
+      this.sql.run("INSERT OR IGNORE INTO lane_places (folder, base) VALUES (?, ?)", folder, base);
+    if (next.length)
+      this.changed();
+    return next.length > 0;
+  }
+  keep(closedBefore) {
+    this.sql.run("INSERT OR IGNORE INTO lane_places (folder, base) SELECT folder, base FROM lanes WHERE state != 'open' AND closed <= ?", closedBefore);
+  }
+}
+
+// src/core/sharing.ts
+var SETTING_RULE = "setting:";
+var REREAD = /* @__PURE__ */ Symbol("read again by a newer reader");
+var NEWCOMER = "\x00newcomer";
+var TRUE_AST = { expr: { k: "lit", v: true }, source: "true" };
+
+class Sharing {
+  sql;
+  files;
+  people;
+  configDir;
+  now;
+  cache = new Map;
+  settingCache = new Map;
+  agentPrivacy;
+  keptClosed;
+  lanes;
+  embedAccess;
+  goingOver = null;
+  constructor(sql, files, people, configDir, now) {
+    this.sql = sql;
+    this.files = files;
+    this.people = people;
+    this.configDir = configDir;
+    this.now = now;
+    this.keptClosed = new KeptClosed(sql);
+    this.lanes = new LanePlaces(sql);
+    this.embedAccess = new EmbedAccess(sql, this, configDir, now);
+  }
+  level(reader, row, copies = []) {
+    const stored = row.scope === "person" || row.owner === reader.person ? null : this.sql.all("SELECT level FROM access WHERE file_id = ? AND person_id = ?", row.file_id, reader.person)[0]?.level ?? "hidden";
+    const most = stored === null || stored === "hidden" ? stored : stricter(stored, this.embedAccess.limit(row, reader.person));
+    const level = levelFor(reader, row, this.configDir, most);
+    if (!reader.agent)
+      return level;
+    const own = this.agentLevel(reader.agent, reader.person, row, level);
+    return own !== "hidden" && this.keptInLane(reader, reader.agent, row, copies) ? "hidden" : own;
+  }
+  keptInLane(reader, agent, row, copies) {
+    const copy = this.lanes.copyOf(row.file_id);
+    if (copy && copy.base_file_id === null)
+      return false;
+    if (this.lanes.sees(row.path, agent) === "hidden") {
+      const made = copy ? null : getFile(this.sql, row.file_id);
+      return !made || !this.agentPrivacy.isOwnWork(made, agent.agentId);
+    }
+    if (!copy?.base_file_id || copies.includes(copy.base_file_id) || copy.by_agent === agent.agentId)
+      return false;
+    const original = getFile(this.sql, copy.base_file_id);
+    return !!original && this.level(reader, original, [...copies, row.file_id]) === "hidden";
+  }
+  agentLevel(agent, person, row, level) {
+    if (row.scope !== "vault" || adminOnly(classifyPath(row.path, { configDir: this.configDir })))
+      return "hidden";
+    const capped = stricter(level, agentSees(row.path, agent));
+    if (capped === "hidden")
+      return capped;
+    if (this.sql.all("SELECT 1 FROM access WHERE file_id = ? AND person_id = ? AND (held = 1 OR loosen_at IS NOT NULL)", row.file_id, AGENT_EDITOR + agent.agentId).length)
+      return "hidden";
+    if (agent.includePrivate)
+      return capped;
+    if (!this.people.agents.closedToo && this.agentPrivacy.narrower(row, person, agent.agentId))
+      return "hidden";
+    return this.agentPrivacy.kept(row, person, agent.agentId) ? "hidden" : capped;
+  }
+  shutOut({ file_id, owner }) {
+    const shut = this.sql.all(`SELECT p.person_id FROM people p LEFT JOIN access a ON a.person_id = p.person_id AND a.file_id = ?
+				 LEFT JOIN embed_access e ON e.person_id = p.person_id AND e.file_id = ?
+				 WHERE p.removed = 0 AND p.person_id != ? AND ((COALESCE(a.level, 'hidden') = 'hidden' AND COALESCE(a.pending, 'hidden') = 'hidden')
+				   OR (COALESCE(e.level, 'edit') = 'hidden' AND COALESCE(e.pending, 'hidden') = 'hidden'))`, file_id, file_id, owner).map((r) => r.person_id);
+    if (this.embedAccess.finished())
+      return shut;
+    const row = getFile(this.sql, file_id);
+    return row ? [...shut, ...this.people.others(owner).filter((person) => !shut.includes(person) && this.embedAccess.waitsForIts(row, person))] : shut;
+  }
+  newFile(owner, person, place) {
+    const says = this.rules(owner).filter((rule) => !rule.from && rule.level === "hidden" && (rule.who === "everyone" || rule.who.includes(person))).map((rule) => ofNewFiles(rule.ast, place));
+    if (says.some((say) => !say.no))
+      return "kept";
+    return says.some((say) => say.yes) ? "either" : "seen";
+  }
+  keepsAll(owner, folder) {
+    return this.rules(owner).some((rule) => !rule.from && rule.level === "hidden" && rule.who === "everyone" && !ofNewFiles(rule.ast, { under: folder, without: [] }, "any").no);
+  }
+  oneAudience({ person, agent }) {
+    if (!agent || this.people.agents.closedToo)
+      return false;
+    const places = agent.folders.filter((f) => f.level !== "hidden").map((f) => ({ level: f.level, under: f.path, without: agent.folders.filter((h) => h.level === "hidden" && (f.path === "" || inFolder2(h.path, f.path))).map((h) => h.path) }));
+    const alike = this.people.others(person).every((other) => {
+      const says = places.map(({ level, ...place }) => ({ level, new: this.newFile(person, other, place) }));
+      return says.every((s) => s.new === "seen") || says.every((s) => s.level !== "edit" || s.new === "kept");
+    });
+    return alike && !this.agentPrivacy.isAwaited(agent);
+  }
+  says(person, row, notes) {
+    return this.levelBy(person, row, "edit", notes);
+  }
+  afterNotes(person, row) {
+    if (this.isNote(row))
+      return "hidden";
+    return this.levelBy(person, row, "hidden", (note) => {
+      const has = this.row(note.file_id, person);
+      return !has ? "hidden" : has.level === "hidden" ? has.pending ?? "hidden" : has.level;
+    });
+  }
+  waitsForOwn(person, row, agentId, via) {
+    return this.embedders(row).every((note) => {
+      const has = this.row(note.file_id, person);
+      if (note.file_id === via)
+        return true;
+      return !!has && (has.level !== "hidden" || agentId !== null && !isShut(has) && this.people.agents.made(agentId, note.file_id));
+    });
+  }
+  keptPrivate(row, agentId) {
+    return this.agentPrivacy.saysPrivate(row, agentId);
+  }
+  readers(row) {
+    if (row.scope === "person")
+      return [row.owner];
+    const others = this.sql.all(`SELECT person_id FROM access a WHERE file_id = ? AND person_id != ? AND (level != 'hidden' OR COALESCE(pending, 'hidden') != 'hidden')
+				 AND NOT EXISTS (SELECT 1 FROM embed_access e WHERE e.file_id = a.file_id AND e.person_id = a.person_id AND e.level = 'hidden' AND e.pending IS NULL)`, row.file_id, row.owner).map((r) => r.person_id);
+    return [row.owner, ...others];
+  }
+  rules(owner) {
+    let hit = this.cache.get(owner);
+    if (!hit) {
+      hit = this.sql.all("SELECT * FROM rules WHERE owner = ? ORDER BY ord", owner).map((r) => {
+        const c = compileRule({ id: r.rule_id, owner, filter: JSON.parse(r.filter), who: JSON.parse(r.who), level: r.level });
+        const rule = c.ok ? c.rule : { id: r.rule_id, owner, filter: "", who: JSON.parse(r.who), level: "hidden", ast: { expr: { k: "lit", v: true }, source: "true" } };
+        return { ...rule, from: r.scope ?? undefined };
+      });
+      this.cache.set(owner, hit);
+    }
+    return hit;
+  }
+  listRules(owner) {
+    return this.rules(owner).filter((r) => !r.from).map(({ ast: _ast, from: _from, ...rule }) => rule);
+  }
+  setRules(owner, rules) {
+    const compiled = rules.map((r) => compileRule({ ...r, owner, id: r.id || randomId(6) }));
+    if (compiled.some((c) => !c.ok))
+      throw new SyncError("bad-request");
+    this.sql.tx(() => {
+      this.sql.run("DELETE FROM rules WHERE owner = ? AND scope IS NULL", owner);
+      compiled.forEach((c, ord) => {
+        if (!c.ok)
+          return;
+        this.sql.run("INSERT OR REPLACE INTO rules (rule_id, owner, filter, who, level, ord) VALUES (?, ?, ?, ?, ?, ?)", c.rule.id, owner, JSON.stringify(c.rule.filter), JSON.stringify(c.rule.who), c.rule.level, ord);
+      });
+      this.cache.delete(owner);
+      for (const row of this.sql.all("SELECT * FROM files WHERE owner = ? AND deleted = 0 AND scope = 'vault'", owner)) {
+        this.recompute(row.file_id, owner);
+      }
+    });
+  }
+  settingRows(owner) {
+    let hit = this.settingCache.get(owner);
+    if (!hit) {
+      hit = this.sql.all("SELECT * FROM path_settings WHERE owner = ? ORDER BY kind, target_key", owner);
+      this.settingCache.set(owner, hit);
+    }
+    return hit;
+  }
+  pathSettings(owner) {
+    return this.settingRows(owner).filter((s) => !s.scope && !s.moving).map((s) => ({ kind: s.kind, target: s.target, level: s.level }));
+  }
+  setPathSetting(owner, kind, target, level) {
+    const resolved = kind === "file" ? this.ownFile(owner, target) : this.folderTarget(target);
+    const key = kind === "file" ? resolved : resolved.toLowerCase();
+    this.sql.tx(() => {
+      this.sql.run("DELETE FROM path_settings WHERE owner = ? AND kind = ? AND target_key = ? AND scope = '' AND moving = 0", owner, kind, key);
+      if (level) {
+        this.sql.run("INSERT OR REPLACE INTO path_settings (owner, kind, target, target_key, level) VALUES (?, ?, ?, ?, ?)", owner, kind, resolved, key, level);
+      }
+      this.settingCache.delete(owner);
+      const rows = kind === "file" ? [getFile(this.sql, resolved)] : this.ownFilesIn(owner, resolved);
+      this.withoutAgentsWaiting(() => rows.forEach((row) => this.recompute(row.file_id, owner)));
+    });
+  }
+  moveFolder(owner, from, to) {
+    const fromPath = this.folderTarget(from);
+    const toPath = this.folderTarget(to);
+    const fromKey = fromPath.toLowerCase();
+    const moving = this.settingRows(owner).filter((s) => s.kind === "folder" && !s.moving && (s.target_key === fromKey || s.target_key.startsWith(fromKey + "/")));
+    for (const s of moving) {
+      const target = toPath + s.target.slice(fromPath.length);
+      const key = target.toLowerCase();
+      if (key === s.target_key) {
+        this.sql.run("UPDATE path_settings SET target = ? WHERE owner = ? AND kind = ? AND target_key = ? AND scope = ?", target, owner, "folder", key, s.scope);
+        continue;
+      }
+      this.sql.run(`INSERT INTO path_settings (owner, kind, target, target_key, level, scope) VALUES (?, ?, ?, ?, ?, ?)
+				 ON CONFLICT (owner, kind, target_key, scope) DO UPDATE SET target = excluded.target, level = excluded.level, moving = 0`, owner, "folder", target, key, s.level, s.scope);
+      this.sql.run("UPDATE path_settings SET moving = 1 WHERE owner = ? AND kind = ? AND target_key = ? AND scope = ?", owner, "folder", s.target_key, s.scope);
+    }
+    this.settingCache.delete(owner);
+    if (!moving.length)
+      return;
+    for (const row of this.ownFilesIn(owner, toPath))
+      this.recompute(row.file_id, owner);
+    this.dropMoved(owner);
+  }
+  dropMoved(owner) {
+    const done = this.settingRows(owner).filter((s) => s.moving && !this.ownFilesIn(owner, s.target).length);
+    for (const s of done)
+      this.sql.run("DELETE FROM path_settings WHERE owner = ? AND kind = ? AND target_key = ? AND scope = ?", owner, s.kind, s.target_key, s.scope);
+    if (done.length)
+      this.settingCache.delete(owner);
+  }
+  settingsCovering(row) {
+    const from = handedFrom(row);
+    const path = row.path.toLowerCase();
+    return this.settingRows(row.owner).filter((s) => !s.scope || from.includes(s.scope)).filter((s, i, all) => all.findIndex((o) => o.kind === s.kind && o.target_key === s.target_key) === i).filter((s) => s.kind === "file" ? s.target === row.file_id : path.startsWith(s.target_key + "/")).map((s) => ({ kind: s.kind, target: s.target, level: s.level }));
+  }
+  rulesMatching(row) {
+    const facts = factsOf(row);
+    if ("error" in facts)
+      return [];
+    return this.rulesFor(row).filter((r) => !r.id.startsWith(SETTING_RULE)).filter((r) => {
+      const m = matchesOrError(r.ast, { path: row.path, facts }, {});
+      return !m.ok || m.value;
+    }).map((r) => r.id);
+  }
+  ownFile(owner, fileId) {
+    const row = getFile(this.sql, fileId);
+    if (!row || row.deleted || row.scope !== "vault")
+      throw new SyncError("not-found");
+    const config = this.configDir.toLowerCase();
+    const lower = row.path.toLowerCase();
+    if (row.owner === owner && (lower === config || lower.startsWith(config + "/")))
+      throw new SyncError("bad-request");
+    if (row.owner !== owner) {
+      const reader = this.people.readerFor(owner);
+      throw new SyncError(reader && this.level(reader, row) !== "hidden" ? "forbidden" : "not-found");
+    }
+    return row.file_id;
+  }
+  folderTarget(target) {
+    const path = target.replace(/\/+$/, "");
+    const lower = path.toLowerCase();
+    const config = this.configDir.toLowerCase();
+    if (!path || path.startsWith("/") || path.split("/").some((s) => s === "" || s === "." || s === ".."))
+      throw new SyncError("bad-request");
+    if (lower === config || lower.startsWith(config + "/"))
+      throw new SyncError("bad-request");
+    return path;
+  }
+  ownFilesIn(owner, folder) {
+    const prefix = pathKey(folder, "vault", owner) + "/";
+    const end = prefix.slice(0, -1) + "0";
+    return this.sql.all("SELECT * FROM files WHERE owner = ? AND deleted = 0 AND scope = 'vault' AND path_key >= ? AND path_key < ?", owner, prefix, end);
+  }
+  recompute(fileId, editor, created = false, was, making = false, via) {
+    const row = getFile(this.sql, fileId);
+    if (!row || row.deleted || row.scope === "person")
+      return [];
+    if (created) {
+      this.sql.run("UPDATE files SET created = ? WHERE file_id = ?", this.now(), fileId);
+      this.agentPrivacy.made(row, editor);
+    } else if (editor !== null && editor === row.owner)
+      this.typed(row, editor);
+    const keptClosed = this.keptItself(fileId);
+    const byOther = editor !== null && editor !== row.owner;
+    const agentId = typeof editor === "string" && editor.startsWith(AGENT_EDITOR) ? editor.slice(AGENT_EDITOR.length) : null;
+    const itsMaker = making || agentId !== null && this.people.agents.made(agentId, fileId);
+    const names = via === undefined || !byOther || this.embedders(row).some((note) => note.file_id === via);
+    const tightened = [];
+    const naming = this.isNote(row) ? null : this.embedAccess.naming(row);
+    for (const person of this.people.others(row.owner)) {
+      const prev = this.row(fileId, person);
+      const target = this.target(person, row, prev?.level ?? null);
+      const had = prev?.level ?? "hidden";
+      if (naming)
+        this.embedAccess.settle(row, person, { now: had, soon: loosest([target, had, prev?.pending ?? "hidden"]) }, editor, { joins: !prev, via, maker: itsMaker && agentId !== null ? agentId : undefined, was, naming });
+      if (!prev) {
+        if (this.heldBack(fileId) || editor === REREAD && target !== "hidden") {
+          this.change(fileId, person, "hidden", null, null, 1);
+          continue;
+        }
+        if (created)
+          this.write(fileId, person, "hidden", target === "hidden" ? null : target, target === "hidden" ? null : this.now() + this.holdOf(row), 0);
+        else if (target !== "hidden" && this.waiting(fileId)) {
+          this.change(fileId, person, "hidden", target, this.now() + this.holdOf(row), 0);
+        } else {
+          this.change(fileId, person, target, null, null, 0);
+          if (target !== "hidden")
+            this.tellOf(person, row, true);
+        }
+        continue;
+      }
+      const after = target === "hidden" && (prev.level !== "hidden" || prev.pending) ? this.afterNotes(person, row) : "hidden";
+      const awaited = after === "hidden" ? null : after;
+      if (LEVEL_ORDER[target] < LEVEL_ORDER[prev.level]) {
+        this.change(fileId, person, target, awaited, null, 0);
+        if (target === "hidden")
+          this.tellOf(person, row, false, was);
+        tightened.push(person);
+      } else if (target === prev.level) {
+        const byNote = target === "hidden" && this.afterNotes(person, row) !== "hidden";
+        if (prev.held) {
+          if (!byNote)
+            this.change(fileId, person, prev.level, null, null, 0);
+        } else if (prev.pending && (!awaited || prev.loosen_at !== null)) {
+          this.change(fileId, person, prev.level, awaited, null, 0);
+        } else if (byOther && byNote && names && !((prev.pending || itsMaker) && this.waitsForOwn(person, row, agentId, via))) {
+          this.change(fileId, person, "hidden", null, null, 1);
+        }
+      } else if (prev.held) {} else if (keptClosed) {
+        this.change(fileId, person, prev.level, null, null, 1);
+      } else if (editor === row.owner || editor === null) {
+        this.change(fileId, person, prev.level, target, this.now() + (this.newFileHeld(row) ? this.holdOf(row) : LIMITS.loosenQuietMs), 0);
+      } else if (prev.pending && !(byOther && prev.loosen_at === null && !this.waiting(fileId) && !this.waitsForOwn(person, row, agentId, via))) {} else {
+        this.change(fileId, person, prev.level, null, null, 1);
+      }
+    }
+    if (row.kind === "note")
+      for (const pic of this.embeddedBy(row))
+        this.recompute(pic, this.changerOf(pic, editor), false, undefined, false, fileId);
+    else if (this.isNote(row))
+      this.embedAccess.noteChanged(row, editor);
+    return tightened;
+  }
+  addPerson(person) {
+    const now = this.now();
+    const rows = this.sql.all("SELECT * FROM files WHERE deleted = 0 AND scope = 'vault' AND owner != ?", person);
+    rows.sort((a, b) => Number(!this.isNote(a)) - Number(!this.isNote(b)));
+    for (const row of rows) {
+      if (this.row(row.file_id, person))
+        continue;
+      if (this.heldBack(row.file_id)) {
+        this.write(row.file_id, person, "hidden", null, null, 1);
+        continue;
+      }
+      const target = this.target(person, row, null);
+      if (!this.isNote(row))
+        this.embedAccess.settle(row, person, { now: "hidden", soon: target }, null, { joins: true });
+      const holdEnds = row.created + this.holdOf(row);
+      if (this.newFileHeld(row) && target !== "hidden")
+        this.write(row.file_id, person, "hidden", target, Math.max(holdEnds, now + 1), 0);
+      else
+        this.write(row.file_id, person, target, null, null, 0);
+    }
+  }
+  handOver(from, files) {
+    this.goingOver = { from, files: new Set(files) };
+    try {
+      for (const id of files)
+        this.recompute(id, null);
+    } finally {
+      this.goingOver = null;
+    }
+  }
+  changerOf(fileId, editor) {
+    return this.goingOver && !this.goingOver.files.has(fileId) ? this.goingOver.from : editor;
+  }
+  handOverRules(from, to) {
+    const last = this.sql.all("SELECT MAX(ord) AS n FROM rules WHERE owner = ?", to)[0]?.n ?? -1;
+    this.sql.run("UPDATE rules SET owner = ?, ord = ord + ?, scope = COALESCE(scope, ?) WHERE owner = ?", to, last + 1, from, from);
+    this.sql.run("UPDATE OR IGNORE path_settings SET owner = ?, scope = CASE WHEN scope = '' THEN ? ELSE scope END WHERE owner = ?", to, from, from);
+    this.sql.run("DELETE FROM path_settings WHERE owner = ?", from);
+    this.settingCache.delete(from);
+    this.settingCache.delete(to);
+    this.cache.delete(from);
+    this.cache.delete(to);
+  }
+  release(fileId, owner) {
+    const row = getFile(this.sql, fileId);
+    if (!row || row.owner !== owner)
+      throw new SyncError("forbidden");
+    for (const { person_id } of this.sql.all("SELECT person_id FROM access WHERE file_id = ? AND person_id LIKE ?", fileId, AGENT_EDITOR + "%"))
+      this.files.rescope(person_id.slice(AGENT_EDITOR.length));
+    this.agentPrivacy.telling([fileId, ...this.agentPrivacy.picturesOf(row, owner)], null, () => this.withoutAgentsWaiting(() => {
+      this.sql.run("DELETE FROM access WHERE file_id = ? AND person_id LIKE ?", fileId, AGENT_EDITOR + "%");
+      this.sql.run("UPDATE access SET held = 0 WHERE file_id = ?", fileId);
+      this.embedAccess.release(row);
+      this.lanes.shared(row);
+      this.keptClosed.set(fileId, null);
+      this.sql.run("UPDATE files SET wait_device = NULL, wait_mark = NULL WHERE file_id = ?", fileId);
+      this.recompute(fileId, owner);
+    }));
+  }
+  tick() {
+    let opened = this.embedAccess.tick();
+    const due = this.sql.all("SELECT * FROM access WHERE loosen_at IS NOT NULL AND loosen_at <= ?", this.now());
+    for (const a of due) {
+      this.sql.tx(() => {
+        if (a.person_id.startsWith(AGENT_EDITOR))
+          return this.agentPrivacy.waited(a.file_id, a.person_id);
+        const row = getFile(this.sql, a.file_id);
+        if (!row || row.deleted) {
+          this.change(a.file_id, a.person_id, a.level, null, null, 0);
+          return;
+        }
+        const fresh = this.target(a.person_id, row, a.level);
+        const target = a.pending && LEVEL_ORDER[a.pending] < LEVEL_ORDER[fresh] ? a.pending : fresh;
+        const after = target === "hidden" ? this.afterNotes(a.person_id, row) : "hidden";
+        if (!this.isNote(row))
+          this.embedAccess.settle(row, a.person_id, { now: a.level, soon: loosest([target, a.level]) }, null);
+        this.change(a.file_id, a.person_id, target, after === "hidden" ? null : after, null, 0);
+        if (target === "hidden" && a.level !== "hidden")
+          this.tellOf(a.person_id, row, false);
+        if (a.level === "hidden" && target !== "hidden") {
+          this.tellOf(a.person_id, row, true);
+          opened++;
+        }
+        if (row.kind === "note")
+          for (const pic of this.embeddedBy(row))
+            this.recompute(pic, null);
+        else if (this.isNote(row))
+          this.embedAccess.noteChanged(row, null);
+      });
+    }
+    return opened;
+  }
+  marked(device, mark) {
+    const now = this.now();
+    for (const row of this.sql.all("SELECT file_id, hold_ms FROM files WHERE wait_device = ? AND wait_mark <= ?", device, mark)) {
+      this.sql.run("UPDATE files SET wait_device = NULL, wait_mark = NULL, created = ? WHERE file_id = ?", now, row.file_id);
+      this.sql.run("UPDATE access SET loosen_at = ? WHERE file_id = ? AND pending IS NOT NULL AND loosen_at IS NULL", now + this.holdOf(row), row.file_id);
+    }
+  }
+  closed(fileId, person) {
+    const row = getFile(this.sql, fileId);
+    if (!row || row.deleted || row.owner !== person || row.wait_device || !this.newFileHeld(row))
+      return false;
+    const waiting = this.sql.all("SELECT COUNT(*) AS n FROM access WHERE file_id = ? AND pending IS NOT NULL", fileId)[0].n;
+    if (!waiting)
+      return false;
+    const now = this.now();
+    this.sql.run("UPDATE files SET created = ? WHERE file_id = ?", now - this.holdOf(row), fileId);
+    this.sql.run("UPDATE access SET loosen_at = ? WHERE file_id = ? AND pending IS NOT NULL", now, fileId);
+    return true;
+  }
+  typed(row, person) {
+    if (row.owner !== person || row.scope !== "vault" || row.wait_device || !this.newFileHeld(row))
+      return;
+    const now = this.now();
+    const ends = now + this.holdOf(row);
+    this.sql.run("UPDATE files SET created = ? WHERE file_id = ?", now, row.file_id);
+    this.sql.run("UPDATE access SET loosen_at = ? WHERE file_id = ? AND pending IS NOT NULL AND loosen_at IS NOT NULL AND loosen_at < ?", ends, row.file_id, ends);
+  }
+  holdOf(row) {
+    return row.hold_ms ?? LIMITS.holdMs;
+  }
+  heldFiles(owner) {
+    const rows = this.sql.all(`SELECT f.*, COALESCE(d.name, m.name) AS device_name,
+			   (f.wait_device IS NOT NULL OR EXISTS (SELECT 1 FROM access a WHERE a.file_id = f.file_id AND a.held = 1)
+			     OR EXISTS (SELECT 1 FROM kept_closed k WHERE k.file_id = f.file_id AND ((k.says IS NOT NULL AND k.until IS NULL) OR (k.level IS NOT NULL AND k.by_notes = 0)))) AS held_itself
+			 FROM files f LEFT JOIN devices d ON d.device_id = f.wait_device
+			 LEFT JOIN agent_machines m ON m.device_id = f.wait_device
+			 WHERE f.owner = ? AND f.deleted = 0 AND f.scope = 'vault'
+			   AND (held_itself OR EXISTS (SELECT 1 FROM embed_access e WHERE e.file_id = f.file_id AND e.held = 1)
+			     OR EXISTS (SELECT 1 FROM kept_closed k WHERE k.file_id = f.file_id AND k.by_notes = 1))
+			 ORDER BY f.path`, owner);
+    const offered = (row) => this.people.others(owner).some((person) => this.embedAccess.offers(row, person)) || !!this.keptClosed.of(row.file_id)?.byNotes && this.embedAccess.naming(row).sure.some((note) => this.newcomerLevel(note) !== "hidden");
+    return rows.filter((r) => r.held_itself || offered(r)).map((r) => ({
+      fileId: r.file_id,
+      path: r.path,
+      reason: r.wait_device ? "waiting" : "held",
+      device: r.wait_device ? r.device_name ?? "a removed device" : null,
+      embedded: this.isNote(r) || this.embedders(r).length > 0
+    }));
+  }
+  newFileHeld(row) {
+    return row.created + this.holdOf(row) > this.now() || !!row.wait_device;
+  }
+  keptItself(fileId) {
+    const kept = this.keptClosed.of(fileId);
+    return !!kept?.level && !kept.byNotes;
+  }
+  heldBack(fileId) {
+    if (this.keptItself(fileId))
+      return true;
+    return this.sql.all("SELECT COUNT(*) AS n FROM access WHERE file_id = ? AND held = 1", fileId)[0].n > 0;
+  }
+  waiting(fileId) {
+    return !!this.sql.all("SELECT wait_device AS w FROM files WHERE file_id = ?", fileId)[0]?.w;
+  }
+  nextDue() {
+    const due = [this.sql.all("SELECT MIN(loosen_at) AS t FROM access WHERE loosen_at IS NOT NULL")[0]?.t ?? null, this.embedAccess.nextDue()].filter((t) => t !== null);
+    return due.length ? Math.min(...due) : null;
+  }
+  setEmbeds(noteId, embeds, editor) {
+    const note = getFile(this.sql, noteId);
+    this.agentPrivacy.telling(note ? this.agentPrivacy.picturesOf(note, editor, embeds) : [], editor, () => this.storeEmbeds(noteId, embeds, editor));
+  }
+  storeEmbeds(noteId, embeds, editor) {
+    const before = this.embeddedByIds(noteId);
+    const targets = [...new Set(embeds.map(normaliseTarget))];
+    this.agentPrivacy.embedsChanged(noteId, targets);
+    this.sql.run("DELETE FROM embeds WHERE note_id = ?", noteId);
+    for (const target of targets)
+      this.sql.run("INSERT INTO embeds (note_id, target) VALUES (?, ?)", noteId, target);
+    const after = this.embeddedByIds(noteId);
+    for (const id of new Set([...before, ...after]))
+      this.shown(id);
+    for (const id of new Set([...before, ...after]))
+      this.recompute(id, editor, false, undefined, false, noteId);
+  }
+  shown(fileId) {
+    this.sql.run("UPDATE files SET embedded_ever = 1 WHERE file_id = ? AND embedded_ever = 0", fileId);
+  }
+  renaming(row) {
+    if (this.isNote(row))
+      this.embedAccess.embedding(row.file_id);
+    if (!row.embedded_ever && !this.isNote(row) && this.embedders(row).length)
+      this.shown(row.file_id);
+  }
+  target(person, row, previous) {
+    const reader = this.people.readerFor(person);
+    return this.levelBy(person, row, previous, (n) => reader ? this.level(reader, n) : "hidden");
+  }
+  rulesFor(row) {
+    const from = handedFrom(row);
+    const rules = this.rules(row.owner).filter((r) => !r.from || from.includes(r.from));
+    for (const s of this.settingsCovering(row)) {
+      rules.push({ id: `${SETTING_RULE}${s.kind}:${s.target}`, owner: row.owner, filter: "true", who: "everyone", level: s.level, ast: TRUE_AST });
+    }
+    return rules;
+  }
+  isNote(row) {
+    return row.kind === "note" || classifyPath(row.path, { configDir: this.configDir }) === "note";
+  }
+  levelBy(person, row, previous, noteLevel) {
+    if (row.scope === "vault" && row.owner !== person && this.settingsCovering(row).length)
+      return "hidden";
+    const file = { path: row.path, owner: row.owner, scope: row.scope, facts: factsOf(row) };
+    const rules = this.rulesFor(row);
+    if (this.isNote(row))
+      return accessFor(person, file, rules, previous);
+    const embedders = this.embedders(row);
+    if (!embedders.length)
+      return attachmentAccess(person, file, rules, row.embedded_ever ? [] : null, previous);
+    return attachmentAccess(person, file, rules, embedders.map(noteLevel), previous);
+  }
+  previewNewcomer() {
+    const levels = this.newcomerLevels();
+    const counts = { files: levels.length, edit: 0, read: 0, hidden: 0 };
+    for (const { level } of levels)
+      counts[level]++;
+    return counts;
+  }
+  newcomerLevels() {
+    const rows = this.sql.all("SELECT * FROM files WHERE deleted = 0 AND scope = 'vault'");
+    const notes = new Map;
+    const held = (row) => this.heldBack(row.file_id);
+    for (const row of rows)
+      if (this.isNote(row))
+        notes.set(row.file_id, held(row) ? "hidden" : this.levelBy(NEWCOMER, row, null, () => "hidden"));
+    return rows.map((row) => ({
+      row,
+      level: notes.get(row.file_id) ?? (held(row) ? "hidden" : stricter(this.levelBy(NEWCOMER, row, null, (n) => notes.get(n.file_id) ?? "hidden"), this.embedAccess.limitToCome(row, (n) => notes.get(n.file_id) ?? "hidden")))
+    }));
+  }
+  newcomerLevel(row) {
+    return this.heldBack(row.file_id) ? "hidden" : this.newcomerSays(row);
+  }
+  newcomerStands(row) {
+    return stricter(this.newcomerSays(row), this.embedAccess.byNotesToCome(row, (note) => this.newcomerLevel(note)));
+  }
+  newcomerGets(row) {
+    return stricter(this.newcomerLevel(row), this.embedAccess.limitToCome(row, (note) => this.newcomerLevel(note)));
+  }
+  newcomerSays(row) {
+    return this.levelBy(NEWCOMER, row, null, (note) => this.heldBack(note.file_id) ? "hidden" : this.levelBy(NEWCOMER, note, null, () => "hidden"));
+  }
+  embedders(row) {
+    return this.sql.all(`SELECT f.*, e.target FROM embeds e JOIN files f ON f.file_id = e.note_id WHERE f.deleted = 0 AND f.owner = ?
+				 AND (e.target = ? OR e.target = ?)`, row.owner, row.path.toLowerCase(), baseName2(row.path).toLowerCase()).filter((n) => this.resolve(n.target, row.owner).includes(row.file_id));
+  }
+  embeddedBy(note) {
+    return this.embeddedByIds(note.file_id);
+  }
+  embeddedByIds(noteId) {
+    const note = getFile(this.sql, noteId);
+    if (!note)
+      return [];
+    const targets = this.sql.all("SELECT target FROM embeds WHERE note_id = ?", noteId).map((r) => r.target);
+    return [...new Set(targets.flatMap((target) => this.resolve(target, note.owner)))];
+  }
+  resolve(target, owner) {
+    const escaped = target.replace(/[%_\\]/g, (c) => "\\" + c);
+    const exact = this.sql.all("SELECT file_id FROM files WHERE deleted = 0 AND kind = 'blob' AND owner = ? AND path_key LIKE ? ESCAPE '\\' AND path_key NOT LIKE '%.md'", owner, "%\x00" + escaped);
+    if (exact.length || target.includes("/"))
+      return exact.map((r) => r.file_id);
+    const named = this.sql.all("SELECT file_id, owner, kind FROM files WHERE deleted = 0 AND (path_key LIKE ? ESCAPE '\\' OR path_key LIKE ? ESCAPE '\\')", "%\x00" + escaped, "%/" + escaped);
+    return named.length === 1 && named[0].owner === owner && named[0].kind !== "note" ? [named[0].file_id] : [];
+  }
+  others(owner) {
+    return this.people.others(owner);
+  }
+  ofNote(person, note) {
+    const has = this.row(note.file_id, person);
+    const reader = has && this.people.readerFor(person);
+    const now = reader ? this.level(reader, note) : "hidden";
+    return { now, soon: now === "hidden" ? has?.pending ?? "hidden" : now };
+  }
+  keptToCome(fileId) {
+    const kept = this.keptClosed.of(fileId);
+    return kept?.byNotes ? kept.level ?? "edit" : "edit";
+  }
+  madeBy(agentId, fileId) {
+    return this.people.agents.made(agentId, fileId);
+  }
+  gives(person, fileId) {
+    const has = this.row(fileId, person);
+    const now = has?.level ?? "hidden";
+    return { now, soon: loosest([now, has?.pending ?? "hidden"]) };
+  }
+  tell(person, row, has, was) {
+    if ((this.row(row.file_id, person)?.level ?? "hidden") !== "hidden")
+      this.tellPerson(person, row, has, was);
+  }
+  tellOf(person, row, has, was) {
+    if (this.isNote(row) || this.embedAccess.limit(row, person) !== "hidden")
+      this.tellPerson(person, row, has, was);
+  }
+  tellPerson(person, row, has, was = row.path) {
+    if (has)
+      this.files.log(row.file_id, row.kind === "note" ? "note" : "put", row.path, null, person);
+    else
+      this.files.log(row.file_id, "hidden", was, null, person);
+    this.files.touchClashes(row.file_id, [row.path_key], person);
+    if (!this.isNote(row))
+      this.embedAccess.seen(person, row, has);
+  }
+  row(fileId, person) {
+    return this.sql.all("SELECT * FROM access WHERE file_id = ? AND person_id = ?", fileId, person)[0] ?? null;
+  }
+  agentsWait = true;
+  withoutAgentsWaiting(change) {
+    this.agentsWait = false;
+    try {
+      change();
+    } finally {
+      this.agentsWait = true;
+    }
+  }
+  change(fileId, person, level, pending, loosenAt, held) {
+    const had = this.row(fileId, person);
+    const [was, is] = [!had || isShut(had), isShut({ level, pending })];
+    if (was !== is)
+      this.agentPrivacy.turning(fileId);
+    this.write(fileId, person, level, pending, loosenAt, held);
+    if (!is && loosenAt !== null)
+      this.agentsWaitToo(fileId, loosenAt, was);
+  }
+  agentsWaitToo(fileId, until, anew) {
+    if (!this.agentsWait)
+      return;
+    if (!anew)
+      this.agentPrivacy.waitLonger(fileId, until);
+    this.agentPrivacy.waitAlong(fileId, until);
+  }
+  write(fileId, person, level, pending, loosenAt, held) {
+    if (pending !== null && loosenAt !== null && this.waiting(fileId))
+      loosenAt = null;
+    this.sql.run(`INSERT INTO access (file_id, person_id, level, pending, loosen_at, held) VALUES (?, ?, ?, ?, ?, ?)
+			 ON CONFLICT (file_id, person_id) DO UPDATE SET level = excluded.level, pending = excluded.pending,
+			 loosen_at = excluded.loosen_at, held = excluded.held`, fileId, person, level, pending, loosenAt, held);
+  }
+}
+var isShut = ({ level, pending }) => level === "hidden" && (pending ?? "hidden") === "hidden";
+var baseName2 = (path) => path.slice(path.lastIndexOf("/") + 1);
+function factsOf(row) {
+  if (!row.facts)
+    return row.kind === "note" ? { error: "unread" } : EMPTY_FACTS;
+  try {
+    const parsed = JSON.parse(row.facts);
+    return parsed;
+  } catch {
+    return { error: "unreadable" };
+  }
+}
+function normaliseTarget(target) {
+  return target.split("#")[0].split("|")[0].trim().replace(/^\.?\//, "").toLowerCase();
+}
+
+// src/core/embed-access.ts
+var HELD = 1;
+var BLOBS = "SELECT file_id, path, scope, deleted, owner FROM files WHERE kind = 'blob' AND scope = 'vault'";
+var ASKED_PER_STEP = 20000;
+
+class EmbedAccess {
+  sql;
+  host;
+  configDir;
+  now;
+  files = null;
+  embeds = new Map;
+  meanings = new Map;
+  read = null;
+  unseen = [];
+  saw = new Map;
+  moving = null;
+  done = null;
+  toDo = null;
+  stopped = false;
+  constructor(sql, host, configDir, now) {
+    this.sql = sql;
+    this.host = host;
+    this.configDir = configDir;
+    this.now = now;
+  }
+  waitsForIts(row, person) {
+    return !this.of(row.file_id, person) && this.limit(row, person) === "hidden";
+  }
+  limit(row, person) {
+    if (row.scope !== "vault" || this.isNote(row))
+      return "edit";
+    return this.of(row.file_id, person)?.level ?? (this.finished() ? "edit" : this.byNotes(this.naming(row), person).soon);
+  }
+  byNotesToCome(row, ofNote, { sure, all } = this.naming(row)) {
+    return this.isNote(row) || !all.length ? "edit" : sure.length ? loosest(sure.map(ofNote)) : strictest(all.map(ofNote));
+  }
+  limitToCome(row, ofNote) {
+    if (this.isNote(row))
+      return "edit";
+    const naming = this.naming(row);
+    return stricter(this.byNotesToCome(row, ofNote, naming), this.toOthers(row.file_id, naming));
+  }
+  settle(row, person, gives, editor, { joins, via, maker, was, naming = this.naming(row) } = {}) {
+    const had = this.of(row.file_id, person);
+    if (!had && !naming.all.length && !joins && this.host.keptToCome(row.file_id) === "edit")
+      return;
+    const by = this.byNotes(naming, person);
+    const to = (level, more = {}) => this.set(row, person, { level, pending: null, loosen_at: null, held: 0, ...more }, was);
+    if (!had) {
+      const most = joins ? this.toOthers(row.file_id, naming) : loosest([gives.now, this.host.keptToCome(row.file_id)]);
+      const level = stricter(gives.now === "hidden" ? by.now : by.soon, most);
+      if (!loosens(level, gives.soon))
+        return;
+      if (loosens(most, by.soon))
+        to(level, { held: naming.sure.length ? HELD : 0 });
+      else
+        to(level, { pending: loosens(level, by.soon) ? by.soon : null });
+      return;
+    }
+    const { level, pending } = had;
+    if (loosens(by.soon, level))
+      return to(by.soon);
+    if (!loosens(level, by.soon))
+      return to(level);
+    if (had.held)
+      return;
+    const opens = loosens(level, by.now);
+    const itsOwn = maker !== undefined && pending !== null && naming.all.every((note) => {
+      const has = this.ofNote(person, note);
+      return note.file_id === via || has.now !== "hidden" || has.soon !== "hidden" && this.host.madeBy(maker, note.file_id);
+    });
+    const byOther = editor !== null && editor !== row.owner && !itsOwn;
+    const theirs = byOther && via !== undefined && naming.sure.some((note) => note.file_id === via);
+    const quietly = { pending: by.now, loosen_at: this.now() + LIMITS.loosenQuietMs };
+    if (pending !== null && had.loosen_at === null) {
+      if (theirs || opens && byOther)
+        return to(level, { held: HELD });
+      if (opens && editor !== null)
+        return to(level, quietly);
+      if (opens)
+        return to(stricter(by.now, pending));
+      return to(level, { pending: byOther ? stricter(pending, by.soon) : by.soon });
+    }
+    if (!naming.sure.length)
+      return to(level);
+    if (byOther) {
+      if (pending === null && (opens || theirs || via === undefined))
+        to(level, { held: HELD });
+      return;
+    }
+    to(level, opens ? quietly : {});
+  }
+  named(fileId, was, editor) {
+    const row = getFile(this.sql, fileId);
+    if (!row)
+      return;
+    const at = (place) => this.canBeEmbedded(place) ? embeddable(place) : null;
+    const [before, now] = [was === null ? null : at({ ...row, path: was, deleted: 0 }), at(row)];
+    this.together(() => {
+      for (const name of new Set([before, now].flatMap((file) => file ? [baseName3(file.path)] : []))) {
+        const files = this.ofName(name);
+        const lay = (file) => {
+          files.delete(fileId);
+          if (file && baseName3(file.path) === name)
+            files.set(fileId, file);
+          this.meanings.delete(name);
+        };
+        lay(before);
+        this.changing(name, editor, () => {
+          lay(now);
+          this.moving = fileId;
+        });
+      }
+    }, () => this.moving = null);
+  }
+  arrived(row) {
+    const name = baseName3(plain2(row.path));
+    this.meanings.delete(name);
+    for (const person of new Set(this.embedsOf(name).map((embed) => embed.owner)))
+      if (person !== row.owner && this.sees(person, row.file_id))
+        this.seen(person, row, true);
+  }
+  seen(person, row, has) {
+    const name = baseName3(plain2(row.path));
+    if (!this.embedsOf(name).some((embed) => embed.owner === person))
+      return;
+    this.together(() => this.unseen.push({ person, name, fileId: row.file_id, had: !has, by: row.owner }));
+  }
+  tookOver(person, paths, by) {
+    this.together(() => {
+      for (const name of new Set(paths.map((path) => baseName3(plain2(path))))) {
+        if (!this.embedsOf(name).some((embed) => embed.owner === person))
+          continue;
+        for (const { id, owner } of [...this.ofName(name).values()])
+          if (owner === person)
+            this.settleAll(getFile(this.sql, id), by);
+      }
+    });
+  }
+  changing(name, editor, change, whose) {
+    const owners = [...new Set(this.embedsOf(name).map((embed) => embed.owner))].filter((owner) => whose === undefined || owner === whose);
+    const means = () => new Map(owners.map((owner) => [owner, this.meaningsOf(name, owner)]));
+    const before = means();
+    change();
+    if (whose === undefined)
+      this.meanings.delete(name);
+    else
+      this.meanings.get(name)?.delete(whose);
+    const after = means();
+    const ends = new Map(owners.map((owner) => {
+      const [was, is] = [before.get(owner).may, after.get(owner).may];
+      return [owner, [...new Set([...was.keys(), ...is.keys()])].filter((end) => !same2(was.get(end), is.get(end)))];
+    }));
+    for (const { id, path, owner } of [...this.ofName(name).values()]) {
+      if (id === this.moving || !ends.has(owner))
+        continue;
+      if (ends.get(owner).some((end) => path.endsWith(end)) || !same2(before.get(owner).sure.get(id), after.get(owner).sure.get(id)))
+        this.settleAll(getFile(this.sql, id), editor);
+    }
+  }
+  lookAgain() {
+    for (let next = this.unseen[0];next; next = this.unseen[0]) {
+      const { person, name, by } = next;
+      const theirs = this.unseen.filter((u) => u.person === person && u.name === name);
+      for (const u of theirs) {
+        this.unseen.splice(this.unseen.indexOf(u), 1);
+        const key = `${person} ${u.fileId}`;
+        if (!this.saw.has(key))
+          this.saw.set(key, u.had);
+      }
+      this.meanings.get(name)?.delete(person);
+      this.changing(name, by, () => this.saw.clear(), person);
+    }
+  }
+  embedding(noteId, targets = []) {
+    for (const target of [...this.host.agentPrivacy.embedsIn(noteId), ...targets]) {
+      const name = baseName3(plain2(target));
+      this.embeds.delete(name);
+      this.meanings.delete(name);
+    }
+  }
+  forgetNames() {
+    this.files = null;
+    this.embeds.clear();
+    this.meanings.clear();
+  }
+  noteChanged(note, editor) {
+    const names = new Set(this.host.agentPrivacy.embedsIn(note.file_id).map((target) => baseName3(plain2(target))));
+    this.together(() => {
+      for (const name of names)
+        for (const { id, owner } of [...this.ofName(name).values()])
+          if (owner === note.owner)
+            this.settleAll(getFile(this.sql, id), this.host.changerOf(id, editor), { via: note.file_id });
+    });
+  }
+  offers(row, person) {
+    return !!this.of(row.file_id, person)?.held && this.host.gives(person, row.file_id).now !== "hidden" && this.naming(row).sure.some((note) => this.ofNote(person, note).now !== "hidden");
+  }
+  release(row) {
+    const naming = this.naming(row);
+    for (const { person_id } of this.sql.all("SELECT * FROM embed_access WHERE file_id = ?", row.file_id))
+      this.set(row, person_id, { level: this.byNotes(naming, person_id).soon, pending: null, loosen_at: null, held: 0 });
+  }
+  forget(person, fileId) {
+    if (fileId === undefined)
+      this.sql.run("DELETE FROM embed_access WHERE person_id = ?", person);
+    else
+      this.sql.run("DELETE FROM embed_access WHERE file_id = ? AND person_id = ?", fileId, person);
+  }
+  tick() {
+    const due = this.sql.all("SELECT * FROM embed_access WHERE loosen_at IS NOT NULL AND loosen_at <= ?", this.now());
+    let opened = 0;
+    for (const had of due) {
+      this.sql.tx(() => {
+        const row = getFile(this.sql, had.file_id);
+        const naming = row && !row.deleted ? this.naming(row) : null;
+        const now = naming?.sure.length ? this.byNotes(naming, had.person_id).now : "hidden";
+        const level = stricter(now, had.pending ?? had.level);
+        if (!row || !loosens(had.level, level)) {
+          this.sql.run("UPDATE embed_access SET pending = NULL, loosen_at = NULL WHERE file_id = ? AND person_id = ?", had.file_id, had.person_id);
+          return;
+        }
+        this.set(row, had.person_id, { level, pending: null, loosen_at: null, held: 0 });
+        if (had.level === "hidden" && this.host.gives(had.person_id, had.file_id).now !== "hidden")
+          opened++;
+      });
+    }
+    return opened;
+  }
+  nextDue() {
+    if (!this.stopped && !this.finished())
+      return this.now();
+    return this.sql.all("SELECT MIN(loosen_at) AS t FROM embed_access WHERE loosen_at IS NOT NULL")[0]?.t ?? null;
+  }
+  step(meter, enough = ASKED_PER_STEP) {
+    if (this.stopped || this.finished())
+      return false;
+    try {
+      this.done = this.sql.tx(() => {
+        const last = this.host.agentPrivacy.withoutAsking(() => this.nextNames(meter, enough));
+        if (last)
+          this.host.agentPrivacy.compareAll();
+        return last;
+      });
+    } catch (e) {
+      console.error("[oxidian-server] working out the files that notes embed stopped until the server restarts", e);
+      this.stopped = true;
+    }
+    return true;
+  }
+  nextNames(meter, enough) {
+    this.toDo ??= this.stillToDo();
+    const until = meter.asked + enough;
+    let reached = "";
+    while (this.toDo.length && meter.asked < until) {
+      const [name, fileIds] = this.toDo.pop();
+      this.together(() => {
+        for (const id of fileIds)
+          this.settleAll(getFile(this.sql, id), null);
+      });
+      reached = name;
+    }
+    this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('embed_access', ?)", this.toDo.length ? `${REACHED}${reached}` : "done");
+    return !this.toDo.length;
+  }
+  stillToDo() {
+    const reached = this.sql.all("SELECT value FROM meta WHERE key = 'embed_access'")[0]?.value.slice(REACHED.length) ?? "";
+    const files = new Map;
+    const rows = this.sql.all(BLOBS);
+    this.files ??= this.byName(rows);
+    for (const { file_id, path } of rows) {
+      const name = baseName3(plain2(path));
+      if (name > reached && this.host.agentPrivacy.embeddedAs(name).length)
+        addTo(files, name, file_id);
+    }
+    return [...files].sort(([a], [b]) => a < b ? 1 : -1);
+  }
+  finished() {
+    return this.done ??= this.sql.all("SELECT 1 FROM meta WHERE key = 'embed_access' AND value = 'done'").length > 0;
+  }
+  together(work, after) {
+    if (this.read) {
+      try {
+        return work();
+      } finally {
+        after?.();
+      }
+    }
+    this.read = { notes: new Map, lists: new Map, levels: new Map };
+    try {
+      const done = work();
+      this.lookAgain();
+      return done;
+    } finally {
+      this.read = null;
+      this.unseen.length = 0;
+      this.saw.clear();
+      after?.();
+    }
+  }
+  reading(work) {
+    return this.finished() ? work() : this.together(work);
+  }
+  settleAll(row, editor, more = {}) {
+    if (this.isNote(row))
+      return;
+    const naming = this.naming(row);
+    if (!naming.all.length && !this.sql.all("SELECT 1 FROM embed_access WHERE file_id = ? LIMIT 1", row.file_id).length)
+      return;
+    for (const person of this.host.others(row.owner))
+      this.settle(row, person, this.host.gives(person, row.file_id), editor, { ...more, naming });
+  }
+  byNotes({ sure, all }, person) {
+    const [notes, pick, most] = sure.length ? [sure, loosest, "edit"] : [all, strictest, "hidden"];
+    let has = null;
+    for (const note of notes) {
+      const { now, soon } = this.ofNote(person, note);
+      has = has ? { now: pick([has.now, now]), soon: pick([has.soon, soon]) } : { now, soon };
+      if (has.now === most && has.soon === most)
+        break;
+    }
+    return has ?? { now: "edit", soon: "edit" };
+  }
+  ofNote(person, note) {
+    const key = `${person} ${note.file_id}`;
+    const has = this.read?.levels.get(key) ?? this.host.ofNote(person, note);
+    this.read?.levels.set(key, has);
+    return has;
+  }
+  naming(row) {
+    const path = plain2(row.path);
+    const { sure, may } = this.meaningsOf(baseName3(path), row.owner);
+    const surely = this.notesOf(sure.get(row.file_id) ?? []);
+    return { sure: surely, all: [...surely, ...[...may].flatMap(([end, ids]) => path.endsWith(end) ? this.notesOf(ids) : [])] };
+  }
+  notesOf(ids) {
+    const known = this.read?.lists.get(ids);
+    if (known)
+      return known;
+    const notes = [...new Set(ids)].flatMap((id) => this.note(id) ?? []);
+    this.read?.lists.set(ids, notes);
+    return notes;
+  }
+  note(id) {
+    const known = this.read?.notes.get(id);
+    if (known !== undefined)
+      return known;
+    const row = getFile(this.sql, id);
+    const note = row && !row.deleted ? row : null;
+    this.read?.notes.set(id, note);
+    return note;
+  }
+  embedsOf(name) {
+    const known = this.embeds.get(name);
+    if (known)
+      return known;
+    const embeds = this.host.agentPrivacy.embeddedAs(name).flatMap(({ noteId, target }) => {
+      const note = this.note(noteId);
+      if (!note)
+        return [];
+      const embed = { noteId, owner: note.owner, from: plain2(note.path), target };
+      const written = new Set(embedsOf(note.facts ?? "{}").filter((e) => plain2(normaliseTarget(e)) === target).map((e) => plain2(e.split("#")[0].split("|")[0].trim())));
+      return written.size ? [...written].map((link) => ({ ...embed, link })) : [{ ...embed, link: null }];
+    });
+    this.embeds.set(name, embeds);
+    return embeds;
+  }
+  meaningsOf(name, owner) {
+    const known = this.meanings.get(name)?.get(owner);
+    if (known)
+      return known;
+    const meanings = { sure: new Map, may: new Map };
+    const ending = new Map;
+    const withEnd = (end) => {
+      const known = ending.get(end);
+      if (known)
+        return known;
+      const files = [...this.ofName(name).values()].filter((file) => file.path.endsWith(end)).sort(shorter);
+      const found = { files, byPath: [...files].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0) };
+      ending.set(end, found);
+      return found;
+    };
+    const seen = new Map;
+    const has = (file) => {
+      if (file.owner === owner)
+        return true;
+      const sees = seen.get(file.id) ?? this.sees(owner, file.id);
+      seen.set(file.id, sees);
+      return sees;
+    };
+    for (const embed of this.embedsOf(name)) {
+      if (embed.owner !== owner)
+        continue;
+      const means = this.meaning(embed, withEnd, has);
+      if (means)
+        addTo("sure" in means ? meanings.sure : meanings.may, "sure" in means ? means.sure : means.may, embed.noteId);
+    }
+    const byOwner = this.meanings.get(name) ?? new Map;
+    this.meanings.set(name, byOwner.set(owner, meanings));
+    return meanings;
+  }
+  meaning({ owner, from, link, target }, withEnd, has) {
+    if (link === null)
+      return { may: target.replace(/^(\.\.\/)+/, "") };
+    const folders = from.split("/").slice(0, -1);
+    let [under, path] = [folders.join("/"), link.replace(/^\//, "")];
+    if (/^\.\.?\//.test(link)) {
+      const parts = link.replace(/^\.\//, "").split("/");
+      while (parts[0] === "..") {
+        parts.shift();
+        folders.pop();
+      }
+      under = folders.map((folder) => `${folder}/`).join("");
+      path = under + parts.join("/");
+    }
+    const { files, byPath } = withEnd(path);
+    const there = startingWith(byPath, path).filter((file) => file.path === path && has(file));
+    if (!there.length && link.startsWith("/"))
+      return null;
+    const first = there.length ? there : nearest(startingWith(byPath, under).sort(shorter), has) ?? nearest(files, has);
+    if (!first)
+      return null;
+    return first.length === 1 && first[0].owner === owner ? { sure: first[0].id } : { may: path };
+  }
+  sees(person, fileId) {
+    const saw = this.saw.get(`${person} ${fileId}`);
+    if (saw !== undefined)
+      return saw;
+    if (fileId === this.moving)
+      return false;
+    return this.host.gives(person, fileId).now !== "hidden" && this.of(fileId, person)?.level !== "hidden";
+  }
+  ofName(name) {
+    this.files ??= this.byName(this.sql.all(`${BLOBS} AND deleted = 0`));
+    return this.filesNamed(this.files, name);
+  }
+  byName(rows) {
+    const files = new Map;
+    for (const row of rows)
+      if (this.canBeEmbedded(row))
+        this.filesNamed(files, baseName3(plain2(row.path))).set(row.file_id, embeddable(row));
+    return files;
+  }
+  filesNamed(all, name) {
+    const files = all.get(name) ?? new Map;
+    all.set(name, files);
+    return files;
+  }
+  canBeEmbedded(row) {
+    return !row.deleted && row.scope === "vault" && !this.isNote(row) && !`/${row.path}`.includes("/.");
+  }
+  toOthers(fileId, { sure }) {
+    const limits = this.sql.all("SELECT * FROM embed_access WHERE file_id = ?", fileId).filter((l) => l.held || !sure.length && l.pending === null);
+    return limits.reduce((level, l) => stricter(level, l.level), this.host.keptToCome(fileId));
+  }
+  of(fileId, person) {
+    return this.sql.all("SELECT * FROM embed_access WHERE file_id = ? AND person_id = ?", fileId, person)[0] ?? null;
+  }
+  set(row, person, to, last) {
+    const had = this.of(row.file_id, person);
+    if (had && had.level === to.level && had.pending === to.pending && had.loosen_at === to.loosen_at && had.held === to.held)
+      return;
+    const [before, has] = [had?.level ?? "edit", to.level].map((level) => level !== "hidden");
+    const [was, is] = [!!had && isShut(had), isShut(to)];
+    if (before !== has || was !== is)
+      this.host.agentPrivacy.turning(row.file_id);
+    if (to.level === "edit")
+      this.forget(person, row.file_id);
+    else
+      this.sql.run(`INSERT INTO embed_access (file_id, person_id, level, pending, loosen_at, held) VALUES (?, ?, ?, ?, ?, ?)
+			 ON CONFLICT (file_id, person_id) DO UPDATE SET level = excluded.level, pending = excluded.pending,
+			 loosen_at = excluded.loosen_at, held = excluded.held`, row.file_id, person, to.level, to.pending, to.loosen_at, to.held);
+    if (!is && to.loosen_at !== null)
+      this.host.agentsWaitToo(row.file_id, to.loosen_at, was);
+    if (before !== has && !row.deleted)
+      this.host.tell(person, row, has, last);
+  }
+  isNote(row) {
+    return classifyPath(row.path, { configDir: this.configDir }) === "note";
+  }
+}
+function atMost(has, most, offered) {
+  const level = stricter(has.level, most.level);
+  const later = stricter(has.pending ?? has.level, most.pending ?? most.level);
+  const waits = loosens(level, later);
+  const until = Math.max(has.pending ? has.loosen_at ?? 0 : 0, most.pending ? most.loosen_at ?? 0 : 0);
+  return { person: has.person_id, level, pending: waits ? later : null, loosenAt: waits && until ? until : null, held: !!has.held || offered };
+}
+var REACHED = "to ";
+var strictest = (levels) => levels.reduce((a, b) => LEVEL_ORDER[a] <= LEVEL_ORDER[b] ? a : b, "edit");
+var baseName3 = (path) => path.slice(path.lastIndexOf("/") + 1);
+var plain2 = (path) => path.normalize("NFC").toLowerCase();
+var embeddable = (row) => ({ id: row.file_id, path: plain2(row.path), length: row.path.normalize("NFC").length, owner: row.owner });
+var same2 = (a = [], b = []) => a.length === b.length && a.every((id, i) => id === b[i]);
+var shorter = (a, b) => a.length - b.length;
+function startingWith(files, start) {
+  let [first, end] = [0, files.length];
+  while (first < end) {
+    const middle = first + end >> 1;
+    if (files[middle].path < start)
+      first = middle + 1;
+    else
+      end = middle;
+  }
+  while (files[end]?.path.startsWith(start))
+    end++;
+  return files.slice(first, end);
+}
+function nearest(files, does) {
+  const first = files.findIndex(does);
+  if (first < 0)
+    return null;
+  const found = [files[first]];
+  for (let i = first + 1;i < files.length && files[i].length === found[0].length; i++)
+    if (does(files[i]))
+      found.push(files[i]);
+  return found;
+}
+function addTo(ids, key, id) {
+  const list = ids.get(key);
+  if (list)
+    list.push(id);
+  else
+    ids.set(key, [id]);
+}
+
 // ../packages/calendar/src/dates.ts
 var DAY3 = /^(\d{4})-(\d{2})-(\d{2})$/;
 var DAY_TIME = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::\d{2}(?:\.\d+)?)?$/;
@@ -22344,7 +23762,7 @@ function viewOf(row, kept) {
     return row.kind === "note" ? null : storedBaseFacts(row) ?? EMPTY_FACTS;
   return viewFacts(kept);
 }
-function factsOf(row) {
+function factsOf2(row) {
   return viewOf(row, keptFacts(row));
 }
 function lenientFactsOf(row) {
@@ -22863,7 +24281,7 @@ class Subscriptions {
     if (this.ports.level(sub.row.person_id, row, sub.row.device_id) === "hidden")
       return null;
     const lenient = sub.lenient ? lenientFactsOf(row) : null;
-    const facts = lenient ? lenient.facts : factsOf(row);
+    const facts = lenient ? lenient.facts : factsOf2(row);
     if (!facts)
       return null;
     const now = this.ports.now();
@@ -23923,798 +25341,6 @@ function widgetNotePath(folder, name) {
   return [...parts, `${file}.md`].join("/");
 }
 
-// src/core/kept-closed.ts
-var UNTIL_READ = Number.MAX_SAFE_INTEGER;
-var NOTHING = { level: null, says: null, was: null, until: null };
-function keepClosed(had, { by, stood, now, until }) {
-  const kept = { ...had ?? NOTHING, was: null };
-  const waits = kept.until !== null;
-  if (by === "other") {
-    const before = standing(had, stood);
-    if (now.says === "unread" && before.says === "open")
-      kept.was = before.level;
-    if (before.says === "private" && now.says !== "private")
-      kept.says = "private";
-    if (before.says === "unread" && now.says === "open")
-      kept.says = "unread";
-    if (loosens(before.level, now.level))
-      kept.level = before.level;
-    if (waits)
-      kept.until = stood.says === "unread" && now.says === "open" ? null : until;
-  }
-  if (by === "owner" && (waits || kept.says === null && stood.says === "private"))
-    Object.assign(kept, { says: "private", until });
-  if (now.says === "private")
-    Object.assign(kept, { says: null, until: null });
-  if (kept.level !== null && now.says !== "unread" && !loosens(kept.level, now.level))
-    kept.level = null;
-  return kept.level === null && kept.says === null && kept.was === null ? null : kept;
-}
-function standing(had, stood) {
-  if (stood.says === "unread" && had?.was)
-    return { says: "open", level: had.was };
-  return { says: stood.says === "private" ? stood.says : had?.says ?? stood.says, level: stricter(stood.level, had?.level ?? "edit") };
-}
-
-class KeptClosed {
-  sql;
-  rows = null;
-  lifted = null;
-  constructor(sql) {
-    this.sql = sql;
-  }
-  of(fileId) {
-    return this.all().get(fileId) ?? null;
-  }
-  set(fileId, kept) {
-    const had = this.of(fileId);
-    if (had?.level === kept?.level && had?.says === kept?.says && had?.was === kept?.was && had?.until === kept?.until)
-      return;
-    if (kept) {
-      this.sql.run("INSERT OR REPLACE INTO kept_closed (file_id, level, says, was, until) VALUES (?, ?, ?, ?, ?)", fileId, kept.level, kept.says, kept.was, kept.until);
-      this.all().set(fileId, kept);
-    } else {
-      this.sql.run("DELETE FROM kept_closed WHERE file_id = ?", fileId);
-      this.all().delete(fileId);
-    }
-  }
-  due(now) {
-    return [...this.all()].filter(([, kept]) => kept.until !== null && kept.until <= now).map(([fileId]) => fileId);
-  }
-  lift(owner, folder, until) {
-    this.sql.run("INSERT OR REPLACE INTO lifted_marks (owner, folder_key, until) VALUES (?, ?, ?)", owner, folder, until);
-    this.lifted = null;
-  }
-  inLifted(owner, path) {
-    const key = path.toLowerCase();
-    return this.folders().some((mark) => mark.owner === owner && key.startsWith(mark.folder + "/"));
-  }
-  settleLifted(now) {
-    const due = this.folders().filter((mark) => mark.until <= now);
-    for (const { owner, folder } of due)
-      this.sql.run("DELETE FROM lifted_marks WHERE owner = ? AND folder_key = ?", owner, folder);
-    if (due.length)
-      this.lifted = null;
-    return due;
-  }
-  nextDue() {
-    const times = [...[...this.all().values()].map((kept) => kept.until), ...this.folders().map((mark) => mark.until)].filter((t) => t !== null && t < UNTIL_READ);
-    return times.length ? Math.min(...times) : null;
-  }
-  forget() {
-    this.rows = null;
-    this.lifted = null;
-  }
-  all() {
-    this.rows ??= new Map(this.sql.all("SELECT file_id, level, says, was, until FROM kept_closed").map(({ file_id, ...kept }) => [file_id, kept]));
-    return this.rows;
-  }
-  folders() {
-    this.lifted ??= this.sql.all("SELECT owner, folder_key AS folder, until FROM lifted_marks");
-    return this.lifted;
-  }
-}
-
-// src/core/lane-places.ts
-var PLACES_MAX = 200;
-var at = (folder, rest) => [folder, rest].filter(Boolean).join("/");
-
-class LanePlaces {
-  sql;
-  known = null;
-  constructor(sql) {
-    this.sql = sql;
-  }
-  changed() {
-    this.known = null;
-  }
-  pairs() {
-    if (this.known)
-      return this.known;
-    const known = new Map;
-    const rows = this.sql.all("SELECT folder, base, person_id FROM lanes UNION ALL SELECT folder, base, NULL FROM lane_places");
-    for (const row of rows)
-      known.set(foldPath(row.folder), [...known.get(foldPath(row.folder)) ?? [], row]);
-    return this.known = known;
-  }
-  over(path) {
-    const pairs = this.pairs();
-    if (!pairs.size)
-      return [];
-    return foldersOver(foldPath(path)).flatMap((folder) => pairs.get(folder) ?? []).filter(({ folder, base }) => !(inFolder2(base, folder) && inFolder2(path, base)));
-  }
-  places(path) {
-    const found = new Set;
-    const ask = [path];
-    for (const from of ask) {
-      for (const pair of this.over(from)) {
-        const place = at(pair.base, relativeTo(from, pair.folder));
-        if (place === path || found.has(place))
-          continue;
-        found.add(place);
-        ask.push(place);
-      }
-      if (found.size > PLACES_MAX)
-        break;
-    }
-    return [...found];
-  }
-  isIn(path) {
-    if (path.startsWith(".") || path.includes("/."))
-      return this.places(path).length > 0;
-    return laneFolders(path).some((folder) => this.pairs().has(foldPath(folder)));
-  }
-  folders() {
-    return [...this.pairs().values()].map(([{ folder }]) => folder).filter((folder) => laneFolders(`${folder}/`).at(-1) === folder);
-  }
-  sees(path, agent) {
-    const level = agentSees(path, agent);
-    if (level === "hidden")
-      return level;
-    const places = this.places(path);
-    return places.length > PLACES_MAX || places.some((place) => agentSees(place, agent) === "hidden") ? "hidden" : level;
-  }
-  copied(fileId, of) {
-    this.sql.run("INSERT OR REPLACE INTO lane_copies (file_id, base_file_id, by_agent) VALUES (?, ?, ?)", fileId, of.base_file_id, of.by_agent);
-  }
-  copyOf(fileId) {
-    return this.sql.all("SELECT base_file_id, by_agent FROM lane_copies WHERE file_id = ?", fileId)[0] ?? null;
-  }
-  letGo(fileId) {
-    this.sql.run("DELETE FROM lane_copies WHERE file_id = ?", fileId);
-  }
-  shared({ file_id, path }) {
-    if (this.places(path).length)
-      this.copied(file_id, { base_file_id: null, by_agent: null });
-    else
-      this.letGo(file_id);
-  }
-  mayLieAt(path) {
-    return /(^|\/)lanes\/|\/\./i.test(path) || this.places(path).length > 0;
-  }
-  mayStandFor(folder) {
-    return [...this.pairs().values()].some((pairs) => pairs.some(({ base }) => inFolder2(base, folder) || inFolder2(folder, base)));
-  }
-  moved(person, from, to, real) {
-    if (foldPath(from) === foldPath(to))
-      return false;
-    const there = (path) => inFolder2(path, from) ? at(to, relativeTo(path, from)) : path;
-    const next = [];
-    for (const { folder, base, person_id } of [...this.pairs().values()].flat()) {
-      const whole = inFolder2(base, from) || inFolder2(folder, from);
-      const inLane = !whole && inFolder2(from, folder);
-      const part = !whole && !inLane && inFolder2(from, base);
-      if (!(whole || part || inLane && inFolder2(to, folder)) || person_id !== person && !real())
-        continue;
-      if (whole)
-        next.push({ folder, base }, { folder, base: there(base) }, { folder: there(folder), base: there(base) });
-      else if (part)
-        next.push({ folder: at(folder, relativeTo(from, base)), base: to });
-      else
-        next.push({ folder: to, base: at(base, relativeTo(from, folder)) });
-    }
-    for (const { folder, base } of next)
-      this.sql.run("INSERT OR IGNORE INTO lane_places (folder, base) VALUES (?, ?)", folder, base);
-    if (next.length)
-      this.changed();
-    return next.length > 0;
-  }
-  keep(closedBefore) {
-    this.sql.run("INSERT OR IGNORE INTO lane_places (folder, base) SELECT folder, base FROM lanes WHERE state != 'open' AND closed <= ?", closedBefore);
-  }
-}
-
-// src/core/sharing.ts
-var SETTING_RULE = "setting:";
-var REREAD = /* @__PURE__ */ Symbol("read again by a newer reader");
-var NEWCOMER = "\x00newcomer";
-var TRUE_AST = { expr: { k: "lit", v: true }, source: "true" };
-
-class Sharing {
-  sql;
-  files;
-  people;
-  configDir;
-  now;
-  cache = new Map;
-  settingCache = new Map;
-  agentPrivacy;
-  keptClosed;
-  lanes;
-  constructor(sql, files, people, configDir, now) {
-    this.sql = sql;
-    this.files = files;
-    this.people = people;
-    this.configDir = configDir;
-    this.now = now;
-    this.keptClosed = new KeptClosed(sql);
-    this.lanes = new LanePlaces(sql);
-  }
-  level(reader, row, copies = []) {
-    const stored = row.scope === "person" || row.owner === reader.person ? null : this.sql.all("SELECT level FROM access WHERE file_id = ? AND person_id = ?", row.file_id, reader.person)[0]?.level ?? "hidden";
-    const level = levelFor(reader, row, this.configDir, stored);
-    if (!reader.agent)
-      return level;
-    const own = this.agentLevel(reader.agent, reader.person, row, level);
-    return own !== "hidden" && this.keptInLane(reader, reader.agent, row, copies) ? "hidden" : own;
-  }
-  keptInLane(reader, agent, row, copies) {
-    const copy = this.lanes.copyOf(row.file_id);
-    if (copy && copy.base_file_id === null)
-      return false;
-    if (this.lanes.sees(row.path, agent) === "hidden") {
-      const made = copy ? null : getFile(this.sql, row.file_id);
-      return !made || !this.agentPrivacy.isOwnWork(made, agent.agentId);
-    }
-    if (!copy?.base_file_id || copies.includes(copy.base_file_id) || copy.by_agent === agent.agentId)
-      return false;
-    const original = getFile(this.sql, copy.base_file_id);
-    return !!original && this.level(reader, original, [...copies, row.file_id]) === "hidden";
-  }
-  agentLevel(agent, person, row, level) {
-    if (row.scope !== "vault" || adminOnly(classifyPath(row.path, { configDir: this.configDir })))
-      return "hidden";
-    const capped = stricter(level, agentSees(row.path, agent));
-    if (capped === "hidden")
-      return capped;
-    if (this.sql.all("SELECT 1 FROM access WHERE file_id = ? AND person_id = ? AND (held = 1 OR loosen_at IS NOT NULL)", row.file_id, AGENT_EDITOR + agent.agentId).length)
-      return "hidden";
-    if (agent.includePrivate)
-      return capped;
-    if (!this.people.agents.closedToo && this.agentPrivacy.narrower(row, person, agent.agentId))
-      return "hidden";
-    return this.agentPrivacy.kept(row, person, agent.agentId) ? "hidden" : capped;
-  }
-  shutOut({ file_id, owner }) {
-    return this.sql.all(`SELECT p.person_id FROM people p LEFT JOIN access a ON a.person_id = p.person_id AND a.file_id = ?
-				 WHERE p.removed = 0 AND p.person_id != ? AND COALESCE(a.level, 'hidden') = 'hidden' AND COALESCE(a.pending, 'hidden') = 'hidden'`, file_id, owner).map((r) => r.person_id);
-  }
-  newFile(owner, person, place) {
-    const says = this.rules(owner).filter((rule) => !rule.from && rule.level === "hidden" && (rule.who === "everyone" || rule.who.includes(person))).map((rule) => ofNewFiles(rule.ast, place));
-    if (says.some((say) => !say.no))
-      return "kept";
-    return says.some((say) => say.yes) ? "either" : "seen";
-  }
-  keepsAll(owner, folder) {
-    return this.rules(owner).some((rule) => !rule.from && rule.level === "hidden" && rule.who === "everyone" && !ofNewFiles(rule.ast, { under: folder, without: [] }, "any").no);
-  }
-  oneAudience({ person, agent }) {
-    if (!agent || this.people.agents.closedToo)
-      return false;
-    const places = agent.folders.filter((f) => f.level !== "hidden").map((f) => ({ level: f.level, under: f.path, without: agent.folders.filter((h) => h.level === "hidden" && (f.path === "" || inFolder2(h.path, f.path))).map((h) => h.path) }));
-    const alike = this.people.others(person).every((other) => {
-      const says = places.map(({ level, ...place }) => ({ level, new: this.newFile(person, other, place) }));
-      return says.every((s) => s.new === "seen") || says.every((s) => s.level !== "edit" || s.new === "kept");
-    });
-    return alike && !this.agentPrivacy.isAwaited(agent);
-  }
-  says(person, row, notes) {
-    return this.levelBy(person, row, "edit", notes);
-  }
-  afterNotes(person, row) {
-    if (this.isNote(row))
-      return "hidden";
-    return this.levelBy(person, row, "hidden", (note) => {
-      const has = this.row(note.file_id, person);
-      return !has ? "hidden" : has.level === "hidden" ? has.pending ?? "hidden" : has.level;
-    });
-  }
-  waitsForOwn(person, row, agentId, via) {
-    return this.embedders(row).every((note) => {
-      const has = this.row(note.file_id, person);
-      if (note.file_id === via)
-        return true;
-      return !!has && (has.level !== "hidden" || agentId !== null && !isShut(has) && this.people.agents.made(agentId, note.file_id));
-    });
-  }
-  keptPrivate(row, agentId) {
-    return this.agentPrivacy.saysPrivate(row, agentId);
-  }
-  readers(row) {
-    if (row.scope === "person")
-      return [row.owner];
-    const others = this.sql.all("SELECT person_id FROM access WHERE file_id = ? AND person_id != ? AND (level != 'hidden' OR COALESCE(pending, 'hidden') != 'hidden')", row.file_id, row.owner).map((r) => r.person_id);
-    return [row.owner, ...others];
-  }
-  rules(owner) {
-    let hit = this.cache.get(owner);
-    if (!hit) {
-      hit = this.sql.all("SELECT * FROM rules WHERE owner = ? ORDER BY ord", owner).map((r) => {
-        const c = compileRule({ id: r.rule_id, owner, filter: JSON.parse(r.filter), who: JSON.parse(r.who), level: r.level });
-        const rule = c.ok ? c.rule : { id: r.rule_id, owner, filter: "", who: JSON.parse(r.who), level: "hidden", ast: { expr: { k: "lit", v: true }, source: "true" } };
-        return { ...rule, from: r.scope ?? undefined };
-      });
-      this.cache.set(owner, hit);
-    }
-    return hit;
-  }
-  listRules(owner) {
-    return this.rules(owner).filter((r) => !r.from).map(({ ast: _ast, from: _from, ...rule }) => rule);
-  }
-  setRules(owner, rules) {
-    const compiled = rules.map((r) => compileRule({ ...r, owner, id: r.id || randomId(6) }));
-    if (compiled.some((c) => !c.ok))
-      throw new SyncError("bad-request");
-    this.sql.tx(() => {
-      this.sql.run("DELETE FROM rules WHERE owner = ? AND scope IS NULL", owner);
-      compiled.forEach((c, ord) => {
-        if (!c.ok)
-          return;
-        this.sql.run("INSERT OR REPLACE INTO rules (rule_id, owner, filter, who, level, ord) VALUES (?, ?, ?, ?, ?, ?)", c.rule.id, owner, JSON.stringify(c.rule.filter), JSON.stringify(c.rule.who), c.rule.level, ord);
-      });
-      this.cache.delete(owner);
-      for (const row of this.sql.all("SELECT * FROM files WHERE owner = ? AND deleted = 0 AND scope = 'vault'", owner)) {
-        this.recompute(row.file_id, owner);
-      }
-    });
-  }
-  settingRows(owner) {
-    let hit = this.settingCache.get(owner);
-    if (!hit) {
-      hit = this.sql.all("SELECT * FROM path_settings WHERE owner = ? ORDER BY kind, target_key", owner);
-      this.settingCache.set(owner, hit);
-    }
-    return hit;
-  }
-  pathSettings(owner) {
-    return this.settingRows(owner).filter((s) => !s.scope && !s.moving).map((s) => ({ kind: s.kind, target: s.target, level: s.level }));
-  }
-  setPathSetting(owner, kind, target, level) {
-    const resolved = kind === "file" ? this.ownFile(owner, target) : this.folderTarget(target);
-    const key = kind === "file" ? resolved : resolved.toLowerCase();
-    this.sql.tx(() => {
-      this.sql.run("DELETE FROM path_settings WHERE owner = ? AND kind = ? AND target_key = ? AND scope = '' AND moving = 0", owner, kind, key);
-      if (level) {
-        this.sql.run("INSERT OR REPLACE INTO path_settings (owner, kind, target, target_key, level) VALUES (?, ?, ?, ?, ?)", owner, kind, resolved, key, level);
-      }
-      this.settingCache.delete(owner);
-      const rows = kind === "file" ? [getFile(this.sql, resolved)] : this.ownFilesIn(owner, resolved);
-      this.withoutAgentsWaiting(() => rows.forEach((row) => this.recompute(row.file_id, owner)));
-    });
-  }
-  moveFolder(owner, from, to) {
-    const fromPath = this.folderTarget(from);
-    const toPath = this.folderTarget(to);
-    const fromKey = fromPath.toLowerCase();
-    const moving = this.settingRows(owner).filter((s) => s.kind === "folder" && !s.moving && (s.target_key === fromKey || s.target_key.startsWith(fromKey + "/")));
-    for (const s of moving) {
-      const target = toPath + s.target.slice(fromPath.length);
-      const key = target.toLowerCase();
-      if (key === s.target_key) {
-        this.sql.run("UPDATE path_settings SET target = ? WHERE owner = ? AND kind = ? AND target_key = ? AND scope = ?", target, owner, "folder", key, s.scope);
-        continue;
-      }
-      this.sql.run(`INSERT INTO path_settings (owner, kind, target, target_key, level, scope) VALUES (?, ?, ?, ?, ?, ?)
-				 ON CONFLICT (owner, kind, target_key, scope) DO UPDATE SET target = excluded.target, level = excluded.level, moving = 0`, owner, "folder", target, key, s.level, s.scope);
-      this.sql.run("UPDATE path_settings SET moving = 1 WHERE owner = ? AND kind = ? AND target_key = ? AND scope = ?", owner, "folder", s.target_key, s.scope);
-    }
-    this.settingCache.delete(owner);
-    if (!moving.length)
-      return;
-    for (const row of this.ownFilesIn(owner, toPath))
-      this.recompute(row.file_id, owner);
-    this.dropMoved(owner);
-  }
-  dropMoved(owner) {
-    const done = this.settingRows(owner).filter((s) => s.moving && !this.ownFilesIn(owner, s.target).length);
-    for (const s of done)
-      this.sql.run("DELETE FROM path_settings WHERE owner = ? AND kind = ? AND target_key = ? AND scope = ?", owner, s.kind, s.target_key, s.scope);
-    if (done.length)
-      this.settingCache.delete(owner);
-  }
-  settingsCovering(row) {
-    const from = handedFrom(row);
-    const path = row.path.toLowerCase();
-    return this.settingRows(row.owner).filter((s) => !s.scope || from.includes(s.scope)).filter((s, i, all) => all.findIndex((o) => o.kind === s.kind && o.target_key === s.target_key) === i).filter((s) => s.kind === "file" ? s.target === row.file_id : path.startsWith(s.target_key + "/")).map((s) => ({ kind: s.kind, target: s.target, level: s.level }));
-  }
-  rulesMatching(row) {
-    const facts = factsOf2(row);
-    if ("error" in facts)
-      return [];
-    return this.rulesFor(row).filter((r) => !r.id.startsWith(SETTING_RULE)).filter((r) => {
-      const m = matchesOrError(r.ast, { path: row.path, facts }, {});
-      return !m.ok || m.value;
-    }).map((r) => r.id);
-  }
-  ownFile(owner, fileId) {
-    const row = getFile(this.sql, fileId);
-    if (!row || row.deleted || row.scope !== "vault")
-      throw new SyncError("not-found");
-    const config = this.configDir.toLowerCase();
-    const lower = row.path.toLowerCase();
-    if (row.owner === owner && (lower === config || lower.startsWith(config + "/")))
-      throw new SyncError("bad-request");
-    if (row.owner !== owner) {
-      const reader = this.people.readerFor(owner);
-      throw new SyncError(reader && this.level(reader, row) !== "hidden" ? "forbidden" : "not-found");
-    }
-    return row.file_id;
-  }
-  folderTarget(target) {
-    const path = target.replace(/\/+$/, "");
-    const lower = path.toLowerCase();
-    const config = this.configDir.toLowerCase();
-    if (!path || path.startsWith("/") || path.split("/").some((s) => s === "" || s === "." || s === ".."))
-      throw new SyncError("bad-request");
-    if (lower === config || lower.startsWith(config + "/"))
-      throw new SyncError("bad-request");
-    return path;
-  }
-  ownFilesIn(owner, folder) {
-    const prefix = pathKey(folder, "vault", owner) + "/";
-    const end = prefix.slice(0, -1) + "0";
-    return this.sql.all("SELECT * FROM files WHERE owner = ? AND deleted = 0 AND scope = 'vault' AND path_key >= ? AND path_key < ?", owner, prefix, end);
-  }
-  recompute(fileId, editor, created = false, was, making = false, via) {
-    const row = getFile(this.sql, fileId);
-    if (!row || row.deleted || row.scope === "person")
-      return [];
-    if (created) {
-      this.sql.run("UPDATE files SET created = ? WHERE file_id = ?", this.now(), fileId);
-      this.agentPrivacy.made(row, editor);
-    } else if (editor !== null && editor === row.owner)
-      this.typed(row, editor);
-    const keptClosed = !!this.keptClosed.of(fileId)?.level;
-    const byOther = editor !== null && editor !== row.owner;
-    const agentId = typeof editor === "string" && editor.startsWith(AGENT_EDITOR) ? editor.slice(AGENT_EDITOR.length) : null;
-    const itsMaker = making || agentId !== null && this.people.agents.made(agentId, fileId);
-    const names = via === undefined || !byOther || this.embedders(row).some((note) => note.file_id === via);
-    const tightened = [];
-    for (const person of this.people.others(row.owner)) {
-      const prev = this.row(fileId, person);
-      const target = this.target(person, row, prev?.level ?? null);
-      if (!prev) {
-        if (this.heldBack(fileId) || editor === REREAD && target !== "hidden") {
-          this.change(fileId, person, "hidden", null, null, 1);
-          continue;
-        }
-        if (created)
-          this.write(fileId, person, "hidden", target === "hidden" ? null : target, target === "hidden" ? null : this.now() + this.holdOf(row), 0);
-        else if (target !== "hidden" && this.waiting(fileId)) {
-          this.change(fileId, person, "hidden", target, this.now() + this.holdOf(row), 0);
-        } else {
-          this.change(fileId, person, target, null, null, 0);
-          if (target !== "hidden") {
-            this.files.log(fileId, row.kind === "note" ? "note" : "put", row.path, null, person);
-            this.files.touchClashes(fileId, [row.path_key], person);
-          }
-        }
-        continue;
-      }
-      const after = target === "hidden" && (prev.level !== "hidden" || prev.pending) ? this.afterNotes(person, row) : "hidden";
-      const awaited = after === "hidden" ? null : after;
-      if (LEVEL_ORDER[target] < LEVEL_ORDER[prev.level]) {
-        this.change(fileId, person, target, awaited, null, 0);
-        if (target === "hidden") {
-          this.files.log(fileId, "hidden", was ?? row.path, null, person);
-          this.files.touchClashes(fileId, [row.path_key], person);
-        }
-        tightened.push(person);
-      } else if (target === prev.level) {
-        const byNote = target === "hidden" && this.afterNotes(person, row) !== "hidden";
-        if (prev.held) {
-          if (!byNote)
-            this.change(fileId, person, prev.level, null, null, 0);
-        } else if (prev.pending && (!awaited || prev.loosen_at !== null)) {
-          this.change(fileId, person, prev.level, awaited, null, 0);
-        } else if (byOther && byNote && names && !((prev.pending || itsMaker) && this.waitsForOwn(person, row, agentId, via))) {
-          this.change(fileId, person, "hidden", null, null, 1);
-        }
-      } else if (prev.held) {} else if (keptClosed) {
-        this.change(fileId, person, prev.level, null, null, 1);
-      } else if (editor === row.owner || editor === null) {
-        this.change(fileId, person, prev.level, target, this.now() + (this.newFileHeld(row) ? this.holdOf(row) : LIMITS.loosenQuietMs), 0);
-      } else if (prev.pending && !(byOther && prev.loosen_at === null && !this.waiting(fileId) && !this.waitsForOwn(person, row, agentId, via))) {} else {
-        this.change(fileId, person, prev.level, null, null, 1);
-      }
-    }
-    if (row.kind === "note")
-      for (const pic of this.embeddedBy(row))
-        this.recompute(pic, editor, false, undefined, false, fileId);
-    return tightened;
-  }
-  addPerson(person) {
-    const now = this.now();
-    const rows = this.sql.all("SELECT * FROM files WHERE deleted = 0 AND scope = 'vault' AND owner != ?", person);
-    rows.sort((a, b) => Number(!this.isNote(a)) - Number(!this.isNote(b)));
-    for (const row of rows) {
-      if (this.row(row.file_id, person))
-        continue;
-      if (this.heldBack(row.file_id)) {
-        this.write(row.file_id, person, "hidden", null, null, 1);
-        continue;
-      }
-      const target = this.target(person, row, null);
-      const holdEnds = row.created + this.holdOf(row);
-      if (this.newFileHeld(row) && target !== "hidden")
-        this.write(row.file_id, person, "hidden", target, Math.max(holdEnds, now + 1), 0);
-      else
-        this.write(row.file_id, person, target, null, null, 0);
-    }
-  }
-  handOverRules(from, to) {
-    const last = this.sql.all("SELECT MAX(ord) AS n FROM rules WHERE owner = ?", to)[0]?.n ?? -1;
-    this.sql.run("UPDATE rules SET owner = ?, ord = ord + ?, scope = COALESCE(scope, ?) WHERE owner = ?", to, last + 1, from, from);
-    this.sql.run("UPDATE OR IGNORE path_settings SET owner = ?, scope = CASE WHEN scope = '' THEN ? ELSE scope END WHERE owner = ?", to, from, from);
-    this.sql.run("DELETE FROM path_settings WHERE owner = ?", from);
-    this.settingCache.delete(from);
-    this.settingCache.delete(to);
-    this.cache.delete(from);
-    this.cache.delete(to);
-  }
-  release(fileId, owner) {
-    const row = getFile(this.sql, fileId);
-    if (!row || row.owner !== owner)
-      throw new SyncError("forbidden");
-    for (const { person_id } of this.sql.all("SELECT person_id FROM access WHERE file_id = ? AND person_id LIKE ?", fileId, AGENT_EDITOR + "%"))
-      this.files.rescope(person_id.slice(AGENT_EDITOR.length));
-    this.agentPrivacy.telling([fileId, ...this.agentPrivacy.picturesOf(row, owner)], null, () => this.withoutAgentsWaiting(() => {
-      this.sql.run("DELETE FROM access WHERE file_id = ? AND person_id LIKE ?", fileId, AGENT_EDITOR + "%");
-      this.sql.run("UPDATE access SET held = 0 WHERE file_id = ?", fileId);
-      this.lanes.shared(row);
-      this.keptClosed.set(fileId, null);
-      this.sql.run("UPDATE files SET wait_device = NULL, wait_mark = NULL WHERE file_id = ?", fileId);
-      this.recompute(fileId, owner);
-    }));
-  }
-  tick() {
-    const due = this.sql.all("SELECT * FROM access WHERE loosen_at IS NOT NULL AND loosen_at <= ?", this.now());
-    let opened = 0;
-    for (const a of due) {
-      this.sql.tx(() => {
-        if (a.person_id.startsWith(AGENT_EDITOR))
-          return this.agentPrivacy.waited(a.file_id, a.person_id);
-        const row = getFile(this.sql, a.file_id);
-        if (!row || row.deleted) {
-          this.change(a.file_id, a.person_id, a.level, null, null, 0);
-          return;
-        }
-        const fresh = this.target(a.person_id, row, a.level);
-        const target = a.pending && LEVEL_ORDER[a.pending] < LEVEL_ORDER[fresh] ? a.pending : fresh;
-        const after = target === "hidden" ? this.afterNotes(a.person_id, row) : "hidden";
-        this.change(a.file_id, a.person_id, target, after === "hidden" ? null : after, null, 0);
-        if (target === "hidden" && a.level !== "hidden") {
-          this.files.log(a.file_id, "hidden", row.path, null, a.person_id);
-          this.files.touchClashes(a.file_id, [row.path_key], a.person_id);
-        }
-        if (a.level === "hidden" && target !== "hidden") {
-          this.files.log(a.file_id, row.kind === "note" ? "note" : "put", row.path, null, a.person_id);
-          this.files.touchClashes(a.file_id, [row.path_key], a.person_id);
-          opened++;
-        }
-        if (row.kind === "note")
-          for (const pic of this.embeddedBy(row))
-            this.recompute(pic, null);
-      });
-    }
-    return opened;
-  }
-  marked(device, mark) {
-    const now = this.now();
-    for (const row of this.sql.all("SELECT file_id, hold_ms FROM files WHERE wait_device = ? AND wait_mark <= ?", device, mark)) {
-      this.sql.run("UPDATE files SET wait_device = NULL, wait_mark = NULL, created = ? WHERE file_id = ?", now, row.file_id);
-      this.sql.run("UPDATE access SET loosen_at = ? WHERE file_id = ? AND pending IS NOT NULL AND loosen_at IS NULL", now + this.holdOf(row), row.file_id);
-    }
-  }
-  closed(fileId, person) {
-    const row = getFile(this.sql, fileId);
-    if (!row || row.deleted || row.owner !== person || row.wait_device || !this.newFileHeld(row))
-      return false;
-    const waiting = this.sql.all("SELECT COUNT(*) AS n FROM access WHERE file_id = ? AND pending IS NOT NULL", fileId)[0].n;
-    if (!waiting)
-      return false;
-    const now = this.now();
-    this.sql.run("UPDATE files SET created = ? WHERE file_id = ?", now - this.holdOf(row), fileId);
-    this.sql.run("UPDATE access SET loosen_at = ? WHERE file_id = ? AND pending IS NOT NULL", now, fileId);
-    return true;
-  }
-  typed(row, person) {
-    if (row.owner !== person || row.scope !== "vault" || row.wait_device || !this.newFileHeld(row))
-      return;
-    const now = this.now();
-    const ends = now + this.holdOf(row);
-    this.sql.run("UPDATE files SET created = ? WHERE file_id = ?", now, row.file_id);
-    this.sql.run("UPDATE access SET loosen_at = ? WHERE file_id = ? AND pending IS NOT NULL AND loosen_at IS NOT NULL AND loosen_at < ?", ends, row.file_id, ends);
-  }
-  holdOf(row) {
-    return row.hold_ms ?? LIMITS.holdMs;
-  }
-  heldFiles(owner) {
-    const rows = this.sql.all(`SELECT f.*, COALESCE(d.name, m.name) AS device_name
-			 FROM files f LEFT JOIN devices d ON d.device_id = f.wait_device
-			 LEFT JOIN agent_machines m ON m.device_id = f.wait_device
-			 WHERE f.owner = ? AND f.deleted = 0 AND f.scope = 'vault'
-			   AND (f.wait_device IS NOT NULL OR EXISTS (SELECT 1 FROM access a WHERE a.file_id = f.file_id AND a.held = 1)
-			     OR EXISTS (SELECT 1 FROM kept_closed k WHERE k.file_id = f.file_id AND ((k.says IS NOT NULL AND k.until IS NULL) OR k.level IS NOT NULL)))
-			 ORDER BY f.path`, owner);
-    return rows.map((r) => ({
-      fileId: r.file_id,
-      path: r.path,
-      reason: r.wait_device ? "waiting" : "held",
-      device: r.wait_device ? r.device_name ?? "a removed device" : null,
-      embedded: this.isNote(r) || this.embedders(r).length > 0
-    }));
-  }
-  newFileHeld(row) {
-    return row.created + this.holdOf(row) > this.now() || !!row.wait_device;
-  }
-  heldBack(fileId) {
-    if (this.keptClosed.of(fileId)?.level)
-      return true;
-    return this.sql.all("SELECT COUNT(*) AS n FROM access WHERE file_id = ? AND held = 1", fileId)[0].n > 0;
-  }
-  waiting(fileId) {
-    return !!this.sql.all("SELECT wait_device AS w FROM files WHERE file_id = ?", fileId)[0]?.w;
-  }
-  nextDue() {
-    return this.sql.all("SELECT MIN(loosen_at) AS t FROM access WHERE loosen_at IS NOT NULL")[0]?.t ?? null;
-  }
-  setEmbeds(noteId, embeds, editor) {
-    const note = getFile(this.sql, noteId);
-    this.agentPrivacy.telling(note ? this.agentPrivacy.picturesOf(note, editor, embeds) : [], editor, () => this.storeEmbeds(noteId, embeds, editor));
-  }
-  storeEmbeds(noteId, embeds, editor) {
-    const before = this.embeddedByIds(noteId);
-    const targets = [...new Set(embeds.map(normaliseTarget))];
-    this.agentPrivacy.embedsChanged(noteId, targets);
-    this.sql.run("DELETE FROM embeds WHERE note_id = ?", noteId);
-    for (const target of targets)
-      this.sql.run("INSERT INTO embeds (note_id, target) VALUES (?, ?)", noteId, target);
-    const after = this.embeddedByIds(noteId);
-    for (const id of new Set([...before, ...after]))
-      this.shown(id);
-    for (const id of new Set([...before, ...after]))
-      this.recompute(id, editor, false, undefined, false, noteId);
-  }
-  shown(fileId) {
-    this.sql.run("UPDATE files SET embedded_ever = 1 WHERE file_id = ? AND embedded_ever = 0", fileId);
-  }
-  renaming(row) {
-    if (!row.embedded_ever && !this.isNote(row) && this.embedders(row).length)
-      this.shown(row.file_id);
-  }
-  target(person, row, previous) {
-    const reader = this.people.readerFor(person);
-    return this.levelBy(person, row, previous, (n) => reader ? this.level(reader, n) : "hidden");
-  }
-  rulesFor(row) {
-    const from = handedFrom(row);
-    const rules = this.rules(row.owner).filter((r) => !r.from || from.includes(r.from));
-    for (const s of this.settingsCovering(row)) {
-      rules.push({ id: `${SETTING_RULE}${s.kind}:${s.target}`, owner: row.owner, filter: "true", who: "everyone", level: s.level, ast: TRUE_AST });
-    }
-    return rules;
-  }
-  isNote(row) {
-    return row.kind === "note" || classifyPath(row.path, { configDir: this.configDir }) === "note";
-  }
-  levelBy(person, row, previous, noteLevel) {
-    if (row.scope === "vault" && row.owner !== person && this.settingsCovering(row).length)
-      return "hidden";
-    const file = { path: row.path, owner: row.owner, scope: row.scope, facts: factsOf2(row) };
-    const rules = this.rulesFor(row);
-    if (this.isNote(row))
-      return accessFor(person, file, rules, previous);
-    const embedders = this.embedders(row);
-    if (!embedders.length)
-      return attachmentAccess(person, file, rules, row.embedded_ever ? [] : null, previous);
-    return attachmentAccess(person, file, rules, embedders.map(noteLevel), previous);
-  }
-  previewNewcomer() {
-    const levels = this.newcomerLevels();
-    const counts = { files: levels.length, edit: 0, read: 0, hidden: 0 };
-    for (const { level } of levels)
-      counts[level]++;
-    return counts;
-  }
-  newcomerLevels() {
-    const rows = this.sql.all("SELECT * FROM files WHERE deleted = 0 AND scope = 'vault'");
-    const notes = new Map;
-    const held = (row) => this.heldBack(row.file_id);
-    for (const row of rows)
-      if (this.isNote(row))
-        notes.set(row.file_id, held(row) ? "hidden" : this.levelBy(NEWCOMER, row, null, () => "hidden"));
-    return rows.map((row) => ({
-      row,
-      level: notes.get(row.file_id) ?? (held(row) ? "hidden" : this.levelBy(NEWCOMER, row, null, (n) => notes.get(n.file_id) ?? "hidden"))
-    }));
-  }
-  newcomerLevel(row) {
-    return this.heldBack(row.file_id) ? "hidden" : this.newcomerSays(row);
-  }
-  newcomerSays(row) {
-    return this.levelBy(NEWCOMER, row, null, (note) => this.heldBack(note.file_id) ? "hidden" : this.levelBy(NEWCOMER, note, null, () => "hidden"));
-  }
-  embedders(row) {
-    return this.sql.all(`SELECT f.*, e.target FROM embeds e JOIN files f ON f.file_id = e.note_id WHERE f.deleted = 0 AND f.owner = ?
-				 AND (e.target = ? OR e.target = ?)`, row.owner, row.path.toLowerCase(), baseName2(row.path).toLowerCase()).filter((n) => this.resolve(n.target, row.owner).includes(row.file_id));
-  }
-  embeddedBy(note) {
-    return this.embeddedByIds(note.file_id);
-  }
-  embeddedByIds(noteId) {
-    const note = getFile(this.sql, noteId);
-    if (!note)
-      return [];
-    const targets = this.sql.all("SELECT target FROM embeds WHERE note_id = ?", noteId).map((r) => r.target);
-    return [...new Set(targets.flatMap((target) => this.resolve(target, note.owner)))];
-  }
-  resolve(target, owner) {
-    const escaped = target.replace(/[%_\\]/g, (c) => "\\" + c);
-    const exact = this.sql.all("SELECT file_id FROM files WHERE deleted = 0 AND kind = 'blob' AND owner = ? AND path_key LIKE ? ESCAPE '\\' AND path_key NOT LIKE '%.md'", owner, "%\x00" + escaped);
-    if (exact.length || target.includes("/"))
-      return exact.map((r) => r.file_id);
-    const named = this.sql.all("SELECT file_id, owner, kind FROM files WHERE deleted = 0 AND (path_key LIKE ? ESCAPE '\\' OR path_key LIKE ? ESCAPE '\\')", "%\x00" + escaped, "%/" + escaped);
-    return named.length === 1 && named[0].owner === owner && named[0].kind !== "note" ? [named[0].file_id] : [];
-  }
-  row(fileId, person) {
-    return this.sql.all("SELECT * FROM access WHERE file_id = ? AND person_id = ?", fileId, person)[0] ?? null;
-  }
-  agentsWait = true;
-  withoutAgentsWaiting(change) {
-    this.agentsWait = false;
-    try {
-      change();
-    } finally {
-      this.agentsWait = true;
-    }
-  }
-  change(fileId, person, level, pending, loosenAt, held) {
-    const had = this.row(fileId, person);
-    const [was, is] = [!had || isShut(had), isShut({ level, pending })];
-    if (was !== is)
-      this.agentPrivacy.turning(fileId);
-    this.write(fileId, person, level, pending, loosenAt, held);
-    if (is || loosenAt === null || !this.agentsWait)
-      return;
-    if (!was)
-      this.agentPrivacy.waitLonger(fileId, loosenAt);
-    this.agentPrivacy.waitAlong(fileId, loosenAt);
-  }
-  write(fileId, person, level, pending, loosenAt, held) {
-    if (pending !== null && loosenAt !== null && this.waiting(fileId))
-      loosenAt = null;
-    this.sql.run(`INSERT INTO access (file_id, person_id, level, pending, loosen_at, held) VALUES (?, ?, ?, ?, ?, ?)
-			 ON CONFLICT (file_id, person_id) DO UPDATE SET level = excluded.level, pending = excluded.pending,
-			 loosen_at = excluded.loosen_at, held = excluded.held`, fileId, person, level, pending, loosenAt, held);
-  }
-}
-var isShut = ({ level, pending }) => level === "hidden" && (pending ?? "hidden") === "hidden";
-var baseName2 = (path) => path.slice(path.lastIndexOf("/") + 1);
-function factsOf2(row) {
-  if (!row.facts)
-    return row.kind === "note" ? { error: "unread" } : EMPTY_FACTS;
-  try {
-    const parsed = JSON.parse(row.facts);
-    return parsed;
-  } catch {
-    return { error: "unreadable" };
-  }
-}
-function normaliseTarget(target) {
-  return target.split("#")[0].split("|")[0].trim().replace(/^\.?\//, "").toLowerCase();
-}
-
 // src/core/agent-privacy.ts
 class AgentPrivacy {
   sql;
@@ -24759,7 +25385,7 @@ class AgentPrivacy {
     const agent = this.agents.notEnded().find((reader) => reader.agent.agentId === agentId)?.agent;
     if (!agent || this.agents.closedToo)
       return false;
-    return this.sql.all("SELECT * FROM files f WHERE deleted = 0 AND scope = 'vault' AND EXISTS (SELECT 1 FROM access a WHERE a.file_id = f.file_id AND a.level = 'hidden')").some((row) => this.sharing.lanes.sees(row.path, agent) !== "hidden" && this.narrower(row, person, agentId) && !this.kept(row, person, agentId) && this.sharing.level({ person, admin }, row) !== "hidden");
+    return this.sql.all("SELECT * FROM files f WHERE deleted = 0 AND scope = 'vault' AND (EXISTS (SELECT 1 FROM access a WHERE a.file_id = f.file_id AND a.level = 'hidden') OR EXISTS (SELECT 1 FROM embed_access e WHERE e.file_id = f.file_id AND e.level = 'hidden'))").some((row) => this.sharing.lanes.sees(row.path, agent) !== "hidden" && this.narrower(row, person, agentId) && !this.kept(row, person, agentId) && this.sharing.level({ person, admin }, row) !== "hidden");
   }
   isOwnWork(row, agentId) {
     if (!this.agents.made(agentId, row.file_id))
@@ -24794,7 +25420,7 @@ class AgentPrivacy {
     const naming = this.notesNaming(row);
     if (!naming.length)
       return this.wasPrivate(row.file_id) ? "unread" : "open";
-    const open = naming.filter(({ note }) => !this.saysPrivate(note, agentId));
+    const open = naming.filter(({ note }) => !this.once("says", `${agentId} ${note.file_id}`, () => this.saysPrivate(note, agentId)));
     return open.length === naming.length || open.some(({ target }) => this.surelyMeans(target, row)) ? "open" : "private";
   }
   marked(row) {
@@ -24803,66 +25429,115 @@ class AgentPrivacy {
   isNote(row) {
     return row.kind === "note" || classifyPath(row.path, { configDir: this.configDir }) === "note";
   }
+  read = null;
+  reading(work) {
+    if (this.read)
+      return work();
+    this.read = { notes: new Map, whole: new Map, says: new Map };
+    try {
+      return this.sharing.embedAccess.reading(work);
+    } finally {
+      this.read = null;
+    }
+  }
+  once(what, key, ask) {
+    const known = this.read?.[what];
+    const had = known?.get(key);
+    if (had !== undefined)
+      return had;
+    const is = ask();
+    known?.set(key, is);
+    return is;
+  }
   byName = null;
   embedded() {
     if (!this.byName) {
       this.byName = new Map;
       for (const { note_id, target } of this.sql.all("SELECT note_id, target FROM embeds"))
-        addTo(this.byName, note_id, target);
+        addTo2(this.byName, note_id, target);
     }
     return this.byName;
   }
   namedAs(editor, ...paths) {
     const alone = (typeof editor !== "string" || !editor.startsWith(AGENT_EDITOR)) && !this.toTell().length && this.sql.all("SELECT 1 FROM people WHERE removed = 0 LIMIT 2").length < 2;
-    const names = alone ? [] : paths.map((path) => baseName3(plain2(path))).filter((name) => this.embedded().get(name)?.length);
+    const names = alone ? [] : paths.map((path) => baseName4(plain3(path))).filter((name) => this.embedded().get(name)?.length);
     if (!names.length)
       return [];
-    return this.sql.all("SELECT file_id, path FROM files WHERE deleted = 0 AND kind = 'blob' AND scope = 'vault'").filter((f) => names.includes(baseName3(plain2(f.path)))).map((f) => f.file_id);
+    return this.sql.all("SELECT file_id, path FROM files WHERE deleted = 0 AND kind = 'blob' AND scope = 'vault'").filter((f) => names.includes(baseName4(plain3(f.path)))).map((f) => f.file_id);
   }
   forgetEmbeds() {
     this.byName = null;
+    this.paths = null;
   }
   embedsChanged(noteId, now) {
+    this.sharing.embedAccess.embedding(noteId, now);
     if (!this.byName)
       return;
     for (const target of this.embedsIn(noteId)) {
-      const name = baseName3(plain2(target));
+      const name = baseName4(plain3(target));
       this.byName.set(name, (this.byName.get(name) ?? []).filter((e) => e.noteId !== noteId));
     }
     for (const target of now)
-      addTo(this.byName, noteId, target);
+      addTo2(this.byName, noteId, target);
   }
   notesNaming(row) {
-    const path = plain2(row.path);
-    return (this.embedded().get(baseName3(path)) ?? []).flatMap(({ noteId, target }) => {
+    const path = plain3(row.path);
+    return (this.embedded().get(baseName4(path)) ?? []).flatMap(({ noteId, target }) => {
       if (!target.split("/").includes("..") && !endsIn(path, target))
         return [];
       if (target !== path && this.isWholePath(target))
         return [];
-      const note = getFile(this.sql, noteId);
+      const note = this.once("notes", noteId, () => getFile(this.sql, noteId));
       return note && !note.deleted && note.owner === row.owner ? [{ note, target }] : [];
     });
   }
+  embeddedAs(name) {
+    return this.embedded().get(name) ?? [];
+  }
   isWholePath(target) {
-    return target.includes("/") && this.sql.all("SELECT 1 FROM files WHERE path_key = ? AND deleted = 0", pathKey(target, "vault", "")).length > 0;
+    return target.includes("/") && this.once("whole", target, () => this.sql.all("SELECT 1 FROM files WHERE path_key = ? AND deleted = 0", pathKey(target, "vault", "")).length > 0);
   }
   surelyMeans(target, row) {
-    const path = plain2(row.path);
+    const path = plain3(row.path);
     if (path === target)
       return true;
-    if (!endsIn(path, target))
-      return false;
-    return this.sql.all("SELECT path FROM files WHERE deleted = 0 AND scope = 'vault'").filter((f) => endsIn(plain2(f.path), target)).length === 1;
+    return endsIn(path, target) && this.isOnlyOne(target);
+  }
+  paths = null;
+  isOnlyOne(target) {
+    if (!this.paths) {
+      this.paths = { byName: new Map, onlyOne: new Map };
+      for (const { path } of this.sql.all("SELECT path FROM files WHERE deleted = 0 AND scope = 'vault'")) {
+        if (classifyPath(path, { configDir: this.configDir }) === "note")
+          continue;
+        const spelled = plain3(path);
+        const known = this.paths.byName.get(baseName4(spelled));
+        if (known)
+          known.push(spelled);
+        else
+          this.paths.byName.set(baseName4(spelled), [spelled]);
+      }
+    }
+    const { byName, onlyOne } = this.paths;
+    const is = onlyOne.get(target) ?? (byName.get(baseName4(target)) ?? []).filter((path) => endsIn(path, target)).length === 1;
+    onlyOne.set(target, is);
+    return is;
+  }
+  pathsChanged() {
+    this.paths = null;
   }
   picturesFor(owner, embeds) {
-    const names = new Set(embeds.map((embed) => baseName3(plain2(normaliseTarget(embed)))));
+    const names = new Set(embeds.map((embed) => baseName4(plain3(normaliseTarget(embed)))));
     if (!names.size)
       return [];
-    return this.sql.all("SELECT file_id, path FROM files WHERE deleted = 0 AND kind = 'blob' AND scope = 'vault' AND owner = ?", owner).filter((f) => names.has(baseName3(plain2(f.path)))).map((f) => f.file_id);
+    return this.sql.all("SELECT file_id, path FROM files WHERE deleted = 0 AND kind = 'blob' AND scope = 'vault' AND owner = ?", owner).filter((f) => names.has(baseName4(plain3(f.path)))).map((f) => f.file_id);
   }
   picturesOf(note, editor, next = []) {
     const all = next.length && (byOthers(note, editor) || this.toTell().length);
     return this.picturesFor(note.owner, [...this.embedsIn(note.file_id), ...all ? next : []]);
+  }
+  picturesIn(owner, noteIds) {
+    return this.picturesFor(owner, noteIds.flatMap((id) => this.embedsIn(id)));
   }
   touchedBy(note, facts, editor) {
     const after = { ...note, facts };
@@ -24883,8 +25558,21 @@ class AgentPrivacy {
     return this.sql.all("SELECT 1 FROM private_pictures WHERE file_id = ?", fileId).length > 0;
   }
   turned = new Map;
+  unasked = false;
+  withoutAsking(work) {
+    this.unasked = true;
+    try {
+      return work();
+    } finally {
+      this.unasked = false;
+    }
+  }
+  compareAll() {
+    this.lookAgain();
+    this.files.writeRescopes();
+  }
   turning(fileId) {
-    if (this.agents.closedToo || this.turned.has(fileId))
+    if (this.unasked || this.agents.closedToo || this.turned.has(fileId))
       return;
     const row = getFile(this.sql, fileId);
     this.turned.set(fileId, new Map(this.toTell().map((reader) => [reader.agent.agentId, this.seenBy(reader, row)])));
@@ -24892,7 +25580,8 @@ class AgentPrivacy {
   turningRules() {
     if (this.agents.closedToo || !this.toTell().length)
       return;
-    const kept = this.sql.all("SELECT DISTINCT a.file_id FROM access a JOIN files f ON f.file_id = a.file_id WHERE a.level = 'hidden' AND f.deleted = 0 AND f.scope = 'vault'");
+    const kept = this.sql.all(`SELECT f.file_id FROM files f WHERE f.deleted = 0 AND f.scope = 'vault'
+			   AND f.file_id IN (SELECT file_id FROM access WHERE level = 'hidden' UNION SELECT file_id FROM embed_access WHERE level = 'hidden')`);
     for (const { file_id } of kept)
       this.turning(file_id);
   }
@@ -25015,7 +25704,7 @@ class AgentPrivacy {
   }
   standing(row, by) {
     const says = this.itself(row, "");
-    return { says: says === "unread" && by !== "owner" && !this.isNote(row) ? "private" : says, level: this.sharing.newcomerSays(row) };
+    return { says: says === "unread" && by !== "owner" && !this.isNote(row) ? "private" : says, level: this.sharing.newcomerStands(row), itself: this.sharing.newcomerSays(row) };
   }
   moved(mover, row, to) {
     const mine = mover.agent?.agentId;
@@ -25110,8 +25799,8 @@ class AgentPrivacy {
       });
       this.telling([...due, ...pictures], null, () => {
         for (const id of due) {
-          const { level } = keptClosed.of(id);
-          keptClosed.set(id, level === null ? null : { level, says: null, was: null, until: null });
+          const { level, byNotes } = keptClosed.of(id);
+          keptClosed.set(id, level === null ? null : { level, byNotes, says: null, was: null, until: null });
         }
       });
     }
@@ -25134,21 +25823,21 @@ class AgentPrivacy {
   }
 }
 var TOLD_ONE_BY_ONE = 20;
-function addTo(byName, noteId, target) {
-  const spelled = plain2(target);
-  const list = byName.get(baseName3(spelled));
+function addTo2(byName, noteId, target) {
+  const spelled = plain3(target);
+  const list = byName.get(baseName4(spelled));
   if (list)
     list.push({ noteId, target: spelled });
   else
-    byName.set(baseName3(spelled), [{ noteId, target: spelled }]);
+    byName.set(baseName4(spelled), [{ noteId, target: spelled }]);
 }
 var byOthers = (row, editor) => editor !== null && editor !== row.owner;
 function saysOf(note) {
-  const facts = factsOf2(note);
+  const facts = factsOf(note);
   return "error" in facts ? "unread" : isPrivate(facts.properties) ? "private" : "open";
 }
-var baseName3 = (path) => path.slice(path.lastIndexOf("/") + 1);
-var plain2 = (path) => path.normalize("NFC").toLowerCase();
+var baseName4 = (path) => path.slice(path.lastIndexOf("/") + 1);
+var plain3 = (path) => path.normalize("NFC").toLowerCase();
 var endsIn = (path, end) => `/${path}`.endsWith(`/${end}`);
 
 // src/core/agent-chats.ts
@@ -26075,7 +26764,8 @@ class Lanes {
     return this.host.sql.all("SELECT MAX(at) AS at FROM log WHERE file_id = ? AND action = 'delete'", fileId)[0]?.at ?? 0;
   }
   openedToComing(base, copy) {
-    const [had, has] = [base, copy].map((row) => this.host.sharing.newcomerLevel(row));
+    const { sharing } = this.host;
+    const [had, has] = [sharing.newcomerGets(base), sharing.newcomerLevel(copy)];
     return LEVEL_ORDER[has] > LEVEL_ORDER[had] ? had : null;
   }
   lacksMark(reader, base, copy) {
@@ -27944,7 +28634,16 @@ var MIGRATIONS = [
 	CREATE INDEX IF NOT EXISTS files_log_due ON files (log_due) WHERE log_due IS NOT NULL;
 	CREATE INDEX IF NOT EXISTS files_wait_device ON files (wait_device) WHERE wait_device IS NOT NULL;
 	`,
-  undefined,
+  (sql) => {
+    runEach(sql, `
+			CREATE TABLE IF NOT EXISTS embed_access (
+				file_id TEXT NOT NULL, person_id TEXT NOT NULL, level TEXT NOT NULL, pending TEXT, loosen_at INTEGER,
+				held INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (file_id, person_id)
+			);
+			CREATE INDEX IF NOT EXISTS embed_access_loosen ON embed_access (loosen_at) WHERE loosen_at IS NOT NULL
+			`);
+    addColumn(sql, "kept_closed", "by_notes", "INTEGER NOT NULL DEFAULT 0");
+  },
   marksByChoice
 ];
 function marksByChoice(sql) {
@@ -28002,6 +28701,7 @@ class Meter {
   hour = -1;
   counts = { requests: 0, messages: 0, writes: 0 };
   flushedAt = 0;
+  asked = 0;
   constructor(sql, now) {
     this.sql = sql;
     this.now = now;
@@ -28021,7 +28721,11 @@ class Meter {
   }
   counted(sql) {
     return {
-      all: (q, ...p) => sql.all(q, ...p),
+      all: (q, ...p) => {
+        const rows = sql.all(q, ...p);
+        this.asked += 1 + rows.length;
+        return rows;
+      },
       run: (q, ...p) => {
         const rows = sql.run(q, ...p);
         this.write(typeof rows === "number" ? rows : 1);
@@ -28137,6 +28841,7 @@ class VaultCore {
           return counted.tx(fn);
         } catch (e) {
           this.agentPrivacy.forgetEmbeds();
+          this.sharing.embedAccess.forgetNames();
           this.sharing.lanes.changed();
           this.sharing.keptClosed.forget();
           throw e;
@@ -28217,6 +28922,10 @@ class VaultCore {
   }
   tick() {
     if (this.sharing.tick() > 0) {
+      this.enforceOpen();
+      this.announceHead();
+    }
+    if (this.sharing.embedAccess.step(this.meter)) {
       this.enforceOpen();
       this.announceHead();
     }
@@ -28569,10 +29278,12 @@ class VaultCore {
 			 OR EXISTS (SELECT 1 FROM access a WHERE a.file_id = f.file_id AND a.person_id = ? AND a.level != 'hidden'))
 			 ORDER BY f.path`, reader.person, reader.person);
     const access = new Map;
-    for (const a of this.sql.all(`SELECT a.* FROM access a JOIN files f ON f.file_id = a.file_id JOIN people pe ON pe.person_id = a.person_id
+    for (const a of this.sql.all(`SELECT a.*, e.level AS most, e.pending AS most_pending, e.loosen_at AS most_at, e.held AS most_held
+			 FROM access a JOIN files f ON f.file_id = a.file_id JOIN people pe ON pe.person_id = a.person_id
+			 LEFT JOIN embed_access e ON e.file_id = a.file_id AND e.person_id = a.person_id
 			 WHERE f.owner = ? AND f.deleted = 0 AND pe.removed = 0`, reader.person)) {
       const list = access.get(a.file_id) ?? [];
-      list.push({ person: a.person_id, level: a.level, pending: a.pending, loosenAt: a.loosen_at, held: !!a.held });
+      list.push(a.most === null ? { person: a.person_id, level: a.level, pending: a.pending, loosenAt: a.loosen_at, held: !!a.held } : atMost(a, { level: a.most, pending: a.most_pending, loosen_at: a.most_at }, !!a.most_held && this.sharing.embedAccess.offers(getFile(this.sql, a.file_id), a.person_id)));
       access.set(a.file_id, list);
     }
     const entries = [];
@@ -29275,29 +29986,36 @@ class VaultCore {
       this.exactNoMore(this.people.remove(reader, personId));
       this.subs.dropDevices({ person: personId });
       const rows = this.sql.all("SELECT * FROM files WHERE owner = ? AND deleted = 0", personId);
-      for (const row of rows) {
-        if (row.scope === "person") {
-          this.sql.run("UPDATE files SET deleted = 1, version = version + 1 WHERE file_id = ?", row.file_id);
-          this.sql.run("UPDATE blob_versions SET replaced = ? WHERE file_id = ? AND replaced IS NULL", this.now(), row.file_id);
-          this.files.log(row.file_id, "delete", row.path, null, personId);
-        } else {
-          const chain = JSON.stringify([...handedFrom(row), personId]);
-          this.sql.run("UPDATE files SET owner = ?, handed_from = ?, version = version + 1, history_from = ? WHERE file_id = ?", reader.person, chain, this.now(), row.file_id);
-          this.history.dropFile(row.file_id);
-          this.sql.run("DELETE FROM access WHERE file_id = ? AND person_id = ?", row.file_id, reader.person);
-          this.files.log(row.file_id, row.kind === "note" ? "note" : "put", row.path, null, reader.person);
-        }
-      }
-      this.sql.run("DELETE FROM access WHERE person_id = ?", personId);
-      this.sharing.handOverRules(personId, reader.person);
-      for (const row of rows)
-        if (row.scope !== "person")
-          this.sharing.recompute(row.file_id, null);
+      const embedded = this.agentPrivacy.picturesIn(reader.person, rows.map((row) => row.file_id));
+      this.agentPrivacy.telling(embedded, personId, () => this.takeOver(reader, personId, rows));
       this.agentPrivacy.lookAgain();
     });
     this.enforceOpen();
     this.kick((c) => c.principal.person === personId);
     this.announceHead();
+  }
+  takeOver(reader, personId, rows) {
+    for (const row of rows) {
+      if (row.scope === "person") {
+        this.sql.run("UPDATE files SET deleted = 1, version = version + 1 WHERE file_id = ?", row.file_id);
+        this.sql.run("UPDATE blob_versions SET replaced = ? WHERE file_id = ? AND replaced IS NULL", this.now(), row.file_id);
+        this.files.log(row.file_id, "delete", row.path, null, personId);
+      } else {
+        const chain = JSON.stringify([...handedFrom(row), personId]);
+        this.sql.run("UPDATE files SET owner = ?, handed_from = ?, version = version + 1, history_from = ? WHERE file_id = ?", reader.person, chain, this.now(), row.file_id);
+        this.history.dropFile(row.file_id);
+        this.sql.run("DELETE FROM access WHERE file_id = ? AND person_id = ?", row.file_id, reader.person);
+        this.sharing.embedAccess.forget(reader.person, row.file_id);
+        this.files.log(row.file_id, row.kind === "note" ? "note" : "put", row.path, null, reader.person);
+      }
+    }
+    this.sql.run("DELETE FROM access WHERE person_id = ?", personId);
+    this.sharing.embedAccess.forget(personId);
+    this.sharing.embedAccess.forgetNames();
+    this.sharing.handOverRules(personId, reader.person);
+    const shared = rows.filter((row) => row.scope !== "person");
+    this.sharing.handOver(personId, shared.map((row) => row.file_id));
+    this.sharing.embedAccess.tookOver(reader.person, shared.filter((row) => row.kind !== "note").map((row) => row.path), personId);
   }
   missing(p, hashes) {
     return this.files.missing(this.people.authorize(p), hashes);
@@ -30992,13 +31710,13 @@ desktop.ini
 \`,{mode:384})}).catch(()=>{return})}}async function zp(e,t){return(await PD(Z0(e,Q0),"utf8").catch(()=>"")).split(\`
 \`).filter(Boolean).slice(-t)}async function wu(e,t){let n=Ie(e.id),s={...process.env,...la(process.env,gn())==="restart"?{NODE_USE_ENV_PROXY:"1",[uu]:"1"}:{}};delete s[_t];let i=await qk({exe:process.execPath,args:[...process.execArgv,t,yu,e.id],cwd:n,env:s}),r=Date.now()+ex,o=null;while(Date.now()<r){o=i.ended();let l=await es(n);if(l?.kind==="background"&&await FD(l))return l;if(o!==null&&l?.kind!=="background")break;await Vp(100)}let a=(await zp(n,3)).map((l)=>l.slice(l.indexOf(" ")+1));throw new I(C.failed,"no-background",\`The background process didn't start: \${o??"it took too long"}.\${a.length?\` It last said: \${a.join(" / ")}\`:""}\`,"Every command works without it too: \`oxidian flush\` sends what changed. \`oxidian watch\` tries again.")}async function FD(e){try{return await Xi(e,"ready",null,1e4),!0}catch{return!1}}async function tx(e,t){let n=Ie(e.id),s=_D(n,e.secret),i=await dn.take(n,"background",t);for(let c=Date.now()+ex;!(i instanceof dn)&&i.kind==="command"&&Date.now()<c;await Vp(200))i=await dn.take(n,"background",t);if(!(i instanceof dn))return;let r,o=new Promise((c)=>r=c),a=!1,l=(c)=>{if(!a)s(\`stopping: \${c}\`);a=!0,r()};i.onLost=()=>l("another process has the folder now");for(let c of["SIGTERM","SIGINT","SIGHUP"])process.on(c,()=>l(c));new ha((c)=>{s(\`unexpected: \${c instanceof Error?c.stack??c.message:String(c)}\`),l("an unexpected error")});try{s(\`started, version \${t}, on \${gn().bun?"Bun":\`Node \${gn().node}\`}\`);let c=await zs.open(e,{version:t,log:s},!0);c.onSignedOut=(f)=>l(f==="agent-ended"?"the access ended":"its key no longer works"),c.onBroken=()=>l("what it remembers can't be written");let u=new nx(c,s,l);await c.lookAround(),await c.begin(),await c.leaveOutChats(),i.serve(async(f,h)=>{if(f==="ready")return null;if(f==="stop")return u.close(()=>l("asked to"));return u.run(f,h)}),u.start(),await o,await u.close(()=>{}),await c.end()}catch(c){throw s(\`failed: \${st(c).message}\`),c}finally{await i.release()}}class nx{machine;log;end;timers=new Set;closed=!1;busy=0;moved=!1;anew=null;constructor(e,t,n){this.machine=e;this.log=t;this.end=n;e.onMoved=()=>this.moved=!0}async run(e,t){if(this.closed)throw new I(C.failed,"stopping","The background process is stopping.","Run the command again.");await this.anew,this.busy++;try{return await this.machine.nameChats(),await this.machine.run(e,t)}finally{this.busy--}}every(e,t,n){if(this.closed)return;let s=setTimeout(async()=>{this.timers.delete(s);let i=Wp;try{i=await n()}catch(r){if(r instanceof Qn)return this.end(r.message);this.log(\`\${t}: \${r instanceof Error?r.message:String(r)}\`),i=3e4}this.every(i,t,n)},e);this.timers.add(s)}start(){this.every(1e3,"looking at the folder",async()=>(await this.startAnew(),await this.machine.nameChats(),r0(await this.machine.lookAround()))),this.every(Wp,"a pass",async()=>(await this.machine.engine.syncNow(),await this.machine.leaveOutChats(),Wp)),this.every(v.claimRenewMs,"renewing claims",async()=>(await this.machine.renewClaims(),v.claimRenewMs))}async startAnew(){if(!this.moved||this.busy)return;this.moved=!1,this.log("the server knows this machine by a new id; starting anew over the same files"),this.anew=this.machine.startAnew().finally(()=>this.anew=null),await this.anew}async close(e){this.closed=!0;for(let t of this.timers)clearTimeout(t);while(this.busy)await Vp(20);return await this.anew,setTimeout(e,50),null}}import{existsSync as ND}from"node:fs";import{delimiter as DD,isAbsolute as $D,join as BD,relative as UD}from"node:path";function Hp(){try{return process.cwd()}catch(e){if(e.code!=="ENOENT")throw e;return null}}var sx=()=>({runtime:"bun"in process.versions?"bun":"node",execPath:process.execPath,script:process.argv[1],cwd:Hp(),path:process.env.PATH??process.env.Path??"",platform:process.platform,there:ND});function ix(e,t){let n=t==="win32"?e.replaceAll("\\\\","/"):e;return/^[\\w@%+=:,./-]+$/.test(n)?n:\`"\${n}"\`}function Gp({script:e,cwd:t,platform:n}=sx()){let s=t===null?"":UD(t,e);return ix(s&&!s.startsWith("..")&&!$D(s)?s:e,n)}function vu(e=sx()){let t=e.platform==="win32"?[\`\${e.runtime}.exe\`,\`\${e.runtime}.cmd\`]:[e.runtime];return\`\${e.path.split(DD).some((s)=>s&&t.some((i)=>e.there(BD(s,i))))?e.runtime:ix(e.execPath,e.platform)} \${Gp(e)}\`}var Kp=(e,t)=>e.replace(/(\`|Usage: )oxidian (?=[a-z<])/g,(n,s)=>\`\${s}\${t} \`);function Jp(e,t){let n=(i)=>typeof i==="string"?Kp(i,t):Array.isArray(i)?i.map(n):i,s=(i)=>typeof i==="object"&&i!==null&&"why"in i?{...i,why:n(i.why)}:i;return Object.fromEntries(Object.entries(e).map(([i,r])=>{if(["message","hint","text","lines"].includes(i))return[i,n(r)];return[i,Array.isArray(r)?r.map(s):r]}))}import{realpath as r$}from"node:fs/promises";import{text as o$}from"node:stream/consumers";import{mkdir as jD,readdir as qD,realpath as Yp}from"node:fs/promises";import{homedir as WD,hostname as VD}from"node:os";import{dirname as zD,resolve as HD}from"node:path";var GD="The link looks like https://<server>/agent/<vault>, with the key after # when it holds one. Copy it whole from what you were given, in double quotes.",Xp=(e)=>e.replace(/^\\uFEFF/,"").trim().replace(/^(["'])([^]*)\\1$/,"$2").trim(),KD=(e)=>Ru(e)??Ks(e)?.key??null;function rx(e,t,n){let[s,i]=e,r=Ks(Xp(t??n[_t]??""));return i===void 0&&s!==void 0&&r&&!s.includes("://")?{folder:s}:{link:s,folder:i}}function Zp(e,t,n){let s=Xp(t??n[_t]??""),i=Ks(e===void 0?s:Xp(e));if(!i)throw H(e===void 0?"Joining needs the link you were given.":"That isn't a link to a vault for agents.",GD);let r=i.key??KD(s);if(r)return{...i,key:r};if(s)throw H(t===null?\`What \${_t} holds isn't a key to a vault.\`:"What standard input held isn't a key to a vault.","A key starts with oxw1. and is one line without spaces. Ask the person you work for for a new one if part of it is missing.");throw H("The link holds no key.",\`Give the key in the environment variable \${_t}, or through standard input with --stdin; never as an argument of its own.\`)}var JD=(e)=>(e??VD()).replace(/[\\u0000-\\u001f]/g," ").trim().slice(0,v.nameMax)||"machine";async function YD(e){let t=HD(e),n;try{await jD(t,{recursive:!0}),n=await Yp(t)}catch(i){let r=st(i);throw new I(r.exit,"no-folder",\`\${t} can't be made: \${r.message}\`,"Name another folder: \`oxidian join <link> <folder>\`.")}let s=await Yp(Jo()).catch(()=>Jo());if(Gt(s,n)||Gt(n,s)||n===zD(n)||n===await Yp(WD()).catch(()=>""))throw H(\`\${n} can't be the synced folder: everything in it would go to the vault.\`,"Name a folder of its own: \`oxidian join <link> vault\`.");return n}var XD=async(e)=>(await qD(e)).some((t)=>t!==nt);async function Qp(e,t){let{target:n,version:s}=e,i=await YD(e.folder),r=await Zi(),o=await qc(i)??r.find((T)=>T.folder===i)??null,a=o&&o.server===n.server&&o.vault===n.vault&&o.agentId===n.key.agentId;if(o&&!a)throw new I(C.usage,"joined-elsewhere",\`\${i} is joined through another access ("\${o.self.name}" on \${o.server}).\`,\`Run \\\`oxidian leave --folder "\${i}"\\\` first, or name another folder.\`);for(let T of r)if(T.folder!==i&&(Gt(i,T.folder)||Gt(T.folder,i)))throw H(\`\${i} and the joined folder \${T.folder} are inside one another.\`,"Name a folder of its own.");if(await bp(i)&&!o&&!e.useExisting)throw H(\`\${i} has an .oxidian folder this machine knows nothing of: it was joined from another machine, or came with files from somewhere else.\`,"Name an empty or new folder. If this one is meant, add --use-existing: everything in it then goes to the vault.");if(!o&&!e.useExisting&&await XD(i))throw H(\`\${i} has files in it already, and everything in a joined folder goes to the vault.\`,"Name an empty or new folder, or add --use-existing if they should.");let c=new ca,u=o?.machine&&!e.name?o.machine:JD(e.name);if(o)await oa(o.id,e.chat);let f=o?await aa(o.id):{chats:e.chat?[e.chat]:[],unnamed:!e.chat},h;try{h=await Ao(c.fetch,n,{name:u,build:s,machine:o?.device.deviceId,hidden:!0,...f})}catch(T){throw ZD(T,n,c)}let{session:d,device:p}=h;if(o)await t(o);let g=o&&(await Ds(o.id)??o),m=g&&g.device.deviceId!==p.deviceId,y={v:1,id:g?.id??Qk(),folder:i,server:n.server,vault:n.vault,agentId:n.key.agentId,secret:n.key.secret,machine:u,device:{personId:p.personId,deviceId:p.deviceId},adopt:m?g.adopt??g.device.deviceId:g?.adopt,self:d.agent,fileMax:e.fileMax??g?.fileMax,watch:g?.watch??!1};await $s(y);let w=await Xk(y);if(!w)return{state:y,again:!!o};return await Vc(y),w.server===y.server&&w.vault===y.vault&&w.agentId===y.agentId&&w.secret===y.secret?{state:w,again:!0}:Qp(e,t)}function ZD(e,t,n){if(!(e instanceof P))return st(e,t.server);switch(e.code){case"network":{let s=Vo(t.server,n.down??void 0);return new I(s.exit,s.code,s.message,\`\${hu()??"This machine must be allowed to connect to that address: if its network is restricted, ask for it to be added."} Then run the same command again.\`)}case"not-found":return new I(C.failed,"no-workspaces",\`\${t.server} has no vault "\${t.vault}" for agents.\`,"Check the link, or ask the person you work for to update their Oxidian server.");case"unauthorized":return new I(C.signedOut,"unauthorized","The server doesn't take this key: it was replaced, or part of it is missing.","Copy the link whole, in double quotes. If it's right, ask the person you work for for a new key.");case"agent-ended":return new I(C.signedOut,"agent-ended",cp,"Ask the person who gave it for a new one.");default:return st(e,t.server)}}import{createInterface as QD}from"node:readline";var e$=-32603,ox="mcp-session-id",fa=(e)=>typeof e==="object"&&e!==null&&!Array.isArray(e)?e:{},eg=(e)=>/^[\\x21-\\x7e]([\\x20-\\x7e]*[\\x21-\\x7e])?$/.test(e)&&!e.startsWith("=?")?e:\`=?base64?\${ce(xt.encode(e))}?=\`;function t$(e,t){let n=fa(e.params),s=fa(n._meta)["io.modelcontextprotocol/protocolVersion"],i=typeof s==="string"?s:t;return{"content-type":"application/json",accept:"application/json, text/event-stream",...i?{"mcp-protocol-version":eg(i)}:{},...typeof e.method==="string"?{"mcp-method":eg(e.method)}:{},...typeof n.name==="string"?{"mcp-name":eg(n.name)}:{}}}async function ax(e,t,n,s){let i=Ni(e.server,e.vault,"mcp"),r=\`Bearer \${Aa(e.key)}\`,o=null,a=null;n.on("error",(f)=>{if(f.code!=="EPIPE")throw f});let l=(f)=>n.write(\`\${JSON.stringify(f)}
 \`),c=async(f)=>{let h={};try{h=fa(JSON.parse(f))}catch{}let d=(m)=>"id"in h?l({jsonrpc:"2.0",id:h.id,error:{code:e$,message:m}}):void 0,p;try{p=await s(i,{method:"POST",headers:{...t$(h,o),...e.chat?{[Mg]:e.chat}:{},...a?{[ox]:a}:{},authorization:r},body:f})}catch{return void d(\`The server \${e.server} couldn't be reached. Try again in a moment.\`)}if(p.status===202)return;let g=fa(await p.json().catch(()=>null));if(g.jsonrpc!=="2.0")return void d(typeof g.message==="string"?g.message:p.status===404?"This server has no tools for agents: it must be updated, or the vault's name is wrong.":\`The server answered \${p.status}. Try again in a moment.\`);if(h.method==="initialize"){let m=fa(g.result).protocolVersion;if(typeof m==="string")o=m;a=p.headers.get(ox)}l(g)},u=new Set;for await(let f of QD({input:t,crlfDelay:1/0})){if(!f.trim())continue;let h=c(f).finally(()=>u.delete(h));if(u.add(h),o===null)await h}await Promise.all(u)}var lx=50;function Pe(e,t){if(!t.length)return[];let n=t.length-lx;return["",\`\${e}:\`,...t.slice(0,lx).map((s)=>\`  \${s}\`),...n>0?[\`  … and \${n} more (--json lists all)\`]:[]]}var is=(e)=>e.map(({path:t,why:n})=>\`\${t}: \${n}\`),cx=(e)=>\`\${e.path===""?"the whole vault":e.path} (\${e.level==="edit"?"read and write":"read only"})\`,ux=(e)=>\`Everything here is on the server\${e.length?", except what is left out (below)":""}\`,hx=(e)=>e?\`, until \${e.slice(0,10)}\`:"";function fx(e){if(e<1024)return\`\${e} B\`;let t=["KB","MB","GB","TB"],n=e/1024,s=0;while(n>=1024&&s<t.length-1)n/=1024,s++;return\`\${n<10?n.toFixed(1):Math.round(n)} \${t[s]}\`}var ng=(e)=>e.ok?[]:["",e.message,...e.hint?[e.hint]:[]],dx=({hidden:e,hiddenExact:t})=>e?.length?[\`Hidden folders in those that you may use too, with everything in them: \${e.join(", ")}.\${t?" Files there are kept exactly as you write them, never merged.":""}\`]:[];function px(e){return[\`\${e.again?"Joined again":"Joined"}: "\${e.workspace}", working for \${e.person}\${hx(e.expires)}.\`,\`The vault's folders appear in \${e.folder}.\`,...Pe("You may use",e.folders.map(cx)),...dx(e),"",e.again?"What this folder keeps is kept in step from here on.":"Nothing is downloaded yet. \`oxidian ls\` lists what is there, \`oxidian add <folder>\` downloads it and keeps it in step.",e.watching?"Changes go up by themselves in the background. Run \`oxidian flush\` before you say you're done.":"Nothing runs in the background: \`oxidian flush\` sends what you changed.",...e.chat===null?[\`\${e.person} can see what each chat made, but nothing here says which one you are: add \\\`--chat <id>\\\` to every command, always the same one.\`]:[]]}function gx(e){if(!e.entries.length)return[e.path?\`Nothing is in \${e.path}.\`:"Nothing is there."];return e.entries.flatMap((t)=>{let n=[t.kind==="folder"?me(t.files??0,"file"):t.kind==="note"?"note":fx(t.size??0),...t.level==="read"?["read only"]:[],...t.here?["here"]:[]],s=\`\${t.path}\${t.kind==="folder"?"/":""}  (\${n.join(", ")})\`;return t.properties&&Object.keys(t.properties).length?[s,\`  \${JSON.stringify(t.properties)}\`]:[s]})}function mx(e){let t=e.paths.map((n)=>n||"the whole vault").join(", ");return[...e.downloaded.length?[\`Downloaded \${me(e.downloaded.length,"file")}; \${t} is kept in step from now on.\`]:[],...e.removed.length?[\`Removed \${me(e.removed.length,"file")} from this machine; they are still in the vault.\`]:[],...!e.downloaded.length&&!e.removed.length?[\`\${t}: nothing to do here.\`]:[],...Pe("Still here",is(e.left)),...Pe("In the vault, but not here",is(e.missing)),...ng(e)]}function yx(e){return[...e.ok?[\`\${ux(e.leftOut)}\${e.sent?\` (\${me(e.sent,"file")} sent just now)\`:""}.\`]:[],...Pe("Can't go to the vault as it is",is(e.refused)),...Pe("Not sent yet",is(e.waiting)),...Pe("Left out, and so only on this machine",is(e.leftOut)),...wx(e.moves),...Pe("Named with --allow-delete, but not missing here, so nothing was done",e.notMissing??[]),...vx(e.conflicts),...ng(e)]}var wx=(e)=>Pe("Moved here, not in the vault",e.map((t)=>\`\${t.from} to \${t.to}: \${me(t.others,"file")} in it \${t.others===1?"isn't":"aren't"} on this machine\`)),vx=(e)=>Pe("Changed in the vault too; look at both and keep what is right",e.map((t)=>\`\${t.path} (the vault's), \${t.copy} (from here)\`)),n$={live:"connected: changes go both ways at once",polling:"connected without a live socket: changes made elsewhere arrive within a minute",idle:"the server answers; nothing runs in the background (\`oxidian watch\` starts it)",offline:"the server can't be reached; changes here wait"};function sg(e){let t=e.waiting.length+e.refused.length;return[\`Access "\${e.workspace}" on \${e.server}\${hx(e.expires)}.\`,\`Folder: \${e.folder}\`,\`Server: \${n$[e.connection]}.\`,t||e.deletesHeld||e.moves.length?\`Not on the server: \${[t?me(t,"file"):"",e.deletesHeld?\`\${me(e.deletesHeld,"file")} missing here and not deleted there\`:"",e.moves.length?\`\${me(e.moves.length,"folder")} moved here\`:""].filter(Boolean).join("; ")}.\`:\`\${ux(e.leftOut)}.\`,...e.newer?[\`The server has a newer oxidian (\${e.newer}; this is \${e.version}): fetch it again, as the last line here says.\`]:[],...Pe("Kept here",e.kept.map((n)=>\`\${n.path||"the whole vault"} (\${me(n.files,"file")}, \${fx(n.bytes)})\`)),...Pe("You may use",e.folders.map(cx)),...dx(e),...Pe("Not sent yet",is(e.waiting)),...Pe("Can't go to the vault as it is",is(e.refused)),...Pe("Left out, and so only on this machine",is(e.leftOut)),...Pe("Missing here, and not deleted in the vault",e.missing??[]),...wx(e.moves),...vx(e.conflicts),...Pe("Claimed folders",e.claims.map((n)=>\`\${n.folder}: \${n.mine?"this machine":\`\${n.name} (\${n.machine})\`}, until \${new Date(n.until).toISOString()}\`))]}function bx(e){if("released"in e)return[\`\${e.released} is free again.\`];return[\`\${e.claim.folder} is yours: other agents can't change it.\`,e.kept?"It stays yours while syncing runs in the background; \`oxidian release\` gives it back.":\`Nothing renews it without the background process, so it frees itself at \${new Date(e.claim.until).toISOString()}.\`]}var tg=(e)=>\`\${e.path}: \${e.change}\${e.state==="ready"?"":e.state==="same"?", the same as the base by now":e.blocked?\`, can't be merged. \${De[e.blocked]}\`:", changed in the base too (conflict)"}\`;function kx(e){if("discarded"in e)return[\`Discarded: lane \${Ws(e.lane)}. \${e.lane.base} is as it was.\`];if("lanes"in e&&e.opened!==void 0){let[{name:t,base:n,folder:s}]=e.lanes;return[\`Lane "\${t}" is open: it changes \${n}, and its files are in \${s}.\`,\`On this machine that is \${e.opened}\`,\`\\\`oxidian lane take "\${t}" <file in \${n}>\\\` puts a file there to change it; a new file goes there too, by the path it should have in \${n}.\`]}if("lanes"in e)return e.lanes.length?e.lanes.map((t)=>\`\${Ws(t)} (\${me(t.files,"file")})\`):["No lane is open."];if("files"in e)return[\`Lane "\${e.lane.name}": changes \${e.lane.base}, in \${e.lane.folder}.\`,...e.files.length?e.files.map((t)=>\`  \${tg(t)}\`):["  Nothing is changed yet."]];return[e.merged.length?\`Merged \${me(e.merged.length,"file")} into \${e.lane.base}, of lane \${Ws(e.lane)}.\`:\`Nothing was merged of lane \${Ws(e.lane)}.\`,...Pe("Changed on both sides",e.conflicts.map(tg)),...Pe("Changed while this ran, and left as they are; merge again",e.changed.map(tg)),...Pe("For your person to merge",e.refused),...ng(e)]}var xx=(e)=>[e.watching?\`\${e.folder} syncs in the background.\`:\`Nothing syncs \${e.folder} in the background now.\`],Sx=(e)=>e.lines.length?e.lines:["Nothing was written yet."],Ax=(e)=>[e.message,...e.hint?[e.hint]:[]],s$=(e)=>{let t=Object.entries(e).map(([s,i])=>[\`--\${s}\${i.value?\` <\${i.value}>\`:""}\`,i.about]),n=Math.max(...t.map(([s])=>s.length));return t.map(([s,i])=>\`  \${s.padEnd(n)}  \${i}\`)},i$="Exit codes: 0 done, 1 failed, 2 wrong command, 3 not joined, 4 the access ended or its key changed, 5 not everything is on the server, 6 server out of reach, 7 refused, 8 held back until you say it was meant (many files missing here, or a folder moved), 9 this machine is in the way (a full disk, a file it may not use).";function Ex(e,t){if(e!==null){let s=ts[e];return[\`Usage: oxidian \${e} \${s.args}\`.trimEnd(),"",s.about,"",...s$({...s.options,...Hc})]}let n=Math.max(...Object.keys(ts).map((s)=>s.length));return[\`oxidian \${t}: part of an Obsidian vault as ordinary files, kept in step with its Oxidian server.\`,"",...Object.entries(ts).map(([s,i])=>\`  \${s.padEnd(n)}  \${i.about.split(/(?<=\\.) /)[0]}\`),"","\`oxidian help <command>\` says more about one. Every command takes --json, --folder <folder> and --chat <id>.","Start it from beside the joined folder, never from inside: Bun runs what a bunfig.toml in the folder you stand in says, and files there may be from others.","Work on the files as you would on any others. A file goes up once nothing has written to it for 2 seconds.","What the vault should never get, list in .oxidianignore at the top of the folder, written like a .gitignore.",i$]}var a$=6e5,rg=(e)=>new Promise((t)=>setTimeout(t,e));async function l$(e,t){let n=await es(Ie(e.id));if(n?.kind==="background"){if(n.version===t.version)return n;await bu(e)}else if(n)return null;if(!e.watch)return null;try{return await wu(e,t.script)}catch{return null}}async function c$(e,t,n,s){let i=Date.now()+a$,r=0;for(;;){let o=await l$(e,t);if(o)try{return await Xi(o,n,s)}catch(l){let c=l instanceof I&&["starting","stopping"].includes(l.code),u=l instanceof I&&l.code==="gone"&&r++<2;if(u&&!u$(n,s))throw new I(C.failed,"unknown-outcome","The background process stopped before it said whether that was done.","Look with \`oxidian lane list\` and \`oxidian lane diff\` before you run it again.");if(!(c||u)||Date.now()>i)throw l;await rg(200);continue}let a=await dn.take(Ie(e.id),"command",t.version);if(a instanceof dn)try{return await h$(e,t,n,s)}finally{await a.release()}if(Date.now()>i)throw new I(C.failed,"busy","Another oxidian command has had this folder open for 10 minutes.","Wait for it to end, or stop it.");await rg(200)}}var u$=(e,t)=>e!=="lane"||["list","diff"].includes(t.do);async function h$(e,t,n,s){let i=await zs.open(e,{version:t.version}),r=i.prepare(n,s);try{let o=!zs.SERVER_ALONE.has(n);if(o)await i.begin();let a=await i.run(n,s);if(o)await i.leaveOutChats();return a}finally{r(),await i.end()}}async function bu(e){let t=Ie(e.id),n=await es(t);if(n?.kind!=="background")return;await Xi(n,"stop",null).catch((i)=>{if(!(i instanceof I)||!["gone","starting"].includes(i.code))throw i});let s=Date.now()+6e4;while((await es(t))?.token===n.token){if(Date.now()>s)throw new I(C.failed,"busy","The background process doesn't stop.",\`End process \${n.pid}, then run the command again.\`);await rg(50)}}async function Ix({command:e,args:t,options:n},s){if(e==="join")return p$(t,n,s);if(e==="mcp")return g$(t[0],n);let i=await kp(typeof n.folder==="string"?n.folder:null,s.cwd,e==="leave"),r=lu(n);if(e!=="log"&&e!=="stop")await oa(i.id,r);let o=(c)=>t0(c,i.folder,s.cwd),a=(c)=>o(c)||Tx("The whole vault can't be used here; name a folder in it."),l=(c,u=null)=>c$(i,s,c,u);switch(e){case"ls":{let c=await l("list",{path:t[0]===void 0?"":o(t[0]),deep:!!n.deep,properties:!!n.properties});return{json:c,text:gx(c)}}case"add":case"drop":{let c=await l(e,{paths:[...new Set(t.map(o))]});return{json:c,text:mx(c)}}case"status":{let c=await l("status");return{json:c,text:c.newer?[...sg(c),"",_g(i.server,gn().bun?"bun":"node",Gp().replaceAll('"',""))]:sg(c)}}case"flush":{let c=Gc(n,"wait",0,86400),{allowDelete:u,allowNew:f}=f$(t,n,o),h=await l("flush",{allowDeletes:!!n["allow-deletes"],allowDelete:u,allowMoves:!!n["allow-moves"],allowNew:f,waitMs:c===void 0?void 0:c*1e3});return{json:h,text:yx(h)}}case"claim":case"release":{let c=await l(e,{folder:a(t[0])});return{json:c,text:bx(c)}}case"lane":{let c=await l("lane",{...d$(t,n,o,a),chat:r?.id});return{json:c,text:kx(c)}}case"watch":{if(await ku(i,!0),(await es(Ie(i.id)))?.kind!=="background")await wu(i,s.script);return ig(i,!0)}case"stop":return await bu(i),await ku(i,!1),ig(i,!1);case"leave":return await l("leave",{force:!!n.force}).catch((c)=>{let u=st(c);if(!(u.exit===C.signedOut||u.code==="folder-gone"||n.force&&c instanceof I))throw c}),await bu(i),await Vc(i),ig(i,!1);case"log":{let c={ok:!0,lines:await zp(Ie(i.id),Gc(n,"lines",1,1e5)??40)};return{json:c,text:Sx(c)}}default:throw H(\`There is no command "\${e}".\`)}}async function ku(e,t){await $s({...await Ds(e.id)??e,watch:t})}function Tx(e){throw H(e)}function ig(e,t){let n={ok:!0,folder:e.folder,watching:t};return{json:n,text:xx(n)}}function f$(e,t,n){let[s,i]=["allow-delete","allow-new"].map((o)=>t[o]);if(s&&t["allow-deletes"])throw H("--allow-deletes deletes all that is missing here, --allow-delete only what it names. Give one of the two.");if(e.length&&!s&&!i)throw H("\`oxidian flush\` takes no files: it sends everything.");if(e.length&&s&&i)throw H("With both --allow-delete and --allow-new, each file needs its own: --allow-delete <file> --allow-delete <file> --allow-new <file>.");let r=(o,a)=>(a?[...a,...e]:[]).map((l)=>{let c=n(l);if(c==="")throw H(\`--\${o} names files, one by one.\`);return{typed:l,path:c}});return{allowDelete:r("allow-delete",s).map(({typed:o,path:a})=>o!==a&&ka(he,o)!==null?[o,a]:[a]),allowNew:r("allow-new",i).map(({path:o})=>o)}}function d$(e,t,n,s){let[i,...r]=e,o=(u)=>typeof t[u]==="string"?t[u]:void 0,a=o("lane"),l=!!t["go-on"];if(i==="open"){let u=o("base");if(r.length!==1||!u)throw H("\`oxidian lane open\` needs a name and the folder it changes.","Usage: oxidian lane open <name> --base <folder>");let f=o("in");if(f!==void 0&&!/^\\.[^\\\\/]+$/.test(f))throw H("--in takes the name of a hidden folder in the base, such as .scratch.");return{do:i,args:r,base:s(u),goOn:l,in:f}}let c={};for(let u of t.keep??[]){let[,f,h]=/^(.+)=(lane|base)$/.exec(u)??Tx(\`--keep \${u}: write --keep <file>=lane or --keep <file>=base.\`);c[n(f)]=h}return{do:i,args:r.map((u,f)=>f===0&&!a&&!/[\\\\/]/.test(u)?u:n(u)),lane:a,keep:t.keep?c:void 0,goOn:l}}async function p$(e,t,n){let s=t.stdin?await o$(process.stdin):null,i=lu(t),{link:r,folder:o}=rx(e,s,process.env),a=Zp(r,s,process.env),l=Gc(t,"max-file",1,1e4),{state:c,again:u}=await Qp({target:a,folder:o??(typeof t.folder==="string"?t.folder:"vault"),name:typeof t.name==="string"?t.name:void 0,version:n.version,fileMax:l===void 0?void 0:Math.min(l*1024*1024,Number.MAX_SAFE_INTEGER),useExisting:!!t["use-existing"],chat:i},bu);await oa(c.id,i);let f=!t["no-watch"];if(await ku(c,f),f)try{await wu(c,n.script)}catch{f=!1,await ku(c,!1)}let{self:h}=c,d={ok:!0,folder:c.folder,workspace:h.name,person:h.personName,folders:h.folders,...jp(h),expires:qp(h.expires),watching:f,again:u,chat:i?.id??null};return{json:d,text:px(d)}}async function g$(e,t){let n=process.env,s=lu(t),i;if(e!==void 0||n.OXIDIAN_KEY?.includes("/agent/"))i=Zp(e,null,n);else{let r=await kp(typeof t.folder==="string"?t.folder:null,await r$(process.cwd()));i={server:r.server,vault:r.vault,key:{agentId:r.agentId,secret:r.secret}}}return process.stderr.write(\`oxidian: serving \${pr(i.server,i.vault)} over standard input and output.
-\`),await ax({...i,chat:s?.id},process.stdin,process.stdout,(r,o)=>fetch(r,{...o,signal:AbortSignal.timeout(v.offlinePollMs*12)})),{json:{ok:!0},text:[]}}var da="0.8.4",w$=(e)=>e.replace(/oxw1\\.[A-Za-z0-9_.-]+/g,"oxw1.…"),Ox=(e)=>\`\${e.map((t)=>t.replace(/[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]/g,"�")).join(\`
+\`),await ax({...i,chat:s?.id},process.stdin,process.stdout,(r,o)=>fetch(r,{...o,signal:AbortSignal.timeout(v.offlinePollMs*12)})),{json:{ok:!0},text:[]}}var da="0.8.5",w$=(e)=>e.replace(/oxw1\\.[A-Za-z0-9_.-]+/g,"oxw1.…"),Ox=(e)=>\`\${e.map((t)=>t.replace(/[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]/g,"�")).join(\`
 \`)}
 \`,og=(e,t)=>new Promise((n,s)=>{let i=(r)=>!r||r.code==="EPIPE"?n():s(r);e.on("error",i),e.write(w$(t),i)});function v$(e){let t=q0(e,process.env),n=m$(process.execPath,["--disable-warning=UNDICI-EHPA",...process.execArgv,process.argv[1],...t.args],{env:t.env,stdio:"inherit",windowsHide:!0});for(let s of["SIGINT","SIGTERM","SIGHUP"])process.on(s,()=>n.kill(s));return new Promise((s,i)=>{n.on("error",i),n.on("exit",(r,o)=>s(r??128+(o?y$.signals[o]:0)))})}async function b$(e){let t=(await Zi()).find((n)=>n.id===e);if(!t)throw H("The background process is started by \`oxidian join\` and \`oxidian watch\`.");return await tx(t,da),C.ok}async function k$(e){let t=e.includes("--json"),n=e[0]===yu?null:new ha;if(e.some((s)=>s.includes("oxw1.")))process.title="oxidian";try{let[s]=e;if(s===yu)return await b$(e[1]);let i=xp(e);if(!(["help","version","log","stop"].includes(i.command)||i.options.help)&&la(process.env,gn())==="restart")return await v$(e);let{json:o,text:a}=await S$(i);if(o.ok&&n?.now.length)throw zo(n.now[0]);if(a.length)await og(process.stdout,t?\`\${JSON.stringify(Jp(o,vu()))}
 \`:Kp(Ox(a),vu()));return o.exit??C.ok}catch(s){let i=I.from(Jp((s instanceof I?s:st(s)).json,vu())),r=()=>og(process.stderr,\`oxidian: \${Ox(Ax(i.json))}\`);return await(t?og(process.stdout,\`\${JSON.stringify(i.json)}
 \`).catch(r):r()),i.exit}}async function x$(){let e=Hp();if(e===null)throw H("The folder this was run in is gone.","Go to one that is there (\`cd\` with its whole path), then run the command again.");return Cx(e)}async function S$(e){if(e.command==="version")return{json:{ok:!0,version:da},text:[da]};if(e.command==="help"||e.options.help){let t=e.command==="help"?e.args[0]??null:e.command;if(t!==null)xp([t,"--help"]);let n=Ex(t,da);return{json:{ok:!0,text:n.join(\`
 \`)},text:n}}return Ix(e,{version:da,script:await Cx(process.argv[1]),cwd:await x$()})}function Px(e){process.exitCode=e,setTimeout(()=>process.exit(e),3e3).unref()}k$(process.argv.slice(2)).then(Px,(e)=>{console.error(e),Px(C.failed)});export{da as VERSION};
-`, hash: "c7fe1598bc2a1065e4be1f5a97ce15bf75ea3cb5dce5bd167c69e21da50b6cb1" }),
+`, hash: "944a6d3392760dad020c7cc353fde461647cb8da5863b89e5d43f5c865e37e02" }),
     upgrade(request, vaultId, principal) {
       const url = new URL("https://vault.internal/socket");
       url.searchParams.set("principal", JSON.stringify(principal));
