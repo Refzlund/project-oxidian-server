@@ -1,6 +1,6 @@
 {
 	"name": "project-oxidian-server",
-	"version": "0.9.0",
+	"version": "0.10.0",
 	"private": true,
 	"description": "The sync server for Project Oxidian (Obsidian), on your own Cloudflare account.",
 	"scripts": {
