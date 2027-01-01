@@ -1,4 +1,4 @@
-// Oxidian sync server 0.11.28. Built from Project Oxidian; don't edit by hand.
+// Oxidian sync server 0.11.29. Built from Project Oxidian; don't edit by hand.
 /*!
 This file holds these packages:
 
@@ -1762,7 +1762,7 @@ var PROTOCOL_VERSION = 1;
 var OXIDIAN_PLUGIN_ID = "project-oxidian";
 var PING = "ping";
 var PONG = "pong";
-var SERVER_VERSION = "0.11.28";
+var SERVER_VERSION = "0.11.29";
 var JOIN_CHOICES_PLUGIN = "0.1.1";
 var SETUP_OLDEST = "0.2.1";
 function olderVersion(a, b) {
@@ -21477,7 +21477,7 @@ function getFile(sql, fileId) {
 function chunksOf(sql, fileId, version) {
   return sql.all("SELECT hash, size FROM file_chunks WHERE file_id = ? AND version = ? ORDER BY ord", fileId, version);
 }
-function toMeta(sql, row, level) {
+function toMeta(content, row, level) {
   const meta = {
     fileId: row.file_id,
     path: row.path,
@@ -21492,7 +21492,7 @@ function toMeta(sql, row, level) {
     level
   };
   if (row.kind === "blob" && !row.deleted)
-    meta.chunks = chunksOf(sql, row.file_id, row.content_version ?? row.version);
+    meta.chunks = content.chunks(row.file_id, row.content_version ?? row.version);
   return meta;
 }
 
@@ -23084,7 +23084,7 @@ class EmbedAccess {
   limit(row, person) {
     if (row.scope !== "vault" || this.isNote(row))
       return "edit";
-    return this.of(row.file_id, person)?.level ?? (this.finished() ? "edit" : this.byNotes(this.naming(row), person).soon);
+    return this.host.ahead.limit(row.file_id, person) ?? (this.finished() ? "edit" : this.byNotes(this.naming(row), person).soon);
   }
   byNotesToCome(row, ofNote, { sure, all } = this.naming(row)) {
     return this.isNote(row) || !all.length ? "edit" : sure.length ? loosest(sure.map(ofNote)) : strictest(all.map(ofNote));
@@ -24088,10 +24088,12 @@ var at = (folder, rest) => [folder, rest].filter(Boolean).join("/");
 
 class LanePlaces {
   sql;
+  ahead;
   onChange;
   known = null;
-  constructor(sql, onChange = () => {}) {
+  constructor(sql, ahead, onChange = () => {}) {
     this.sql = sql;
+    this.ahead = ahead;
     this.onChange = onChange;
   }
   changed() {
@@ -24148,7 +24150,7 @@ class LanePlaces {
     this.sql.run("INSERT OR REPLACE INTO lane_copies (file_id, base_file_id, by_agent) VALUES (?, ?, ?)", fileId, of.base_file_id, of.by_agent);
   }
   copyOf(fileId) {
-    return this.sql.all("SELECT base_file_id, by_agent FROM lane_copies WHERE file_id = ?", fileId)[0] ?? null;
+    return this.ahead.copyOf(fileId);
   }
   letGo(fileId) {
     this.sql.run("DELETE FROM lane_copies WHERE file_id = ?", fileId);
@@ -25580,6 +25582,163 @@ var nameOf2 = (path) => path.slice(path.lastIndexOf("/") + 1);
 var nameKey = (path) => foldPath(nameOf2(path));
 var inside = (path, folder) => foldPath(path).startsWith(`${foldPath(folder)}/`);
 
+// src/core/read-ahead.ts
+var BATCH = 500;
+var LACKS = "(COALESCE(a.level, 'hidden') = 'hidden' OR COALESCE(e.level, 'edit') = 'hidden')";
+var SHUT = `((COALESCE(a.level, 'hidden') = 'hidden' AND COALESCE(a.pending, 'hidden') = 'hidden')
+	OR (COALESCE(e.level, 'edit') = 'hidden' AND COALESCE(e.pending, 'hidden') = 'hidden'))`;
+
+class Batch {
+  at;
+  rows;
+  known = new Map;
+  ids;
+  constructor(rows, at) {
+    this.at = at;
+    this.rows = new Map(rows.map((row) => [row.file_id, row]));
+    this.ids = JSON.stringify([...this.rows.keys()]);
+  }
+}
+
+class ReadAhead {
+  sql;
+  writes = 0;
+  batch = null;
+  most = BATCH;
+  constructor(sql) {
+    this.sql = sql;
+  }
+  written() {
+    this.writes++;
+  }
+  batchOf(rows) {
+    return new Batch(rows, this.writes);
+  }
+  during(batch, look) {
+    const before = this.batch;
+    this.batch = batch;
+    try {
+      return look();
+    } finally {
+      this.batch = before;
+    }
+  }
+  each(rows, look) {
+    const out = [];
+    for (let i = 0;i < rows.length; i += this.most) {
+      const some = rows.slice(i, i + this.most);
+      this.during(this.batchOf(some), () => {
+        for (const row of some)
+          out.push(look(row));
+      });
+    }
+    return out;
+  }
+  known(fileId, question, read) {
+    const { batch } = this;
+    if (!batch || batch.at !== this.writes || !batch.rows.has(fileId))
+      return null;
+    if (!batch.known.has(question))
+      batch.known.set(question, read(batch.ids));
+    return batch.known.get(question);
+  }
+  files(fileIds) {
+    return this.sql.all("SELECT f.* FROM json_each(?) j CROSS JOIN files f ON f.file_id = j.value", JSON.stringify([...new Set(fileIds)]));
+  }
+  file(fileId) {
+    return this.known(fileId, "file", () => true) ? this.batch.rows.get(fileId) : getFile(this.sql, fileId);
+  }
+  access(fileId, person) {
+    const known = this.known(fileId, `access ${person}`, (ids) => new Map(this.sql.all("SELECT a.file_id, a.level FROM json_each(?) j CROSS JOIN access a ON a.file_id = j.value AND a.person_id = ?", ids, person).map((a) => [a.file_id, a.level])));
+    if (known)
+      return known.get(fileId) ?? null;
+    return this.sql.all("SELECT level FROM access WHERE file_id = ? AND person_id = ?", fileId, person)[0]?.level ?? null;
+  }
+  isHeld(fileId, person) {
+    const known = this.known(fileId, `held ${person}`, (ids) => new Set(this.sql.all("SELECT a.file_id FROM json_each(?) j CROSS JOIN access a ON a.file_id = j.value AND a.person_id = ? AND (a.held = 1 OR a.loosen_at IS NOT NULL)", ids, person).map((a) => a.file_id)));
+    return known ? known.has(fileId) : this.sql.all("SELECT 1 FROM access WHERE file_id = ? AND person_id = ? AND (held = 1 OR loosen_at IS NOT NULL)", fileId, person).length > 0;
+  }
+  limit(fileId, person) {
+    const known = this.known(fileId, `limit ${person}`, (ids) => new Map(this.sql.all("SELECT e.file_id, e.level FROM json_each(?) j CROSS JOIN embed_access e ON e.file_id = j.value AND e.person_id = ?", ids, person).map((e) => [e.file_id, e.level])));
+    if (known)
+      return known.get(fileId) ?? null;
+    return this.sql.all("SELECT level FROM embed_access WHERE file_id = ? AND person_id = ?", fileId, person)[0]?.level ?? null;
+  }
+  shutOut(fileId, owner) {
+    return this.lacking(fileId, owner).flatMap(({ person, isShut }) => isShut ? [person] : []);
+  }
+  isLacked(fileId, owner) {
+    return this.lacking(fileId, owner).length > 0;
+  }
+  lacking(fileId, owner) {
+    const known = this.known(fileId, "lacking", (ids) => {
+      const lacking = new Map;
+      const found = this.sql.all(`SELECT j.value AS file_id, p.person_id, ${SHUT} AS shut FROM json_each(?) j CROSS JOIN people p
+				 LEFT JOIN access a ON a.person_id = p.person_id AND a.file_id = j.value
+				 LEFT JOIN embed_access e ON e.person_id = p.person_id AND e.file_id = j.value
+				 WHERE p.removed = 0 AND ${LACKS}`, ids);
+      for (const { file_id, person_id, shut } of found) {
+        const list = lacking.get(file_id);
+        if (list)
+          list.push({ person: person_id, isShut: !!shut });
+        else
+          lacking.set(file_id, [{ person: person_id, isShut: !!shut }]);
+      }
+      return lacking;
+    });
+    if (known)
+      return (known.get(fileId) ?? NOBODY).filter(({ person }) => person !== owner);
+    return this.sql.all(`SELECT p.person_id, ${SHUT} AS shut FROM people p LEFT JOIN access a ON a.person_id = p.person_id AND a.file_id = ?
+				 LEFT JOIN embed_access e ON e.person_id = p.person_id AND e.file_id = ?
+				 WHERE p.removed = 0 AND p.person_id != ? AND ${LACKS}`, fileId, fileId, owner).map(({ person_id, shut }) => ({ person: person_id, isShut: !!shut }));
+  }
+  copyOf(fileId) {
+    const known = this.known(fileId, "copy", (ids) => new Map(this.sql.all("SELECT c.file_id, c.base_file_id, c.by_agent FROM json_each(?) j CROSS JOIN lane_copies c ON c.file_id = j.value", ids).map(({ file_id, ...of }) => [file_id, of])));
+    if (known)
+      return known.get(fileId) ?? null;
+    return this.sql.all("SELECT base_file_id, by_agent FROM lane_copies WHERE file_id = ?", fileId)[0] ?? null;
+  }
+  waitsForAgents(fileId) {
+    return this.isIn("agent_waits", fileId);
+  }
+  wasPrivate(fileId) {
+    return this.isIn("private_pictures", fileId);
+  }
+  isIn(table, fileId) {
+    const known = this.known(fileId, table, (ids) => new Set(this.sql.all(`SELECT t.file_id FROM json_each(?) j CROSS JOIN ${table} t ON t.file_id = j.value`, ids).map((t) => t.file_id)));
+    return known ? known.has(fileId) : this.sql.all(`SELECT 1 FROM ${table} WHERE file_id = ?`, fileId).length > 0;
+  }
+  isAlone({ file_id, path_key }) {
+    const beside = this.known(file_id, "beside", (ids) => new Set(this.sql.all(`SELECT DISTINCT f.file_id FROM json_each(?) j CROSS JOIN files f ON f.file_id = j.value
+							 CROSS JOIN files g ON g.path_key = f.path_key AND g.deleted = 0 AND g.file_id != f.file_id`, ids).map((f) => f.file_id)));
+    return !!beside && this.batch.rows.get(file_id).path_key === path_key && !beside.has(file_id);
+  }
+  lastChange(fileId) {
+    const known = this.known(fileId, "changed", (ids) => new Map(this.sql.all("SELECT j.value AS file_id, (SELECT MAX(at) FROM log WHERE file_id = j.value AND action = 'note' AND person IS NULL) AS at FROM json_each(?) j", ids).map(({ file_id, at }) => [file_id, at])));
+    if (known)
+      return known.get(fileId) ?? null;
+    return this.sql.all("SELECT MAX(at) AS at FROM log WHERE file_id = ? AND action = 'note' AND person IS NULL", fileId)[0]?.at ?? null;
+  }
+  chunks(fileId, version) {
+    const known = this.known(fileId, "chunks", (ids) => {
+      const chunks = new Map;
+      const found = this.sql.all(`SELECT c.file_id, c.version, c.hash, c.size FROM json_each(?) j CROSS JOIN files f ON f.file_id = j.value
+				 CROSS JOIN file_chunks c ON c.file_id = f.file_id AND c.version = COALESCE(f.content_version, f.version) ORDER BY c.file_id, c.ord`, ids);
+      for (const { file_id, version, hash, size } of found) {
+        const key = `${file_id} ${version}`;
+        const list = chunks.get(key);
+        if (list)
+          list.push({ hash, size });
+        else
+          chunks.set(key, [{ hash, size }]);
+      }
+      return chunks;
+    });
+    return known?.get(`${fileId} ${version}`) ?? chunksOf(this.sql, fileId, version);
+  }
+}
+var NOBODY = [];
+
 // src/core/shown-later.ts
 var LATER = "|";
 var LAST = "closes-last:";
@@ -25893,8 +26052,6 @@ class UnreadNotes {
 }
 
 // src/core/sharing.ts
-var SHUT = `((COALESCE(a.level, 'hidden') = 'hidden' AND COALESCE(a.pending, 'hidden') = 'hidden')
-	OR (COALESCE(e.level, 'edit') = 'hidden' AND COALESCE(e.pending, 'hidden') = 'hidden'))`;
 var SETTING_RULE = "setting:";
 var REREAD = /* @__PURE__ */ Symbol("read again by a newer reader");
 var UNSEEN = /* @__PURE__ */ Symbol("moved where no device saw it");
@@ -25908,6 +26065,7 @@ class Sharing {
   files;
   people;
   attachments;
+  ahead;
   configDir;
   now;
   cache = new Map;
@@ -25922,15 +26080,16 @@ class Sharing {
   unreadNotes;
   shownLater;
   goingOver = null;
-  constructor(sql, files, people, attachments, configDir, now) {
+  constructor(sql, files, people, attachments, ahead, configDir, now) {
     this.sql = sql;
     this.files = files;
     this.people = people;
     this.attachments = attachments;
+    this.ahead = ahead;
     this.configDir = configDir;
     this.now = now;
     this.keptClosed = new KeptClosed(sql);
-    this.lanes = new LanePlaces(sql, () => attachments.forgetKnown());
+    this.lanes = new LanePlaces(sql, ahead, () => attachments.forgetKnown());
     this.embedAccess = new EmbedAccess(sql, this, configDir, now);
     this.lastShown = new LastShown(sql, this, configDir, now);
     this.unreadNotes = new UnreadNotes(sql, this);
@@ -25941,7 +26100,7 @@ class Sharing {
     this.settingCache.clear();
   }
   level(reader, row, copies = [], has) {
-    const stored = row.scope === "person" || row.owner === reader.person ? null : has ?? this.sql.all("SELECT level FROM access WHERE file_id = ? AND person_id = ?", row.file_id, reader.person)[0]?.level ?? "hidden";
+    const stored = row.scope === "person" || row.owner === reader.person ? null : has ?? this.ahead.access(row.file_id, reader.person) ?? "hidden";
     const most = stored === null || stored === "hidden" ? stored : stricter(stored, this.embedAccess.limit(row, reader.person));
     const level = levelFor(reader, row, this.configDir, most);
     if (!reader.agent)
@@ -25968,16 +26127,14 @@ class Sharing {
     const capped = stricter(level, agentSees(row.path, agent));
     if (capped === "hidden")
       return capped;
-    if (this.sql.all("SELECT 1 FROM access WHERE file_id = ? AND person_id = ? AND (held = 1 OR loosen_at IS NOT NULL)", row.file_id, AGENT_EDITOR + agent.agentId).length)
+    if (this.ahead.isHeld(row.file_id, AGENT_EDITOR + agent.agentId))
       return "hidden";
     if (agent.includePrivate)
       return this.agentMade.gives(row, person, agent.agentId) ? capped : "hidden";
     return this.agentPrivacy.narrower(row, person, agent.agentId) || this.agentPrivacy.kept(row, person, agent.agentId) ? "hidden" : capped;
   }
   shutOut({ file_id, owner }) {
-    const shut = this.sql.all(`SELECT p.person_id FROM people p LEFT JOIN access a ON a.person_id = p.person_id AND a.file_id = ?
-				 LEFT JOIN embed_access e ON e.person_id = p.person_id AND e.file_id = ?
-				 WHERE p.removed = 0 AND p.person_id != ? AND ${SHUT}`, file_id, file_id, owner).map((r) => r.person_id);
+    const shut = this.ahead.shutOut(file_id, owner);
     if (this.embedAccess.finished())
       return shut;
     const row = getFile(this.sql, file_id);
@@ -26006,10 +26163,7 @@ class Sharing {
     return this.afterNotes(person, row, unshown) !== "hidden" && !this.heldFrom(row.file_id).includes(person);
   }
   isLacked(row) {
-    const lacks = this.sql.all(`SELECT 1 FROM people p LEFT JOIN access a ON a.person_id = p.person_id AND a.file_id = ?
-			 LEFT JOIN embed_access e ON e.person_id = p.person_id AND e.file_id = ?
-			 WHERE p.removed = 0 AND p.person_id != ? AND (COALESCE(a.level, 'hidden') = 'hidden' OR COALESCE(e.level, 'edit') = 'hidden') LIMIT 1`, row.file_id, row.file_id, row.owner).length;
-    return lacks > 0 || !this.embedAccess.finished() && this.people.others(row.owner).some((person) => this.embedAccess.waitsForIts(row, person));
+    return this.ahead.isLacked(row.file_id, row.owner) || !this.embedAccess.finished() && this.people.others(row.owner).some((person) => this.embedAccess.waitsForIts(row, person));
   }
   isHad(fileId) {
     return this.sql.all(`SELECT 1 FROM access a LEFT JOIN embed_access e ON e.file_id = a.file_id AND e.person_id = a.person_id
@@ -27162,25 +27316,31 @@ class Files {
     }
     const rows = this.sql.all("SELECT seq, file_id, action, path, from_path, person FROM log WHERE seq > ? AND (person IS NULL OR person = ?) ORDER BY seq LIMIT ?", since, reader.person, most);
     const entries = [];
-    for (const r of rows) {
+    this.eachEntry(rows, (r, row) => {
       if (r.action === "hidden") {
         entries.push({ seq: r.seq, action: "hidden", fileId: r.file_id, path: "" });
-        continue;
+        return;
       }
-      const row = getFile(this.sql, r.file_id);
       if (!row)
-        continue;
+        return;
       const level = this.sharing.level(reader, row);
       if (level === "hidden")
-        continue;
+        return;
       const file = this.meta(reader, row, level);
       if (r.action === "rename")
         entries.push({ seq: r.seq, action: "rename", file, from: "" });
       else
         entries.push({ seq: r.seq, action: r.action, file });
-    }
+    });
     const more = rows.length === most;
     return { entries, next: more ? rows[rows.length - 1].seq : Math.max(since, this.head()), more };
+  }
+  eachEntry(entries, look) {
+    const { ahead } = this.sharing;
+    ahead.during(ahead.batchOf(ahead.files(entries.map((entry) => entry.file_id))), () => {
+      for (const entry of entries)
+        look(entry, ahead.file(entry.file_id));
+    });
   }
   agentChanges(reader, agent, since) {
     const rows = this.sql.all("SELECT seq, file_id, action, path, from_path, person, at FROM log WHERE seq > ? AND (person IS NULL OR person = ? OR person = ?) ORDER BY seq LIMIT ?", since, reader.person, editorOf(reader), LIMITS.changesPage);
@@ -27190,39 +27350,38 @@ class Files {
     const inFolders = (path) => this.sharing.lanes.sees(path, agent) !== "hidden";
     const hasLeft = (r) => r.action === "rename" && !!r.from_path && inFolders(r.from_path) && !inFolders(r.path);
     const made = this.sql.all("SELECT created FROM agents WHERE agent_id = ?", agent.agentId)[0]?.created ?? 0;
-    for (const r of rows) {
+    this.eachEntry(rows, (r, row) => {
       if (r.action === RESCOPE) {
         page.rescope = true;
-        continue;
+        return;
       }
       if (r.action === "hidden") {
         if (inFolders(r.path))
           page.rescope = true;
-        continue;
+        return;
       }
-      const row = getFile(this.sql, r.file_id);
       if (!row)
-        continue;
+        return;
       if (row.deleted) {
         if (hasLeft(r))
           page.rescope = true;
         if (r.action !== "delete" || r.at < made)
-          continue;
+          return;
         const saw = sawIt(r.from_path);
         if (saw?.includes(agent.agentId))
           page.entries.push({ seq: r.seq, action: "delete", file: this.meta(reader, row, "edit") });
         else if (!saw && inFolders(r.path))
           page.rescope = true;
-        continue;
+        return;
       }
       const level = this.sharing.level(reader, row);
       if (level === "hidden") {
         if (hasLeft(r))
           page.rescope = true;
-        continue;
+        return;
       }
       page.entries.push({ seq: r.seq, action: row.kind === "note" ? "note" : "put", file: this.meta(reader, row, level) });
-    }
+    });
     page.next = page.more ? rows[rows.length - 1].seq : Math.max(since, this.head());
     if (this.sharing.agentMade.waits(agent))
       page.newWaits = true;
@@ -27262,7 +27421,10 @@ class Files {
   snapshot(reader) {
     const head = this.head();
     const rows = this.sql.all("SELECT * FROM files WHERE deleted = 0");
-    const files = this.sharing.agentPrivacy.reading(() => rows.map((row) => ({ row, level: this.sharing.level(reader, row) }))).filter((x) => x.level !== "hidden").map((x) => this.meta(reader, x.row, x.level));
+    const { ahead } = this.sharing;
+    const seen = this.sharing.agentPrivacy.reading(() => ahead.each(rows, (row) => ({ row, level: this.sharing.level(reader, row) }))).filter((x) => x.level !== "hidden");
+    const levels = new Map(seen.map((x) => [x.row, x.level]));
+    const files = ahead.each([...levels.keys()], (row) => this.meta(reader, row, levels.get(row)));
     return { files, head, ...this.sharing.oneAudience(reader) ? { oneAudience: true } : {}, ...reader.agent && this.sharing.agentMade.waits(reader.agent) ? { newWaits: true } : {} };
   }
   onLog = null;
@@ -27419,10 +27581,12 @@ class Files {
     }
   }
   meta(reader, row, level) {
-    const meta = toMeta(this.sql, row, level);
+    const meta = toMeta(this.sharing.ahead, row, level);
     return row.deleted ? meta : { ...meta, path: this.shownPath(reader, row) };
   }
   shownPath(reader, row) {
+    if (this.sharing.ahead.isAlone(row))
+      return row.path;
     const all = this.sql.all("SELECT rowid AS rid, * FROM files WHERE path_key = ? AND deleted = 0", row.path_key);
     if (all.length < 2)
       return row.path;
@@ -27498,7 +27662,7 @@ class Files {
     if (level !== "edit")
       throw new SyncError("forbidden");
     if (row.deleted || row.version !== base)
-      throw new SyncError("conflict", undefined, toMeta(this.sql, row, level));
+      throw new SyncError("conflict", undefined, toMeta(this.sharing.ahead, row, level));
     return row;
   }
   put(reader, op, read) {
@@ -27789,7 +27953,7 @@ class Refused extends Error {
     this.current = current;
   }
 }
-var COLUMNS2 = `file_id, path, path_key, scope, owner, kind, version, content_version, hash, size, mtime,
+var COLUMNS2 = `files.*,
 	(SELECT COUNT(*) FROM files g WHERE g.path_key = files.path_key AND g.deleted = 0) AS clashes`;
 
 class AgentFiles {
@@ -27822,6 +27986,7 @@ class AgentFiles {
     let last = null;
     let room = LIMITS.agentReadChars;
     let open = null;
+    const { ahead } = this.host.sharing;
     for (const seen of this.visible(reader, args.folder, args.after === undefined ? null : readCursor(args.after))) {
       const parts = seen.path.split("/");
       const direct = parts.length === depth + 1;
@@ -27832,7 +27997,7 @@ class AgentFiles {
         if (last && (entries.length >= LIMITS.agentPage || room <= 0))
           return { done: { entries, next: writeCursor(last) } };
         open = !args.deep && !direct ? this.folderEntry(reader, folder, 1) : null;
-        const entry = open ?? this.fileEntry(seen);
+        const entry = open ?? ahead.during(seen.batch, () => this.fileEntry(seen));
         if (args.properties && entry.kind === "note")
           room -= this.addProperties(seen.row, entry);
         entries.push(entry);
@@ -28028,10 +28193,12 @@ class AgentFiles {
     for (;; ) {
       const rows = this.host.sql.all(`SELECT ${COLUMNS2} FROM files WHERE deleted = 0 AND path_key >= ? AND path_key < ?
 				 ${after ? `AND (path_key > ? OR (path_key = ? AND file_id ${after.again ? ">=" : ">"} ?))` : ""} ORDER BY path_key, file_id LIMIT ?`, start, end, ...after ? [after.key, after.key, after.id] : [], ROWS);
+      const { ahead } = this.host.sharing;
+      const batch = ahead.batchOf(rows);
       for (const row of rows) {
-        const seen = this.see(reader, row);
+        const seen = ahead.during(batch, () => this.see(reader, row));
         if (seen)
-          yield seen;
+          yield { ...seen, batch };
       }
       if (rows.length < ROWS)
         return;
@@ -28066,7 +28233,7 @@ class AgentFiles {
   }
   fileEntry({ row, path, level }) {
     const note = extensionOf2(row.path) === "md";
-    const logged = row.kind === "note" ? this.host.sql.all("SELECT MAX(at) AS at FROM log WHERE file_id = ? AND action = 'note' AND person IS NULL", row.file_id)[0]?.at : null;
+    const logged = row.kind === "note" ? this.host.sharing.ahead.lastChange(row.file_id) : null;
     return { path, kind: note ? "note" : "file", level, size: row.size, mtime: Math.max(row.mtime, logged ?? 0) };
   }
   folderEntry(reader, path, files) {
@@ -28324,6 +28491,13 @@ function forgetCaller(caller) {
   return false;
 }
 
+// src/http/vault-busy.ts
+class VaultBusy extends SyncError {
+  constructor() {
+    super("server-error");
+  }
+}
+
 // src/http/store-chunk.ts
 var TRIES = 12;
 var WAIT_MS = 250;
@@ -28334,7 +28508,7 @@ async function storeChunk(platform, vaultId, call, p, { hash, bytes }, wait = (m
         return;
       break;
     } catch (e) {
-      if (!(e instanceof SyncError && e.code === "server-error") || tries >= TRIES)
+      if (!(e instanceof SyncError && e.code === "server-error") || e instanceof VaultBusy || tries >= TRIES)
         throw e;
       await wait(WAIT_MS);
     }
@@ -31797,7 +31971,7 @@ class AgentPrivacy {
   isNew(row) {
     if (this.sharing.newFileHeld(row))
       return true;
-    if (this.isNote(row) || !this.sql.all("SELECT 1 FROM agent_waits WHERE file_id = ?", row.file_id).length)
+    if (this.isNote(row) || !this.sharing.ahead.waitsForAgents(row.file_id))
       return false;
     return this.notesNaming(row).some(({ notes }) => notes.some((note) => this.sharing.newFileHeld(getFile(this.sql, note.file_id))));
   }
@@ -32029,7 +32203,7 @@ class AgentPrivacy {
     return this.sql.all("SELECT target FROM embeds WHERE note_id = ?", noteId).map((r) => r.target);
   }
   wasPrivate(fileId) {
-    return this.sql.all("SELECT 1 FROM private_pictures WHERE file_id = ?", fileId).length > 0;
+    return this.sharing.ahead.wasPrivate(fileId);
   }
   turned = new Map;
   unasked = false;
@@ -35510,13 +35684,18 @@ class VaultCore {
       this.meter.updated(steps);
     const counted = this.meter.counted(raw);
     const attachments = new Attachments(counted);
+    const ahead = new ReadAhead(counted);
     const sql = {
       ...counted,
-      run: (query, ...params) => attachments.write(query, params, () => counted.run(query, ...params)),
+      run: (query, ...params) => {
+        ahead.written();
+        return attachments.write(query, params, () => counted.run(query, ...params));
+      },
       tx: (fn) => {
         try {
           return counted.tx(fn);
         } catch (e) {
+          ahead.written();
           attachments.forget();
           this.sharing.forgetRules();
           this.agentPrivacy.forgetEmbeds();
@@ -35538,7 +35717,7 @@ class VaultCore {
     this.segments = new NoteSegments(sql, this.notes, now, (fileId) => this.readersNow(fileId));
     this.history = new NoteHistory(sql, now);
     this.wokeAt = this.files.head();
-    this.sharing = new Sharing(sql, this.files, this.people, attachments, this.configDir, now);
+    this.sharing = new Sharing(sql, this.files, this.people, attachments, ahead, this.configDir, now);
     this.pdfNotes = new PdfNotes(sql, this.files, this.sharing, now);
     this.files.sharing = this.sharing;
     this.agentPrivacy = new AgentPrivacy(sql, this.sharing, this.files, this.people.agents, this.history, this.configDir, now);
@@ -38445,6 +38624,48 @@ async function readChunks(platform, vaultId, chunks) {
   return out;
 }
 
+// src/worker/few-lines.ts
+var MOST2 = 6;
+var MINUTE2 = 60000;
+function fewLines(write, now = Date.now) {
+  let minute = -1;
+  let written = 0;
+  let left = 0;
+  return (line) => {
+    const at = Math.floor(now() / MINUTE2);
+    if (at !== minute)
+      [minute, written] = [at, 0];
+    if (written >= MOST2)
+      return void left++;
+    written++;
+    write(left ? `${line} (${left} more like this weren't written down)` : line);
+    left = 0;
+  };
+}
+
+// src/worker/vault-calls.ts
+var PASSING = /\bis overloaded\b|\breset because its code was updated\b|\bnetwork connection lost\b|\bplease back off and try again later\b/i;
+var AGAIN_EACH_TIME = /\bexceeded its (memory|cpu time) limit\b/i;
+function isPassing(error) {
+  if (typeof error !== "object" || error === null)
+    return false;
+  const { retryable, overloaded, message } = error;
+  if (typeof message === "string" && AGAIN_EACH_TIME.test(message))
+    return false;
+  return retryable === true || overloaded === true || typeof message === "string" && PASSING.test(message);
+}
+async function askVault(call, say = failed) {
+  try {
+    return await call();
+  } catch (error) {
+    if (!isPassing(error))
+      throw error;
+    say(`[oxidian-server] the vault's object took no call for a moment: ${error.message}`);
+    throw new VaultBusy;
+  }
+}
+var failed = fewLines((line) => console.error(line));
+
 // src/worker/fetch.ts
 var setupCache = null;
 function serverSetup(env) {
@@ -38469,7 +38690,7 @@ function platform(env) {
   return {
     vault: (id) => {
       const stub = env.VAULT.getByName(id);
-      return { call: (method, args) => stub.call(method, args) };
+      return { call: (method, args) => askVault(() => stub.call(method, args)) };
     },
     blobs: {
       async put(key, bytes) {
@@ -38888,17 +39109,17 @@ desktop.ini
 \`,{mode:384})}).catch(()=>{return})}}async function Av(e,t){return(await yG(IE(e,TE),"utf8").catch(()=>"")).split(\`
 \`).filter(Boolean).slice(-t)}async function tf(e,t){let n=Ue(e.id),s={...process.env,...Yl(process.env,Jn())==="restart"?{NODE_USE_ENV_PROXY:"1",[Id]:"1"}:{}};delete s[fn];let i=await gT({exe:process.execPath,args:[...process.execArgv,t,ef,e.id],cwd:n,env:s}),r=Date.now()+EE,o=null;while(Date.now()<r){o=i.ended();let l=await ms(n);if(l?.kind==="background"&&await AG(l))return l;if(o!==null&&l?.kind!=="background")break;await xv(100)}let a=(await Av(n,3)).map((l)=>l.slice(l.indexOf(" ")+1));throw new _(z.failed,"no-background",\`The background process didn't start: \${o??"it took too long"}.\${a.length?\` It last said: \${a.join(" / ")}\`:""}\`,"Every command works without it too: \`oxidian flush\` sends what changed. \`oxidian watch\` tries again.")}async function ME(e,t,n){let s=await ms(Ue(e.id));if(s?.kind!=="background"||s.version!==n)return!1;try{return await Ji(s,"runs-as",qy(e,t),1e4)}catch{return!1}}async function AG(e){try{return await Ji(e,"ready",null,1e4),!0}catch{return!1}}async function PE(e,t){let n=Ue(e.id),s=xG(n,e.secret),i=await Kn.take(n,"background",t);for(let c=Date.now()+EE;!(i instanceof Kn)&&i.kind==="command"&&Date.now()<c;await xv(200))i=await Kn.take(n,"background",t);if(!(i instanceof Kn))return;let r,o=new Promise((c)=>r=c),a=!1,l=(c)=>{if(!a)s(\`stopping: \${c}\`);a=!0,r()};i.onLost=()=>l("another process has the folder now");for(let c of["SIGTERM","SIGINT","SIGHUP"])process.on(c,()=>l(c));new gc((c)=>{s(\`unexpected: \${c instanceof Error?c.stack??c.message:String(c)}\`),l("an unexpected error")});try{s(\`started, version \${t}, on \${Jn().bun?"Bun":\`Node \${Jn().node}\`}\`);let c=await rr.open(e,{version:t,log:s},!0);c.onSignedOut=(u)=>l(u==="agent-ended"?"the access ended":"its key no longer works"),c.onBroken=()=>l("what it remembers can't be written");let h=new CE(c,s,l);await c.lookAround(),await c.begin(),await c.leaveOutChats(),i.serve(async(u,d)=>{if(u==="ready")return null;if(u==="stop")return h.close(()=>l("asked to"));if(u==="runs-as")return h.runsAs(d);return h.run(u,d)}),h.start(),await o,await h.close(()=>{}),await c.end()}catch(c){throw s(\`failed: \${Ot(c).message}\`),c}finally{await i.release()}}class CE{machine;log;end;timers=new Set;closed=!1;busy=0;moved=!1;anew=null;constructor(e,t,n){this.machine=e;this.log=t;this.end=n;e.onMoved=()=>this.moved=!0}async run(e,t){if(this.closed)throw new _(z.failed,"stopping","The background process is stopping.","Run the command again.");await this.anew,this.busy++;try{return await this.machine.nameChats(),await this.machine.run(e,t)}finally{this.busy--}}async runsAs(e){if(qy(this.machine.state,process.argv[1])!==e)return!1;return await this.machine.knowsSelf()&&!this.closed}every(e,t,n){if(this.closed)return;let s=setTimeout(async()=>{this.timers.delete(s);let i=Sv;try{i=await n()}catch(r){if(r instanceof ni)return this.end(r.message);this.log(\`\${t}: \${r instanceof Error?r.message:String(r)}\`),i=3e4}this.every(i,t,n)},e);this.timers.add(s)}start(){this.every(1e3,"looking at the folder",async()=>(await this.startAnew(),await this.machine.nameChats(),RT(await this.machine.lookAround()))),this.every(Sv,"a pass",async()=>(await this.machine.engine.syncNow(),await this.machine.leaveOutChats(),Sv)),this.every(A.claimRenewMs,"renewing claims",async()=>(await this.machine.renewClaims(),A.claimRenewMs))}async startAnew(){if(!this.moved||this.busy)return;this.moved=!1,this.log("the server knows this machine by a new id; starting anew over the same files"),this.anew=this.machine.startAnew().finally(()=>this.anew=null),await this.anew}async close(e){this.closed=!0;for(let t of this.timers)clearTimeout(t);while(this.busy)await xv(20);return await this.anew,setTimeout(e,50),null}}import{existsSync as OG}from"node:fs";import{delimiter as IG,isAbsolute as TG,join as EG,relative as MG}from"node:path";function Ov(){try{return process.cwd()}catch(e){if(e.code!=="ENOENT")throw e;return null}}var LE=()=>({runtime:"bun"in process.versions?"bun":"node",execPath:process.execPath,script:process.argv[1],cwd:Ov(),path:process.env.PATH??process.env.Path??"",platform:process.platform,there:OG});function FE(e,t){let n=t==="win32"?e.replaceAll("\\\\","/"):e;return/^[\\w@%+=:,./-]+$/.test(n)?n:\`"\${n}"\`}function Iv({script:e,cwd:t,platform:n}=LE()){let s=t===null?"":MG(t,e);return FE(s&&!s.startsWith("..")&&!TG(s)?s:e,n)}function nf(e=LE()){let t=e.platform==="win32"?[\`\${e.runtime}.exe\`,\`\${e.runtime}.cmd\`]:[e.runtime];return\`\${e.path.split(IG).some((s)=>s&&t.some((i)=>e.there(EG(s,i))))?e.runtime:FE(e.execPath,e.platform)} \${Iv(e)}\`}var Tv=(e,t)=>e.replace(/(\`|Usage: )oxidian (?=[a-z<])/g,(n,s)=>\`\${s}\${t} \`);function Ev(e,t){let n=(i)=>typeof i==="string"?Tv(i,t):Array.isArray(i)?i.map(n):i,s=(i)=>typeof i==="object"&&i!==null&&"why"in i?{...i,why:n(i.why)}:i;return Object.fromEntries(Object.entries(e).map(([i,r])=>{if(["message","hint","text","lines"].includes(i))return[i,n(r)];return[i,Array.isArray(r)?r.map(s):r]}))}import{realpath as DG}from"node:fs/promises";import{text as BG}from"node:stream/consumers";import{createInterface as PG}from"node:readline";var CG=-32603,RE="mcp-session-id",mc=(e)=>typeof e==="object"&&e!==null&&!Array.isArray(e)?e:{},Mv=(e)=>/^[\\x21-\\x7e]([\\x20-\\x7e]*[\\x21-\\x7e])?$/.test(e)&&!e.startsWith("=?")?e:\`=?base64?\${Se(Xt.encode(e))}?=\`;function LG(e,t){let n=mc(e.params),s=mc(n._meta)["io.modelcontextprotocol/protocolVersion"],i=typeof s==="string"?s:t;return{"content-type":"application/json",accept:"application/json, text/event-stream",...i?{"mcp-protocol-version":Mv(i)}:{},...typeof e.method==="string"?{"mcp-method":Mv(e.method)}:{},...typeof n.name==="string"?{"mcp-name":Mv(n.name)}:{}}}async function NE(e,t,n,s){let i=lo(e.server,e.vault,"mcp"),r=\`Bearer \${Mc(e.key)}\`,o=null,a=null;n.on("error",(u)=>{if(u.code!=="EPIPE")throw u});let l=(u)=>n.write(\`\${JSON.stringify(u)}
 \`),c=async(u)=>{let d={};try{d=mc(JSON.parse(u))}catch{}let f=(m)=>"id"in d?l({jsonrpc:"2.0",id:d.id,error:{code:CG,message:m}}):void 0,p;try{p=await s(i,{method:"POST",headers:{...LG(d,o),...e.chat?{[ab]:e.chat}:{},...a?{[RE]:a}:{},authorization:r},body:u})}catch{return void f(\`The server \${e.server} couldn't be reached. Try again in a moment.\`)}if(p.status===202)return;let g=mc(await p.json().catch(()=>null));if(g.jsonrpc!=="2.0")return void f(typeof g.message==="string"?g.message:p.status===404?"This server has no tools for agents: it must be updated, or the vault's name is wrong.":\`The server answered \${p.status}. Try again in a moment.\`);if(d.method==="initialize"){let m=mc(g.result).protocolVersion;if(typeof m==="string")o=m;a=p.headers.get(RE)}l(g)},h=new Set;for await(let u of PG({input:t,crlfDelay:1/0})){if(!u.trim())continue;let d=c(u).finally(()=>h.delete(d));if(h.add(d),o===null)await d}await Promise.all(h)}var _E=50;function We(e,t){if(!t.length)return[];let n=t.length-_E;return["",\`\${e}:\`,...t.slice(0,_E).map((s)=>\`  \${s}\`),...n>0?[\`  … and \${n} more (--json lists all)\`]:[]]}var ys=(e)=>e.map(({path:t,why:n})=>\`\${t}: \${n}\`),DE=(e)=>\`\${e.path===""?"the whole vault":e.path} (\${e.level==="edit"?"read and write":"read only"})\`,BE=(e)=>\`Everything here is on the server\${e.length?", except what is left out (below)":""}\`,$E=(e)=>e?\`, until \${e.slice(0,10)}\`:"";function UE(e){if(e<1024)return\`\${e} B\`;let t=["KB","MB","GB","TB"],n=e/1024,s=0;while(n>=1024&&s<t.length-1)n/=1024,s++;return\`\${n<10?n.toFixed(1):Math.round(n)} \${t[s]}\`}var Cv=(e)=>e.ok?[]:["",e.message,...e.hint?[e.hint]:[]],WE=({hidden:e,hiddenExact:t})=>e?.length?[\`Hidden folders in those that you may use too, with everything in them: \${e.join(", ")}.\${t?" Files there are kept exactly as you write them, never merged.":""}\`]:[],jE=({includePrivate:e})=>e?[]:["Files marked Private aren't given to this access."];function zE(e){return[\`\${e.again?"Joined again":"Joined"}: "\${e.workspace}", working for \${e.person}\${$E(e.expires)}.\`,\`The vault's folders appear in \${e.folder}.\`,...We("You may use",e.folders.map(DE)),...WE(e),...jE(e),"",e.again?"What this folder keeps is kept in step from here on.":"Nothing is downloaded yet. \`oxidian ls\` lists what is there, \`oxidian add <folder>\` downloads it and keeps it in step.",e.watching?"Changes go up by themselves in the background. Run \`oxidian flush\` before you say you're done.":"Nothing runs in the background: \`oxidian flush\` sends what you changed.",...e.chat===null?[\`\${e.person} can see what each chat made, but nothing here says which one you are: add \\\`--chat <id>\\\` to every command, always the same one.\`]:[]]}function qE(e){if(!e.entries.length)return[e.path?\`Nothing is in \${e.path}.\`:"Nothing is there."];return e.entries.flatMap((t)=>{let n=[t.kind==="folder"?Re(t.files??0,"file"):t.kind==="note"?"note":UE(t.size??0),...t.level==="read"?["read only"]:[],...t.here?["here"]:[]],s=\`\${t.path}\${t.kind==="folder"?"/":""}  (\${n.join(", ")})\`;return t.properties&&Object.keys(t.properties).length?[s,\`  \${JSON.stringify(t.properties)}\`]:[s]})}function HE(e){let t=e.paths.map((n)=>n||"the whole vault").join(", ");return[...e.downloaded.length?[\`Downloaded \${Re(e.downloaded.length,"file")}; \${t} is kept in step from now on.\`]:[],...e.removed.length?[\`Removed \${Re(e.removed.length,"file")} from this machine; they are still in the vault.\`]:[],...!e.downloaded.length&&!e.removed.length?[\`\${t}: nothing to do here.\`]:[],...We("Still here",ys(e.left)),...We("In the vault, but not here",ys(e.missing)),...We("Moved or deleted, and not missing",ys(e.movedOrDeleted??[])),...Cv(e)]}function VE(e){return[...e.ok?[\`\${BE(e.leftOut)}\${e.sent?\` (\${Re(e.sent,"file")} sent just now)\`:""}.\`]:[],...We("Can't go to the vault as it is",ys(e.refused)),...We("Not sent yet",ys(e.waiting)),...We("Left out, and so only on this machine",ys(e.leftOut)),...GE(e.moves),...We("Named with --allow-delete, but not missing here, so nothing was done",e.notMissing??[]),...KE(e.conflicts),...Cv(e)]}var GE=(e)=>We("Moved here, not in the vault",e.map((t)=>\`\${t.from} to \${t.to}: \${Re(t.others,"file")} in it \${t.others===1?"isn't":"aren't"} on this machine\`)),KE=(e)=>We("Changed in the vault too; look at both and keep what is right",e.map((t)=>\`\${t.path} (the vault's), \${t.copy} (from here)\`)),FG={live:"connected: changes go both ways at once",polling:"connected without a live socket: changes made elsewhere arrive within a minute",idle:"the server answers; nothing runs in the background (\`oxidian watch\` starts it)",offline:"the server can't be reached; changes here wait"},RG=({toCome:e})=>{if(e===void 0)return[];if(e===null)return["Some files of what is kept here may not have come down yet: the server hasn't said which are missing. It is asked again at every sync (\`oxidian flush\` does one now)."];return[\`Not here yet: \${Re(e,"file")} of what is kept here, which the server didn't give. Tried again at every sync (\\\`oxidian flush\\\` does one now).\`]};function Lv(e){let t=e.waiting.length+e.refused.length;return[\`Access "\${e.workspace}" on \${e.server}\${$E(e.expires)}.\`,\`Folder: \${e.folder}\`,\`Server: \${FG[e.connection]}.\`,t||e.deletesHeld||e.moves.length?\`Not on the server: \${[t?Re(t,"file"):"",e.deletesHeld?\`\${Re(e.deletesHeld,"file")} missing here and not deleted there\`:"",e.moves.length?\`\${Re(e.moves.length,"folder")} moved here\`:""].filter(Boolean).join("; ")}.\`:\`\${BE(e.leftOut)}.\`,...RG(e),...e.newer?[\`The server has a newer oxidian (\${e.newer}; this is \${e.version}): fetch it again, as the last line here says.\`]:[],...We("Kept here",e.kept.map((n)=>\`\${n.path||"the whole vault"} (\${Re(n.files,"file")}, \${UE(n.bytes)})\`)),...We("You may use",e.folders.map(DE)),...WE(e),...jE(e),...We("Not sent yet",ys(e.waiting)),...We("Can't go to the vault as it is",ys(e.refused)),...We("Left out, and so only on this machine",ys(e.leftOut)),...We("Missing here, and not deleted in the vault",e.missing??[]),...GE(e.moves),...KE(e.conflicts),...We("Claimed folders",e.claims.map((n)=>\`\${n.folder}: \${n.mine?"this machine":\`\${n.name} (\${n.machine})\`}, until \${new Date(n.until).toISOString()}\`))]}function JE(e){if("released"in e)return[\`\${e.released} is free again.\`];return[\`\${e.claim.folder} is yours: other agents can't change it.\`,e.kept?"It stays yours while syncing runs in the background; \`oxidian release\` gives it back.":\`Nothing renews it without the background process, so it frees itself at \${new Date(e.claim.until).toISOString()}.\`]}var Pv=(e)=>\`\${e.path}: \${e.change}\${e.state==="ready"?"":e.state==="same"?", the same as the base by now":e.blocked?\`, can't be merged. \${ct[e.blocked]}\`:", changed in the base too (conflict)"}\`;function YE(e){if("discarded"in e)return[\`Discarded: lane \${sr(e.lane)}. \${e.lane.base} is as it was.\`];if("lanes"in e&&e.opened!==void 0){let[{name:t,base:n,folder:s}]=e.lanes;return[\`Lane "\${t}" is open: it changes \${n}, and its files are in \${s}.\`,\`On this machine that is \${e.opened}\`,\`\\\`oxidian lane take "\${t}" <file in \${n}>\\\` puts a file there to change it; a new file goes there too, by the path it should have in \${n}.\`]}if("lanes"in e)return e.lanes.length?e.lanes.map((t)=>\`\${sr(t)} (\${Re(t.files,"file")})\`):["No lane is open."];if("files"in e)return[\`Lane "\${e.lane.name}": changes \${e.lane.base}, in \${e.lane.folder}.\`,...e.files.length?e.files.map((t)=>\`  \${Pv(t)}\`):["  Nothing is changed yet."]];return[e.merged.length?\`Merged \${Re(e.merged.length,"file")} into \${e.lane.base}, of lane \${sr(e.lane)}.\`:\`Nothing was merged of lane \${sr(e.lane)}.\`,...We("Changed on both sides",e.conflicts.map(Pv)),...We("Changed while this ran, and left as they are; merge again",e.changed.map(Pv)),...We("For your person to merge",e.refused),...Cv(e)]}var XE=(e)=>[e.watching?\`\${e.folder} syncs in the background.\`:\`Nothing syncs \${e.folder} in the background now.\`],ZE=(e)=>e.lines.length?e.lines:["Nothing was written yet."],QE=(e)=>[e.message,...e.hint?[e.hint]:[]],NG=(e)=>{let t=Object.entries(e).map(([s,i])=>[\`--\${s}\${i.value?\` <\${i.value}>\`:""}\`,i.about]),n=Math.max(...t.map(([s])=>s.length));return t.map(([s,i])=>\`  \${s.padEnd(n)}  \${i}\`)},_G="Exit codes: 0 done, 1 failed, 2 wrong command, 3 not joined, 4 the access ended or its key changed, 5 not everything is on the server, 6 server out of reach, 7 refused, 8 held back until you say it was meant (many files missing here, or a folder moved), 9 this machine is in the way (a full disk, a file it may not use).";function eM(e,t){if(e!==null){let s=si[e];return[\`Usage: oxidian \${e} \${s.args}\`.trimEnd(),"",s.about,"",...NG({...s.options,...Ld})]}let n=Math.max(...Object.keys(si).map((s)=>s.length));return[\`oxidian \${t}: part of an Obsidian vault as ordinary files, kept in step with its Oxidian server.\`,"",...Object.entries(si).map(([s,i])=>\`  \${s.padEnd(n)}  \${i.about.split(/(?<=\\.) /)[0]}\`),"","\`oxidian help <command>\` says more about one. Every command takes --json, --folder <folder> and --chat <id>.","Start it from beside the joined folder, never from inside: Bun runs what a bunfig.toml in the folder you stand in says, and files there may be from others.","Work on the files as you would on any others. A file goes up once nothing has written to it for 2 seconds.","What the vault should never get, list in .oxidianignore at the top of the folder, written like a .gitignore.",_G]}var $G=6e5,Rv=(e)=>new Promise((t)=>setTimeout(t,e));async function UG(e,t){let n=await ms(Ue(e.id));if(n?.kind==="background"){if(n.version===t.version)return n;await sf(e)}else if(n)return null;if(!e.watch)return null;try{return await tf(e,t.script)}catch{return null}}async function WG(e,t,n,s){let i=Date.now()+$G,r=0;for(;;){let o=await UG(e,t);if(o)try{return await Ji(o,n,s)}catch(l){let c=l instanceof _&&["starting","stopping"].includes(l.code),h=l instanceof _&&l.code==="gone"&&r++<2;if(h&&!jG(n,s))throw new _(z.failed,"unknown-outcome","The background process stopped before it said whether that was done.","Look with \`oxidian lane list\` and \`oxidian lane diff\` before you run it again.");if(!(c||h)||Date.now()>i)throw l;await Rv(200);continue}let a=await Kn.take(Ue(e.id),"command",t.version);if(a instanceof Kn)try{return await zG(e,t,n,s)}finally{await a.release()}if(Date.now()>i)throw new _(z.failed,"busy","Another oxidian command has had this folder open for 10 minutes.","Wait for it to end, or stop it.");await Rv(200)}}var jG=(e,t)=>e!=="lane"||["list","diff"].includes(t.do);async function zG(e,t,n,s){let i=await rr.open(e,{version:t.version}),r=i.prepare(n,s);try{let o=!rr.SERVER_ALONE.has(n);if(o)await i.begin();let a=await i.run(n,s);if(o)await i.leaveOutChats();return a}finally{r(),await i.end()}}async function sf(e){let t=Ue(e.id),n=await ms(t);if(n?.kind!=="background")return;await Ji(n,"stop",null).catch((i)=>{if(!(i instanceof _)||!["gone","starting"].includes(i.code))throw i});let s=Date.now()+6e4;while((await ms(t))?.token===n.token){if(Date.now()>s)throw new _(z.failed,"busy","The background process doesn't stop.",\`End process \${n.pid}, then run the command again.\`);await Rv(50)}}async function tM({command:e,args:t,options:n},s){if(e==="join")return VG(t,n,s);if(e==="mcp")return GG(t[0],n);let i=await Vy(typeof n.folder==="string"?n.folder:null,s.cwd,e==="leave"),r=Kd(n);if(e!=="log"&&e!=="stop")await uc(i.id,r);let o=(c)=>PT(c,i.folder,s.cwd),a=(c)=>o(c)||nM("The whole vault can't be used here; name a folder in it."),l=(c,h=null)=>WG(i,s,c,h);switch(e){case"ls":{let c=await l("list",{path:t[0]===void 0?"":o(t[0]),deep:!!n.deep,properties:!!n.properties});return{json:c,text:qE(c)}}case"add":case"drop":{let c=await l(e,{paths:[...new Set(t.map(o))]});return{json:c,text:HE(c)}}case"status":{let c=await l("status");return{json:c,text:c.newer?[...Lv(c),"",cb(i.server,Jn().bun?"bun":"node",Iv().replaceAll('"',""))]:Lv(c)}}case"flush":{let c=Fd(n,"wait",0,86400),{allowDelete:h,allowNew:u}=qG(t,n,o),d=await l("flush",{allowDeletes:!!n["allow-deletes"],allowDelete:h,allowMoves:!!n["allow-moves"],allowNew:u,waitMs:c===void 0?void 0:c*1e3});return{json:d,text:VE(d)}}case"claim":case"release":{let c=await l(e,{folder:a(t[0])});return{json:c,text:JE(c)}}case"lane":{let c=await l("lane",{...HG(t,n,o,a),chat:r?.id});return{json:c,text:YE(c)}}case"watch":{if(await rf(i,!0),(await ms(Ue(i.id)))?.kind!=="background")await tf(i,s.script);return Fv(i,!0)}case"stop":return await sf(i),await rf(i,!1),Fv(i,!1);case"leave":return await l("leave",{force:!!n.force}).catch((c)=>{let h=Ot(c);if(!(h.exit===z.signedOut||h.code==="folder-gone"||n.force&&c instanceof _))throw c}),await sf(i),await Pd(i),Fv(i,!1);case"log":{let c={ok:!0,lines:await Av(Ue(i.id),Fd(n,"lines",1,1e5)??40)};return{json:c,text:ZE(c)}}default:throw ae(\`There is no command "\${e}".\`)}}async function rf(e,t){await Zi({...await Xi(e.id)??e,watch:t})}function nM(e){throw ae(e)}function Fv(e,t){let n={ok:!0,folder:e.folder,watching:t};return{json:n,text:XE(n)}}function qG(e,t,n){let[s,i]=["allow-delete","allow-new"].map((o)=>t[o]);if(s&&t["allow-deletes"])throw ae("--allow-deletes deletes all that is missing here, --allow-delete only what it names. Give one of the two.");if(e.length&&!s&&!i)throw ae("\`oxidian flush\` takes no files: it sends everything.");if(e.length&&s&&i)throw ae("With both --allow-delete and --allow-new, each file needs its own: --allow-delete <file> --allow-delete <file> --allow-new <file>.");let r=(o,a)=>(a?[...a,...e]:[]).map((l)=>{let c=n(l);if(c==="")throw ae(\`--\${o} names files, one by one.\`);return{typed:l,path:c}});return{allowDelete:r("allow-delete",s).map(({typed:o,path:a})=>o!==a&&Ic(Ee,o)!==null?[o,a]:[a]),allowNew:r("allow-new",i).map(({path:o})=>o)}}function HG(e,t,n,s){let[i,...r]=e,o=(h)=>typeof t[h]==="string"?t[h]:void 0,a=o("lane"),l=!!t["go-on"];if(i==="open"){let h=o("base");if(r.length!==1||!h)throw ae("\`oxidian lane open\` needs a name and the folder it changes.","Usage: oxidian lane open <name> --base <folder>");let u=o("in");if(u!==void 0&&!/^\\.[^\\\\/]+$/.test(u))throw ae("--in takes the name of a hidden folder in the base, such as .scratch.");return{do:i,args:r,base:s(h),goOn:l,in:u}}let c={};for(let h of t.keep??[]){let[,u,d]=/^(.+)=(lane|base)$/.exec(h)??nM(\`--keep \${h}: write --keep <file>=lane or --keep <file>=base.\`);c[n(u)]=d}return{do:i,args:r.map((h,u)=>u===0&&!a&&!/[\\\\/]/.test(h)?h:n(h)),lane:a,keep:t.keep?c:void 0,goOn:l}}async function VG(e,t,n){let s=t.stdin?await BG(process.stdin):null,i=Kd(t),{link:r,folder:o}=hE(e,s,process.env),a=hv(r,s,process.env),l=Fd(t,"max-file",1,1e4),c=!t["no-watch"],{state:h,again:u,runs:d}=await dv({target:a,folder:o??(typeof t.folder==="string"?t.folder:"vault"),name:typeof t.name==="string"?t.name:void 0,version:n.version,fileMax:l===void 0?void 0:Math.min(l*1024*1024,Number.MAX_SAFE_INTEGER),useExisting:!!t["use-existing"],chat:i},sf,async(g)=>c&&g.watch&&ME(g,n.script,n.version));if(await uc(h.id,i),!d)await rf(h,c);if(c&&!d)try{await tf(h,n.script)}catch{c=!1,await rf(h,!1)}let{self:f}=h,p={ok:!0,folder:h.folder,workspace:f.name,person:f.personName,folders:f.folders,...bv(f),includePrivate:f.includePrivate,expires:kv(f.expires),watching:c,again:u,chat:i?.id??null};return{json:p,text:zE(p)}}async function GG(e,t){let n=process.env,s=Kd(t),i;if(e!==void 0||n.OXIDIAN_KEY?.includes("/agent/"))i=hv(e,null,n);else{let r=await Vy(typeof t.folder==="string"?t.folder:null,await DG(process.cwd()));i={server:r.server,vault:r.vault,key:{agentId:r.agentId,secret:r.secret}}}return process.stderr.write(\`oxidian: serving \${Vo(i.server,i.vault)} over standard input and output.
-\`),await NE({...i,chat:s?.id},process.stdin,process.stdout,(r,o)=>fetch(r,{...o,signal:AbortSignal.timeout(A.offlinePollMs*12)})),{json:{ok:!0},text:[]}}var wc="0.11.28",YG=(e)=>e.replace(/oxw1\\.[A-Za-z0-9_.-]+/g,"oxw1.…"),sM=(e)=>\`\${e.map((t)=>t.replace(/[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]/g,"�")).join(\`
+\`),await NE({...i,chat:s?.id},process.stdin,process.stdout,(r,o)=>fetch(r,{...o,signal:AbortSignal.timeout(A.offlinePollMs*12)})),{json:{ok:!0},text:[]}}var wc="0.11.29",YG=(e)=>e.replace(/oxw1\\.[A-Za-z0-9_.-]+/g,"oxw1.…"),sM=(e)=>\`\${e.map((t)=>t.replace(/[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]/g,"�")).join(\`
 \`)}
 \`,Nv=(e,t)=>new Promise((n,s)=>{let i=(r)=>!r||r.code==="EPIPE"?n():s(r);e.on("error",i),e.write(YG(t),i)});function XG(e){let t=kT(e,process.env),n=KG(process.execPath,["--disable-warning=UNDICI-EHPA",...process.execArgv,process.argv[1],...t.args],{env:t.env,stdio:"inherit",windowsHide:!0});for(let s of["SIGINT","SIGTERM","SIGHUP"])process.on(s,()=>n.kill(s));return new Promise((s,i)=>{n.on("error",i),n.on("exit",(r,o)=>s(r??128+(o?JG.signals[o]:0)))})}async function ZG(e){let t=(await Eo()).find((n)=>n.id===e);if(!t)throw ae("The background process is started by \`oxidian join\` and \`oxidian watch\`.");return await PE(t,wc),z.ok}async function QG(e){let t=e.includes("--json"),n=e[0]===ef?null:new gc;if(e.some((s)=>s.includes("oxw1.")))process.title="oxidian";try{let[s]=e;if(s===ef)return await ZG(e[1]);let i=Gy(e);if(!(["help","version","log","stop"].includes(i.command)||i.options.help)&&Yl(process.env,Jn())==="restart")return await XG(e);let{json:o,text:a}=await tK(i);if(o.ok&&n?.now.length)throw Gl(n.now[0]);if(a.length)await Nv(process.stdout,t?\`\${JSON.stringify(Ev(o,nf()))}
 \`:Tv(sM(a),nf()));return o.exit??z.ok}catch(s){let i=_.from(Ev((s instanceof _?s:Ot(s)).json,nf())),r=()=>Nv(process.stderr,\`oxidian: \${sM(QE(i.json))}\`);return await(t?Nv(process.stdout,\`\${JSON.stringify(i.json)}
 \`).catch(r):r()),i.exit}}async function eK(){let e=Ov();if(e===null)throw ae("The folder this was run in is gone.","Go to one that is there (\`cd\` with its whole path), then run the command again.");return rM(e)}async function tK(e){if(e.command==="version")return{json:{ok:!0,version:wc},text:[wc]};if(e.command==="help"||e.options.help){let t=e.command==="help"?e.args[0]??null:e.command;if(t!==null)Gy([t,"--help"]);let n=eM(t,wc);return{json:{ok:!0,text:n.join(\`
 \`)},text:n}}return tM(e,{version:wc,script:await rM(process.argv[1]),cwd:await eK()})}function iM(e){process.exitCode=e,setTimeout(()=>process.exit(e),3e3).unref()}QG(process.argv.slice(2)).then(iM,(e)=>{console.error(e),iM(z.failed)});export{wc as VERSION};
-`, hash: "edf727d086901f66cb3d5f07af17f14cd836e159281251218f20df70610f042e" }),
+`, hash: "18b6ed27587d6b5f4743230be231f13f209fa32689072d17f97d7d43389af6b0" }),
     upgrade(request, vaultId, principal) {
       const url = new URL("https://vault.internal/socket");
       url.searchParams.set("principal", JSON.stringify(principal));
-      return env.VAULT.getByName(vaultId).fetch(new Request(url, { headers: { upgrade: "websocket" } }));
+      return askVault(() => env.VAULT.getByName(vaultId).fetch(new Request(url, { headers: { upgrade: "websocket" } })));
     }
   };
 }
